@@ -159,7 +159,15 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         cache = getattr(sv, "_core_cache", None)
         if cache and cache[0] == key and cache[1].payload == sv.payload:
             return cache[1]
+        prev_f = cache[1] if cache else None
         f = core.SaveFile(bytes(sv.payload))
+        if prev_f is not None:
+            prev_maps = getattr(prev_f, "_flag_maps_cache", None)
+            if prev_maps is not None:
+                blk = f.block("GameUserData")
+                if (blk is not None and (blk.start, blk.end) == prev_maps[0]
+                        and bytes(f.payload[blk.start:blk.end]) == prev_maps[1]):
+                    f._flag_maps_cache = prev_maps
         sv._core_cache = (key, f)
         return f
 
@@ -190,6 +198,7 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
             sv.payload = new
             sv.scan()
             sv._core_cache = None
+            sv._costume_flags_cache = None
         self._touch(touched)
         self.refresh_after_core()
         where = f"（{len(touched)} 个槽位）" if len(touched) > 1 else ""
@@ -1545,6 +1554,7 @@ def _restore_history(self, source, destination, message):
         sv._pending_story_chapter = pending
         sv.scan()
         sv._core_cache = None
+        sv._costume_flags_cache = None
     self._touch(slots)
     self.refresh_after_core()
     self.flash(message, 'ok')
@@ -1648,7 +1658,7 @@ def _build_skill_tab(self):
 def refresh_skill_lists(self):
     if not hasattr(self, "_skill_trees") or not self.sv or self.uid is None:
         return
-    lists = layer.skill_lists(self.sv.payload, self.uid)
+    lists = layer.skill_lists(self.core_of(), self.uid)
     for idx, tree in self._skill_trees.items():
         tree.delete(*tree.get_children())
         ids = lists[idx] if idx < len(lists) else []

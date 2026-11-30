@@ -2441,6 +2441,13 @@ class App(AdvancedMixin, tk.Tk):
             return True
         return False
 
+    @staticmethod
+    def _cached_costume_flags(sv) -> dict[int, int] | None:
+        cached = getattr(sv, "_costume_flags_cache", None)
+        if cached is not None and cached[0] == sv.payload:
+            return cached[1]
+        return None
+
     def _edit_units(self, fn) -> tuple[int, int]:
         """fn(record, savefile) -> bool for every copy of the shown unit.
 
@@ -2451,11 +2458,14 @@ class App(AdvancedMixin, tk.Tk):
         self.push_undo()
         copies, touched = 0, []
         for sv in self._targets():
+            keep_costume = self._cached_costume_flags(sv)
             hit = 0
             for r in sv.units:
                 if r.uid == self.uid and fn(r, sv) is not False:
                     hit += 1
             if hit:
+                if keep_costume is not None:
+                    sv._costume_flags_cache = (bytes(sv.payload), keep_costume)
                 copies += hit
                 touched.append(sv)
         self._touch(touched)
@@ -2486,7 +2496,7 @@ class App(AdvancedMixin, tk.Tk):
             numbers = {u.person: g.unit_number for u, g in unit_entries.roster(core_file)} if core_file else {}
         except core.SaveError:
             numbers = {}
-        cflags = layer.costume_flags(core_file)
+        cflags = self._costume_flags_for(self.sv) if self.sv else {}
         shown = 0
         for u in units:
             enemy = is_enemy(u)
@@ -2593,6 +2603,18 @@ class App(AdvancedMixin, tk.Tk):
         self.class_now.configure(text=u.job)
         self.refresh_classes()
 
+    def _costume_flags_for(self, sv=None) -> dict[int, int]:
+        """Cache costume flags for exact payload bytes (preserved across verified in-place unit edits)."""
+        sv = sv or self.sv
+        if sv is None:
+            return {}
+        flags = self._cached_costume_flags(sv)
+        if flags is not None:
+            return flags
+        flags = layer.costume_flags(self.core_of(sv))
+        sv._costume_flags_cache = (bytes(sv.payload), flags)
+        return flags
+
     def _update_costume_chip(self, u, cflags: dict[int, int] | None = None):
         if not u or not self.sv:
             self.costume_chip.configure(text="")
@@ -2600,7 +2622,7 @@ class App(AdvancedMixin, tk.Tk):
             self.costume_btn.pack_forget()
             return
         if cflags is None:
-            cflags = layer.costume_flags(self.core_of())
+            cflags = self._costume_flags_for()
         val = layer.unit_costume(cflags, u.pid, u.uid)
         enemy = is_enemy(u)
         if enemy and val is None:
@@ -2863,12 +2885,14 @@ class App(AdvancedMixin, tk.Tk):
         self.push_undo(slots=touched)
         copies = 0
         for sv, hits in plan:
+            keep_costume = self._cached_costume_flags(sv)
             for su in hits:
                 sv.payload[su.level_off] = 1
                 struct.pack_into("<H", sv.payload, su.exp_off, 99)
                 copies += 1
+            if keep_costume is not None:
+                sv._costume_flags_cache = (bytes(sv.payload), keep_costume)
             sv.scan()
-            sv._core_cache = None
         self._touch(touched)
         return copies, len(touched)
 
@@ -3132,7 +3156,7 @@ class App(AdvancedMixin, tk.Tk):
         if not u:
             self._inv_lock()
             return
-        inv = u.inventory(bytes(self.sv.payload))
+        inv = u.inventory(self.core_of())
         names = item_ids()
         if inv is None:
             tree.insert("", "end", iid="none", text="  未找到此单位的道具列表",

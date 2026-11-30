@@ -67,7 +67,7 @@ class UnitRecord(_UnitRecord):
     def inventory(self, payload):
         """Carried items from the record's first section (no scanning)."""
         from fefw_save import Inventory
-        f = core.SaveFile(bytes(payload))
+        f = payload if isinstance(payload, core.SaveFile) else core.SaveFile(bytes(payload))
         u = unit_in(f, self.uid)
         if u is None:
             return None
@@ -204,7 +204,7 @@ SKILL_LIST_NAMES = ("装备战技", "装备特技", "列表 3", "已习得战技
 
 def skill_lists(payload, uid: int) -> list:
     """[[id, …], …] for each skill list the unit has."""
-    f = core.SaveFile(bytes(payload))
+    f = payload if isinstance(payload, core.SaveFile) else core.SaveFile(bytes(payload))
     u = unit_in(f, uid)
     if u is None:
         return []
