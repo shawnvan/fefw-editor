@@ -36,6 +36,7 @@ from fefw_layer import (GRADES, ITEM_KINDS, SKILL_NAMES, SKILL_THRESHOLDS,  # no
                         item_kind, item_label, job_ids, job_name, next_threshold, pick_live)
 import fefw_layer as layer  # noqa: E402
 import supports  # noqa: E402  (support pair chart + conversation flags)
+from unit_stats import can_fill_caps, estimate_unit_stats, max_gained_for_cap  # noqa: E402
 from weapon_stats import item_preview_text  # noqa: E402
 from zh_names import CHARACTERS  # noqa: E402
 import fefw_core as core  # noqa: E402  (save object tree: resizing edits)
@@ -1307,25 +1308,38 @@ class App(AdvancedMixin, tk.Tk):
         ttk.Label(hpbox, text="HP", style="StatName.TLabel").pack(anchor="w")
         self.maxhp_lbl = ttk.Label(hpbox, text="—", style="CardH1.TLabel")
         self.maxhp_lbl.pack(anchor="w")
+        mvbox = ttk.Frame(row, style="Card.TFrame")
+        mvbox.pack(side="left", padx=(32, 0))
+        ttk.Label(mvbox, text="移动力 / 视界", style="StatName.TLabel").pack(anchor="w")
+        self.move_vision_lbl = ttk.Label(mvbox, text="—", style="CardMuted.TLabel")
+        self.move_vision_lbl.pack(anchor="w", pady=(4, 0))
 
         ttk.Separator(tab).pack(fill="x", pady=16)
         gh = ttk.Frame(tab, style="Card.TFrame")
         gh.pack(fill="x", pady=(0, 10))
-        ttk.Label(gh, text='升级获得的属性点', style="CardH3.TLabel").pack(anchor="w")
+        gh_top = ttk.Frame(gh, style="Card.TFrame")
+        gh_top.pack(fill="x")
+        ttk.Label(gh_top, text='升级获得的属性点', style="CardH3.TLabel").pack(side="left")
+        self.fill_caps_btn = ttk.Button(gh_top, text='按个人上限补满', style="Small.TButton",
+                                        command=self.fill_stat_caps)
+        self.fill_caps_btn.pack(side="right")
         ttk.Label(gh, style="CardFaint.TLabel", wraplength=700, justify="left",
-                  text='这些数值是升级获得的属性点，不是游戏中的最终属性；最终值还包括兵种、个人基础值和道具加成。').pack(anchor="w")
+                  text='输入框内为升级获得的属性点；右上角「总计」按 个人基础 + 成长(上限) + 职业补正 实时估算（不含装备、特技与能力药加成）。').pack(anchor="w")
 
         grid = ttk.Frame(tab, style="Card.TFrame")
         grid.pack(fill="x")
         self.stat_vars, self.stat_bars = [], []
+        self.stat_total_lbls, self.stat_meta_lbls = [], []
         for i, name in enumerate(STAT_NAMES):
-            cell = ttk.Frame(grid, style="Card.TFrame", padding=(0, 0, 24, 18))
+            cell = ttk.Frame(grid, style="Card.TFrame", padding=(0, 0, 24, 16))
             cell.grid(row=i // 3, column=i % 3, sticky="ew")
             grid.columnconfigure(i % 3, weight=1, uniform="stat")
             head = ttk.Frame(cell, style="Card.TFrame")
             head.pack(fill="x")
             ttk.Label(head, text=STAT_LONG.get(name, name), style="StatName.TLabel"
                       ).pack(side="left")
+            total_lbl = ttk.Label(head, text="", style="CardMuted.TLabel")
+            total_lbl.pack(side="right")
             body = ttk.Frame(cell, style="Card.TFrame")
             body.pack(fill="x", pady=(4, 0))
             v = tk.StringVar()
@@ -1336,10 +1350,15 @@ class App(AdvancedMixin, tk.Tk):
             self._stat_spins.append(sp)
             sp.bind("<Return>", lambda e, i=i: self.commit_stat(i))
             sp.bind("<FocusOut>", lambda e, i=i: self.commit_stat(i))
+            sp.bind("<KeyRelease>", lambda _e: self._refresh_stat_preview(live=True))
             bar = Bar(body, self, width=100, height=6)
             bar.pack(side="left", fill="x", expand=True, padx=(12, 0))
+            meta_lbl = ttk.Label(cell, text="", style="CardFaint.TLabel")
+            meta_lbl.pack(anchor="w", pady=(4, 0))
             self.stat_vars.append(v)
             self.stat_bars.append(bar)
+            self.stat_total_lbls.append(total_lbl)
+            self.stat_meta_lbls.append(meta_lbl)
 
         ttk.Label(tab, style="CardFaint.TLabel", wraplength=700, justify="left",
                   text='修改HP成长会同时改变最大HP。按回车或 Tab 应用，点击保存后写入。'
@@ -2509,6 +2528,13 @@ class App(AdvancedMixin, tk.Tk):
         self.sync_btn.pack_forget()
         for v in self.stat_vars + [self.lvl_var, self.exp_var]:
             v.set("")
+        self.maxhp_lbl.configure(text="—")
+        self.move_vision_lbl.configure(text="—")
+        self.fill_caps_btn.configure(state="disabled")
+        for lbl in self.stat_total_lbls:
+            lbl.configure(text="", style="CardMuted.TLabel")
+        for lbl in self.stat_meta_lbls:
+            lbl.configure(text="")
         for tree in getattr(self, "_skill_trees", {}).values():
             tree.delete(*tree.get_children())
         self.inv_tree.delete(*self.inv_tree.get_children())
@@ -2550,6 +2576,7 @@ class App(AdvancedMixin, tk.Tk):
         for i, v in enumerate(self.stat_vars):
             v.set(str(u.stats[i]))
             self.stat_bars[i].set(u.stats[i] / top)
+        self._refresh_stat_preview()
         self._update_copies_chip(u)
         self._update_costume_chip(u)
         self.refresh_skills()
@@ -2805,28 +2832,139 @@ class App(AdvancedMixin, tk.Tk):
         self._shown[i] = v
 
         def fn(r, sv):
-            if r.stats[i] == v:
+            if i == 0 and not r.hp_width:
                 return False
-            if i == 0:
-                self._move_max_hp(r, sv, v - r.stats[0])
-            r.set_stat(i, v, sv.payload)
-            r.stats[i] = v
+            nv = self._clamp_hp_gain(r, v) if i == 0 else v
+            if r.stats[i] == nv:
+                return False
+            if i == 0 and not self._move_max_hp(r, sv, nv - r.stats[0]):
+                return False
+            r.set_stat(i, nv, sv.payload)
+            r.stats[i] = nv
         n, s = self._edit_units(fn)
-        self.maxhp_lbl.configure(text=str(u.max_hp) if u.max_hp else "—")
+        if i == 0 and u.stats[0] != v:
+            self._shown[0] = u.stats[0]
+            self.stat_vars[0].set(str(u.stats[0]))
+        self.maxhp_lbl.configure(text=str(u.max_hp) if (u.max_hp and u.hp_width) else "—")
         top = max(40, max(u.stats))
         for k, bar in enumerate(self.stat_bars):
             bar.set(u.stats[k] / top)
+        self._refresh_stat_preview()
         if n:
             self._update_copies_chip(u)
-            self.flash(f"{u.name}：{STAT_LONG[STAT_NAMES[i]]} → {v}（{self._where(n, s)}）")
+            self.flash(f"{u.name}：{STAT_LONG[STAT_NAMES[i]]} → {u.stats[i]}（{self._where(n, s)}）")
+        elif i == 0 and u.stats[0] != v:
+            self.flash(f"{u.name}：最大 HP 无法安全写入，已保持原值。", "warn")
+
+    def _refresh_stat_preview(self, live: bool = False):
+        u = self._current()
+        if not u:
+            return
+        gained = list(u.stats)
+        if live:
+            for k, var in enumerate(self.stat_vars):
+                val = self._num(var, 0, STAT_MAX)
+                if val is not None:
+                    gained[k] = val
+        preview = estimate_unit_stats(u.pid, u.job_hash, gained)
+        self.fill_caps_btn.configure(state="normal" if can_fill_caps(u.pid, u.job_hash) else "disabled")
+        if preview.move is not None and preview.vision is not None:
+            self.move_vision_lbl.configure(text=f"移动 {preview.move} · 视界 {preview.vision}")
+        else:
+            self.move_vision_lbl.configure(text="—")
+        for k, row in enumerate(preview.stats):
+            if row.over_cap:
+                tag = " · 溢出"
+                style = "CardWarn.TLabel"
+            elif row.at_cap:
+                tag = " · 满"
+                style = "CardOk.TLabel"
+            else:
+                tag = ""
+                style = "CardMuted.TLabel"
+            self.stat_total_lbls[k].configure(text=f"总计 {row.total}{tag}", style=style)
+            jmod = f"+{row.job_mod}" if row.job_mod >= 0 else str(row.job_mod)
+            jg = f"+{row.job_growth}" if row.job_growth >= 0 else str(row.job_growth)
+            self.stat_meta_lbls[k].configure(
+                text=f"基{row.base} 职{jmod} · 成长{row.total_growth}%({row.person_growth}{jg}) · 上限{row.cap}"
+            )
+
+    def fill_stat_caps(self):
+        u = self._current()
+        if not u:
+            return
+        if not can_fill_caps(u.pid, u.job_hash):
+            self.flash("缺少角色或兵种属性目录，无法按上限补满。", "warn")
+            return
+
+        def fn(r, sv):
+            if not can_fill_caps(r.pid, r.job_hash):
+                return False
+            targets = [min(STAT_MAX, max_gained_for_cap(r.pid, r.job_hash, k)) for k in range(9)]
+            changed = False
+            if r.hp_width:
+                targets[0] = self._clamp_hp_gain(r, targets[0])
+                if r.stats[0] != targets[0]:
+                    if not self._move_max_hp(r, sv, targets[0] - r.stats[0]):
+                        targets[0] = r.stats[0]
+            else:
+                targets[0] = r.stats[0]
+            for k, val in enumerate(targets):
+                if r.stats[k] != val:
+                    r.set_stat(k, val, sv.payload)
+                    r.stats[k] = val
+                    changed = True
+            return changed
+
+        n, s = self._edit_units(fn)
+        self.maxhp_lbl.configure(text=str(u.max_hp) if (u.max_hp and u.hp_width) else "—")
+        top = max(40, max(u.stats))
+        for k, v in enumerate(self.stat_vars):
+            v.set(str(u.stats[k]))
+            self.stat_bars[k].set(u.stats[k] / top)
+        self._shown.update(dict(enumerate(u.stats)))
+        self._refresh_stat_preview()
+        if n:
+            self._update_copies_chip(u)
+            self.flash(f"{u.name}：已按个人上限补满成长点（{self._where(n, s)}）", "ok")
 
     @staticmethod
-    def _move_max_hp(r, sv, delta: int):
+    def _clamp_hp_gain(r, target_gain: int) -> int:
+        """Clamp HP gain so max_hp stays within the record's storage width and unambiguous."""
+        if not r.hp_width:
+            return r.stats[0]
+        if not r.max_hp:
+            return target_gain
+        from fefw_save import is_ambiguous_hp
+        hp_min = 4 if r.hp_width == 1 else 5
+        hp_cap = 255 if r.hp_width == 1 else 999
+        max_gain = r.stats[0] + (hp_cap - r.max_hp)
+        min_gain = max(0, r.stats[0] + (hp_min - r.max_hp))
+        gain = max(min_gain, min(max_gain, target_gain))
+        new_hp = r.max_hp + (gain - r.stats[0])
+        while is_ambiguous_hp(r.hp_width, new_hp) and gain > min_gain:
+            gain -= 1
+            new_hp -= 1
+        if is_ambiguous_hp(r.hp_width, new_hp):
+            return r.stats[0]
+        return gain
+
+    @staticmethod
+    def _move_max_hp(r, sv, delta: int) -> bool:
         """Keep max HP = base + HP gained (true in every unedited save checked)."""
-        if delta and r.max_hp:
-            new = max(1, min(999, r.max_hp + delta))
-            r.set_hp(new, sv.payload)
-            r.max_hp = new
+        if not delta:
+            return True
+        if not r.max_hp or not r.hp_width:
+            return False
+        from fefw_save import is_ambiguous_hp
+        cap = 255 if r.hp_width == 1 else 999
+        new = max(1, min(cap, r.max_hp + delta))
+        if new == r.max_hp or is_ambiguous_hp(r.hp_width, new):
+            return False
+        if not r.set_hp(new, sv.payload):
+            return False
+        r.max_hp = new
+        return True
 
     def sync_copies(self):
         u = self._current()
@@ -2843,13 +2981,25 @@ class App(AdvancedMixin, tk.Tk):
             r.set_level(lv, sv.payload)
             r.set_exp(ex, sv.payload)
             r.level, r.exp = lv, ex
-            self._move_max_hp(r, sv, stats[0] - r.stats[0])
+            if r.hp_width:
+                hp_gain = self._clamp_hp_gain(r, stats[0])
+                if hp_gain != r.stats[0] and not self._move_max_hp(r, sv, hp_gain - r.stats[0]):
+                    hp_gain = r.stats[0]
+            else:
+                hp_gain = r.stats[0]
             for k, val in enumerate(stats):
-                r.set_stat(k, val, sv.payload)
-                r.stats[k] = val
+                nv = hp_gain if k == 0 else val
+                r.set_stat(k, nv, sv.payload)
+                r.stats[k] = nv
         n, s = self._edit_units(fn)
-        self._shown = {"lvl": lv, "exp": ex, **dict(enumerate(stats))}
+        self.maxhp_lbl.configure(text=str(u.max_hp) if (u.max_hp and u.hp_width) else "—")
+        top = max(40, max(u.stats))
+        for k, v in enumerate(self.stat_vars):
+            v.set(str(u.stats[k]))
+            self.stat_bars[k].set(u.stats[k] / top)
+        self._shown = {"lvl": lv, "exp": ex, **dict(enumerate(u.stats))}
         self._tree_lv(u.uid, lv)
+        self._refresh_stat_preview()
         self._update_copies_chip(u)
         self.flash(f"{u.name}：所有副本已与显示的数值一致（{self._where(n, s)}）", "ok")
 

@@ -78,17 +78,19 @@ class UnitRecord(_UnitRecord):
 
 
 def _record(f: core.SaveFile, u: core.SaveUnit) -> UnitRecord:
+    from fefw_save import _read_hp
     meta = _meta(u.person)
     lvl = f.payload[u.level_off]
     raw = f.u16(u.exp_off)
     into = raw - (lvl - 1) * 100
+    hp_val, hp_w = _read_hp(f.payload, u.level_off)
     rec = UnitRecord(base=u.start + 10, uid=u.person & 0xFFFFFFFF,
                      pid=meta["pid"], name=meta.get("name") or meta["pid"],
                      stats_off=u.start + 37, level_off=u.start + 59,
                      exp_off=u.start + 60, class_off=u.start + 14,
                      hp_off=u.start + 64, stats=list(u.stats), level=lvl,
                      exp=into if 0 <= into <= 99 else raw % 100,
-                     klass=u.klass, max_hp=f.u16(u.hp_off), hp_width=4,
+                     klass=u.klass, max_hp=hp_val, hp_width=hp_w,
                      rank_offs=[], skill_off=0, job_hash=u.klass,
                      start=u.start, classes=list(u.classes),
                      masteries=list(u.masteries))

@@ -411,19 +411,41 @@ class UnitRecord:
                 f"stats={self.stats} @{self.base:#x}>")
 
     # -- writers (payload bytearray, in place) --------------------------
-    def set_stat(self, i: int, value: int, payload: bytearray) -> None:
+    def set_stat(self, i: int, value: int, payload: bytearray) -> bool:
+        if i == 0 and not self.hp_width:
+            return False
         struct.pack_into("<H", payload, self.stats_off + 2 * i, int(value) & 0xFFFF)
+        return True
 
-    def set_hp(self, value: int, payload: bytearray) -> None:
+    def set_hp(self, value: int, payload: bytearray) -> bool:
         """Write max HP in whichever width this copy stores it (4 / 2 / 1 byte)."""
-        v = int(value) & 0xFFFFFFFF
-        w = self.hp_width or 4
+        w = self.hp_width
+        if not w:
+            return False
+        v = max(1, int(value))
+        if is_ambiguous_hp(w, v):
+            return False
+        orig = bytes(payload[self.hp_off:self.hp_off + 4])
         if w == 4:
-            struct.pack_into("<I", payload, self.hp_off, v)
+            struct.pack_into("<I", payload, self.hp_off, v & 0xFFFFFFFF)
+            target = v & 0xFFFFFFFF
         elif w == 2:
-            struct.pack_into("<H", payload, self.hp_off, v & 0xFFFF)
+            target = min(0xFFFF, v)
+            struct.pack_into("<H", payload, self.hp_off, target)
         else:
-            payload[self.hp_off] = v & 0xFF
+            target = min(0xFF, v)
+            if payload[self.hp_off + 1]:
+                payload[self.hp_off + 1] = target
+                if payload[self.hp_off] > target:
+                    payload[self.hp_off] = target
+            else:
+                payload[self.hp_off] = target
+        got, got_w = _read_hp(payload, self.level_off)
+        if got_w != w or got != target:
+            payload[self.hp_off:self.hp_off + 4] = orig
+            return False
+        self.max_hp = target
+        return True
 
     def set_level(self, value: int, payload: bytearray) -> None:
         payload[self.level_off] = int(value) & 0xFF
@@ -561,15 +583,36 @@ def find_units(payload: bytes) -> list[UnitRecord]:
     return out
 
 
+def is_ambiguous_hp(hp_width: int, value: int) -> bool:
+    """Return True if writing `value` in `hp_width` cannot round-trip with the same width."""
+    if not hp_width or value < 1:
+        return True
+    if hp_width == 1:
+        return value <= 3
+    if value < 5:
+        return True
+    hi = (value >> 8) & 0xFF
+    lo = value & 0xFF
+    return (value >> 16) == 0 and 1 <= hi <= 3 and lo <= hi
+
+
 def _read_hp(payload: bytes, b: int) -> tuple[int, int]:
-    """(value, width in bytes) for the HP field that follows the level byte."""
+    """(max_hp, width in bytes) for the HP field that follows the level byte.
+
+    Returns (0, 0) when the bytes could be either dual-u8 (0..3) or u32 (256..999).
+    """
+    if (0 <= payload[b + 5] <= payload[b + 6] <= 3
+            and payload[b + 7] == 0 and payload[b + 8] == 0
+            and payload[b + 6] != 0):
+        return 0, 0
     hp = struct.unpack_from("<I", payload, b + 5)[0]
     if 5 <= hp <= 999:
         return hp, 4
     hp16 = struct.unpack_from("<H", payload, b + 5)[0]
     if 5 <= hp16 <= 999 and payload[b + 7] == 0 and payload[b + 8] == 0:
         return hp16, 2
-    return payload[b + 5], 1
+    max_hp = payload[b + 6] if payload[b + 6] > 0 else payload[b + 5]
+    return max_hp, 1
 
 
 def _level_sig(payload: bytes, b: int) -> int | None:
@@ -959,9 +1002,9 @@ class SaveSet:
             changed = False
             for u in sv.units:
                 if u.uid == uid:
-                    fn(u, sv)
-                    changed = True
-                    touched += 1
+                    if fn(u, sv) is not False:
+                        changed = True
+                        touched += 1
             if changed:
                 sv.scan()          # offsets are stable, but keep the model fresh
         return touched

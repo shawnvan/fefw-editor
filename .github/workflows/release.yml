@@ -62,6 +62,7 @@ jobs:
           --add-data "boon_catalog.json;."
           --add-data "facility_names.json;."
           --add-data "quest_catalog.json;."
+          --add-data "unit_stats.json;."
           editor.py
 
       - name: Check the data files load
@@ -76,14 +77,15 @@ jobs:
           and len(__import__('fast_travel').catalog()) == 20
           and len(__import__('boons').catalog()) == 31
           and len(__import__('quests').catalog()['subquests']) == 181
-          and len(__import__('learnsets').catalog()['characters']) == 67"
+          and len(__import__('learnsets').catalog()['characters']) == 67
+          and __import__('unit_stats').catalog_available()"
 
       - name: Check bundled catalogs
         run: >-
           python -c "from PyInstaller.archive.readers import CArchiveReader;
           from pathlib import Path;
           ar = CArchiveReader('dist/FEFW Save Editor.exe');
-          assert all(ar.extract(p) == Path(p).read_bytes() for p in ('costume_rules.json', 'quest_catalog.json'))"
+          assert all(ar.extract(p) == Path(p).read_bytes() for p in ('costume_rules.json', 'quest_catalog.json', 'unit_stats.json'))"
 
       - name: Package
         shell: pwsh
@@ -140,6 +142,7 @@ jobs:
           --add-data "boon_catalog.json:."
           --add-data "facility_names.json:."
           --add-data "quest_catalog.json:."
+          --add-data "unit_stats.json:."
           editor.py
 
       - name: Check bundled catalogs
@@ -147,7 +150,7 @@ jobs:
           python -c "from PyInstaller.archive.readers import CArchiveReader;
           from pathlib import Path;
           ar = CArchiveReader('dist/fefw-save-editor');
-          assert all(ar.extract(p) == Path(p).read_bytes() for p in ('costume_rules.json', 'quest_catalog.json'))"
+          assert all(ar.extract(p) == Path(p).read_bytes() for p in ('costume_rules.json', 'quest_catalog.json', 'unit_stats.json'))"
 
       - name: Check the binary starts
         run: |
