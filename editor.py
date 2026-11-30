@@ -1241,6 +1241,10 @@ class App(AdvancedMixin, tk.Tk):
                    command=self.copy_unit_in).pack(fill="x")
         ttk.Button(acts, text='移除单位', style="Small.TButton",
                    command=self.remove_current_unit).pack(fill="x", pady=(6, 0))
+        self.all_lv1_exp99_btn = ttk.Button(
+            acts, text='全员设为 LV 1 · EXP 99', style="Small.TButton",
+            command=self.set_all_units_lv1_exp99)
+        self.all_lv1_exp99_btn.pack(fill="x", pady=(6, 0))
 
         main = ttk.Frame(pane)
         pane.add(main, weight=1)
@@ -1293,7 +1297,7 @@ class App(AdvancedMixin, tk.Tk):
         for label, var, fn, lo, hi in (("LV", self.lvl_var, self.commit_level, 1, 99),
                                        ("EXP", self.exp_var, self.commit_exp, 0, 99)):
             box = ttk.Frame(row, style="Card.TFrame")
-            box.pack(side="left", padx=(0, 28))
+            box.pack(side="left", padx=(0, 20))
             ttk.Label(box, text=label, style="StatName.TLabel").pack(anchor="w")
             sp = ttk.Spinbox(box, from_=lo, to=hi, width=6, textvariable=var, command=fn,
                              validate="key", validatecommand=vcmd, style="Stat.TSpinbox")
@@ -1301,18 +1305,22 @@ class App(AdvancedMixin, tk.Tk):
             self._stat_spins.append(sp)
             sp.bind("<Return>", lambda e, f=fn: f())
             sp.bind("<FocusOut>", lambda e, f=fn: f())
-        self.exp_bar = Bar(row, self, width=160, height=6)
+        self.exp_bar = Bar(row, self, width=120, height=6)
         self.exp_bar.pack(side="left", anchor="s", pady=(0, 12))
         hpbox = ttk.Frame(row, style="Card.TFrame")
-        hpbox.pack(side="left", padx=(40, 0))
+        hpbox.pack(side="left", padx=(24, 0))
         ttk.Label(hpbox, text="HP", style="StatName.TLabel").pack(anchor="w")
         self.maxhp_lbl = ttk.Label(hpbox, text="—", style="CardH1.TLabel")
         self.maxhp_lbl.pack(anchor="w")
         mvbox = ttk.Frame(row, style="Card.TFrame")
-        mvbox.pack(side="left", padx=(32, 0))
+        mvbox.pack(side="left", padx=(20, 0))
         ttk.Label(mvbox, text="移动力 / 视界", style="StatName.TLabel").pack(anchor="w")
         self.move_vision_lbl = ttk.Label(mvbox, text="—", style="CardMuted.TLabel")
         self.move_vision_lbl.pack(anchor="w", pady=(4, 0))
+        self.lv1_exp99_btn = ttk.Button(
+            row, text='设为 LV 1 · EXP 99', style="Small.TButton",
+            command=self.set_current_lv1_exp99)
+        self.lv1_exp99_btn.pack(side="right", anchor="s", pady=(0, 4))
 
         ttk.Separator(tab).pack(fill="x", pady=16)
         gh = ttk.Frame(tab, style="Card.TFrame")
@@ -2531,6 +2539,7 @@ class App(AdvancedMixin, tk.Tk):
         self.maxhp_lbl.configure(text="—")
         self.move_vision_lbl.configure(text="—")
         self.fill_caps_btn.configure(state="disabled")
+        self.lv1_exp99_btn.configure(state="disabled")
         for lbl in self.stat_total_lbls:
             lbl.configure(text="", style="CardMuted.TLabel")
         for lbl in self.stat_meta_lbls:
@@ -2746,6 +2755,7 @@ class App(AdvancedMixin, tk.Tk):
         enemy = is_enemy(u)
         for sp in self._stat_spins:
             sp.configure(state="disabled" if enemy else "normal")
+        self.lv1_exp99_btn.configure(state="disabled" if enemy else "normal")
         if enemy:
             self.copies_chip.configure(text='🔒 敌人 / NPC — 只读', style="ChipWarn.TLabel")
         else:
@@ -2818,6 +2828,104 @@ class App(AdvancedMixin, tk.Tk):
         if n:
             self._update_copies_chip(u)
             self.flash(f"{u.name}：EXP → {v}（{self._where(n, s)}）")
+
+    @staticmethod
+    def _is_enemy_person(person: int) -> bool:
+        meta = layer.unit_ids().get(person & 0xFFFFFFFF) or {}
+        pid = meta.get("pid", "")
+        return pid.startswith("PID_EN_") or pid.startswith("EN_")
+
+    def _reset_lv1_exp99_targets(self, uid: int | None = None) -> tuple[int, int] | None:
+        """Reset level to 1 and EXP to 99 across every target slot's full player roster."""
+        import unit_entries
+        want_uid = None if uid is None else (uid & 0xFFFFFFFF)
+        plan: list[tuple[SaveFile, list]] = []
+        for sv in self._targets():
+            try:
+                roster = unit_entries.roster_units(self.core_of(sv))
+            except core.SaveError as exc:
+                self.flash(f"未做更改：{os.path.basename(sv.path)} —— {exc}", "error")
+                return None
+            hits = []
+            for su in roster:
+                person = su.person & 0xFFFFFFFF
+                if want_uid is not None and person != want_uid:
+                    continue
+                if self._is_enemy_person(person):
+                    continue
+                if sv.payload[su.level_off] != 1 or struct.unpack_from("<H", sv.payload, su.exp_off)[0] != 99:
+                    hits.append(su)
+            if hits:
+                plan.append((sv, hits))
+        if not plan:
+            return 0, 0
+        touched = [sv for sv, _ in plan]
+        self.push_undo(slots=touched)
+        copies = 0
+        for sv, hits in plan:
+            for su in hits:
+                sv.payload[su.level_off] = 1
+                struct.pack_into("<H", sv.payload, su.exp_off, 99)
+                copies += 1
+            sv.scan()
+            sv._core_cache = None
+        self._touch(touched)
+        return copies, len(touched)
+
+    def _sync_unit_lv_exp_ui(self, u):
+        """Sync the unit list row, header subtitle, and LV/EXP widgets to `u`."""
+        self._shown["lvl"] = u.level
+        self._shown["exp"] = u.exp
+        self.lvl_var.set(str(u.level))
+        self.exp_var.set(str(u.exp))
+        self.exp_bar.set(min(u.exp, 100) / 100)
+        self._tree_lv(u.uid, u.level)
+        self.unit_sub.configure(text=f"{u.job}   ·   LV {u.level}   ·   {u.pid.replace('PID_', '')}")
+
+    def set_current_lv1_exp99(self):
+        """Set the currently selected party unit to LV 1, EXP 99 across target rosters."""
+        u = self._current()
+        if not u or self._read_only():
+            return
+        res = self._reset_lv1_exp99_targets(u.uid)
+        if res is None:
+            return
+        n, s = res
+        u = self._current()
+        if u is not None:
+            self._sync_unit_lv_exp_ui(u)
+            self._update_copies_chip(u)
+        if n:
+            self.refresh_classes_page()
+            name = u.name if u is not None else "该单位"
+            self.flash(f"{name}：LV → 1，EXP → 99（{self._where(n, s)}）", "ok")
+        elif u is not None:
+            self.flash(f"{u.name} 已经是 LV 1 · EXP 99。", "info")
+
+    def set_all_units_lv1_exp99(self):
+        """Set every player unit (including reserves) to LV 1, EXP 99 without touching stats or skills."""
+        if not self.sv:
+            self.flash("请先打开存档文件夹。", "info")
+            return
+        res = self._reset_lv1_exp99_targets()
+        if res is None:
+            return
+        n, s = res
+        if not n:
+            self.flash("所有己方单位均已是 LV 1 · EXP 99。", "info")
+            return
+        for r in self.sv.units:
+            if not is_enemy(r):
+                self._tree_lv(r.uid, r.level)
+        u = self._current()
+        if u is not None and not is_enemy(u):
+            self._sync_unit_lv_exp_ui(u)
+            self._update_copies_chip(u)
+        self.refresh_classes_page()
+        self.flash(
+            f"已将全员设为 LV 1 · EXP 99（{self._where(n, s)}，未改动属性与技能）",
+            "ok",
+        )
 
     def commit_stat(self, i: int):
         u = self._current()

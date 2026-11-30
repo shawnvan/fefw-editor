@@ -448,7 +448,9 @@ class UnitRecord:
         return True
 
     def set_level(self, value: int, payload: bytearray) -> None:
-        payload[self.level_off] = int(value) & 0xFF
+        lvl = int(value) & 0xFF
+        payload[self.level_off] = lvl
+        self.level = lvl
 
     def set_exp(self, value: int, payload: bytearray) -> None:
         """EXP into the level (0-99); the save stores the running total."""
