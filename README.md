@@ -50,6 +50,10 @@
 - **单位属性总计预览与按上限补满**。在「单位 → 属性」中实时估算并显示每项属性的「总计」
   （个人基础 + 成长［受个人上限约束］ + 职业补正）、基础值、职业补正、成长率与个人上限，
   并显示当前职业的移动力与视界；点击「按个人上限补满」可一键补满升级成长点并同步最大 HP（写入受记录存储宽度保护）。
+- **单位快捷重置 LV 1 · EXP 99**。在单位列表操作区提供「全员设为 LV 1 · EXP 99」，
+  在角色「状态」页提供「设为 LV 1 · EXP 99」快捷按钮。
+  按目标槽位的完整玩家名册（含主队、后备与同路线镜像槽位）仅重置己方单位的等级与经验以便快速练级，
+  不改动属性、特技、技能与持有物品，也不提交输入框中未应用的属性修改，并支持撤销/重做。
 - **支援解锁条件与快捷勾选**。在「支援情报」中展示各阶段支援对话的解锁条件与基于当前存档的实时达成评估，
   并支持直接勾选 C / B / A / S 对话标记。
 
@@ -69,7 +73,7 @@
 
 | Page | What |
 |---|---|
-| **Units (单位)** | Level, EXP, HP and stat gains (with live total stat, growth, cap and movement/vision previews, plus one-click fill to personal caps); carried items; classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, or change its **Unit #**, with duplicate checks. |
+| **Units (单位)** | Level, EXP (including one-click LV 1 / EXP 99 reset for a single unit or the whole player roster), HP and stat gains (with live total stat, growth, cap and movement/vision previews, plus one-click fill to personal caps); carried items; classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, or change its **Unit #**, with duplicate checks. |
 | **Convoy (道具袋)** | Add, swap or remove items and materials (including Building Materials), change quantities, stock all materials, and repair damaged storage lists. |
 | **Gold (金币)** | View and set the amount held in the selected save. |
 | **Player** | Gold, renown EXP and Karma Shards; difficulty, mode and playthrough number; Part 1/2 and Eshmel Part 3 chapter selection, optional chapter-start files, and **Troubleshoot Progress**. |
