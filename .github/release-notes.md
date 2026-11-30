@@ -8,6 +8,7 @@
 ### 修复与改进 / Fixes & Improvements
 - **角色编辑后切换性能优化**：在仅修改单位等级、经验或属性的原地写入后保留着装标记缓存，`core_of()` 在 `GameUserData` 未变时继承标志表扫描缓存，并在切换角色读取持有物品与战技/特技列表时复用已解码的存档对象，消除修改后未保存切换下一角色时的重复全量扫描卡顿。
 - **HP 存储宽度安全校验与打包资源检查**：在 `fefw_save.py` 中加强 `hp_width` 歧义区间与单字节/双字节/四字节 HP 写入回读校验，防止最大 HP 改写越界或解析歧义；`.github/workflows/release.yml` 已将 `unit_stats.json` 纳入打包产物并在构建阶段验证加载与完整性。
+- **客户端应用图标**：将丹提（Dante）头像（`icons/units/dante.png`）制作成多分辨率 `icons/app.ico` 并作为主窗口、子弹窗与 Windows `.exe` 的应用图标。
 
 ## Download
 

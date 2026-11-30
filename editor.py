@@ -27,7 +27,7 @@ sys.path.insert(0, HERE)
 # fefw_layer re-exports all of fefw_save and answers the structural questions
 # (units, item slots, skill lists, convoy, gold) from fefw_core, which reads the
 # save's own block table / unit pool / object tree instead of pattern-matching.
-from fefw_layer import USER_DIR, current_gold  # noqa: E402
+from fefw_layer import DATA_DIR, USER_DIR, current_gold  # noqa: E402
 from fefw_layer import set_gold as write_gold  # noqa: E402
 from fefw_layer import (GRADES, ITEM_KINDS, SKILL_NAMES, SKILL_THRESHOLDS,  # noqa: E402
                         STAT_NAMES, SaveError, SaveFile, live_convoy, set_convoy_item,
@@ -500,6 +500,7 @@ class App(AdvancedMixin, tk.Tk):
     def __init__(self, folder: str | None = None):
         super().__init__()
         self.title(APP_NAME)
+        self._apply_app_icon()
         self.ui_scale = _install_scaling(self)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(self.px(1360), sw - 40), min(self.px(900), sh - 80)
@@ -881,6 +882,31 @@ class App(AdvancedMixin, tk.Tk):
         self._combos.append(cb)
 
     # ------------------------------------------------------------- images
+    @staticmethod
+    def _resource_path(*parts: str) -> str | None:
+        for base in dict.fromkeys((USER_DIR, DATA_DIR)):
+            path = os.path.join(base, *parts)
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def _apply_app_icon(self):
+        png = self._resource_path("icons", "units", "dante.png")
+        if png:
+            try:
+                img = tk.PhotoImage(file=png)
+                self._app_icon = img
+                self.iconphoto(True, img)
+            except tk.TclError:
+                pass
+        if sys.platform == "win32":
+            ico = self._resource_path("icons", "app.ico")
+            if ico:
+                try:
+                    self.iconbitmap(default=ico)
+                except tk.TclError:
+                    pass
+
     def _dot(self, color: str, size: int = 12) -> tk.PhotoImage:
         key = ("dot", color, size)
         img = self._img_cache.get(key)
