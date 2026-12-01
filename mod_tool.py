@@ -1,0 +1,260 @@
+"""mod_tool.py - CLI for inspecting, diffing, extracting, and building FEFW RomFS mods.
+
+Usage:
+  python mod_tool.py diff <vanilla_gamedata_dir> <mod_gamedata_dir> [--out <diff_dir>]
+  python mod_tool.py inspect <bin_file> [--table <name>] [--key <row_or_group_key>]
+  python mod_tool.py verify <bin_or_dir>...
+  python mod_tool.py extract <vanilla_root> <mod_dir> <project_dir> [--name <mod_name>]
+  python mod_tool.py build <vanilla_root> <project_dir> <out_romfs_dir>
+  python mod_tool.py map-list <vanilla_root> [--search <text>]
+  python mod_tool.py map-preset <vanilla_root> <out_romfs_dir> [--stages SC11_07,...] [--level-delta N] [--stat-add N] [--stat-scale F] [--drop-mode none|first|all] [--add-drop IID_...]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import gamedata_bin as gb
+import map_config as mc
+import mod_project as mp
+
+
+def _summarize_table_diff(tdiff: dict[str, Any]) -> str:
+    if tdiff.get("status") == "added_table":
+        return "added table"
+    if "groups" in tdiff:
+        added_g = sum(1 for g in tdiff["groups"].values() if g.get("status") == "added_group")
+        rem_g = sum(1 for g in tdiff["groups"].values() if g.get("status") == "removed_group")
+        mod_g = len(tdiff["groups"]) - added_g - rem_g
+        parts = []
+        if added_g:
+            parts.append(f"+{added_g} groups")
+        if rem_g:
+            parts.append(f"-{rem_g} groups")
+        if mod_g:
+            parts.append(f"~{mod_g} groups")
+        return ", ".join(parts)
+    parts = []
+    if "added" in tdiff:
+        parts.append(f"+{len(tdiff['added'])} rows")
+    if "removed" in tdiff:
+        parts.append(f"-{len(tdiff['removed'])} rows")
+    if "modified" in tdiff:
+        parts.append(f"~{len(tdiff['modified'])} rows")
+    return ", ".join(parts)
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    van_dir: Path = args.vanilla_dir
+    mod_dir: Path = args.mod_dir
+    out_dir: Path | None = args.out
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    summary: dict[str, Any] = {}
+    mod_bins = sorted(p for p in mod_dir.rglob("*.bin") if p.name != "Data.bin")
+    for mod_path in mod_bins:
+        rel = mod_path.relative_to(mod_dir).as_posix()
+        van_path = van_dir / rel
+        if not van_path.is_file():
+            print(f"[NEW] {rel}")
+            summary[rel] = {"status": "new_file"}
+            continue
+        van_bf = gb.read_bin(van_path)
+        mod_bf = gb.read_bin(mod_path)
+        diff = gb.diff_bins(van_bf, mod_bf)
+        tables = diff["tables"]
+        if not tables:
+            print(f"[SAME] {rel}")
+            continue
+        desc = "; ".join(f"{t}: {_summarize_table_diff(td)}" for t, td in tables.items())
+        print(f"[DIFF] {rel} -> {desc}")
+        summary[rel] = {t: _summarize_table_diff(td) for t, td in tables.items()}
+        if out_dir is not None:
+            dest = out_dir / (rel + ".diff.json")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(diff, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if out_dir is not None:
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"Wrote diffs -> {out_dir}")
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    bf = gb.read_bin(args.bin_file)
+    out: dict[str, Any] = {"tables": []}
+    for t in bf.tables:
+        if args.table and t.name != args.table:
+            continue
+        if t.kind == 1:
+            rows = [
+                gb.row_to_dict(r) for r in t.rows
+                if not args.key or r.key == args.key
+            ]
+            out["tables"].append({
+                "name": t.name, "kind": t.kind, "version": hex(t.version),
+                "row_count": len(t.rows), "matched": len(rows), "rows": rows[:args.limit],
+            })
+        else:
+            groups = []
+            for g in t.groups:
+                if args.key and g.name != args.key:
+                    continue
+                groups.append({
+                    "name": g.name,
+                    "row_count": len(g.rows),
+                    "rows": [gb.row_to_dict(r) for r in g.rows[:args.limit]],
+                })
+            out["tables"].append({
+                "name": t.name, "kind": t.kind, "version": hex(t.version),
+                "group_count": len(t.groups), "groups": groups[:args.limit],
+            })
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    targets: list[Path] = []
+    for p in args.paths:
+        if p.is_file():
+            targets.append(p)
+        elif p.is_dir():
+            targets.extend(sorted(f for f in p.rglob("*.bin") if f.name != "Data.bin"))
+    failed = 0
+    for p in targets:
+        bf1 = gb.read_bin(p)
+        raw = gb.write_bin(bf1)
+        bf2 = gb.read_bin(raw)
+        diff = gb.diff_bins(bf1, bf2)
+        if diff["tables"] or len(bf1.tables) != len(bf2.tables):
+            failed += 1
+            print(f"FAIL: {p}")
+    print(f"Verified {len(targets) - failed} / {len(targets)} .bin files (failed={failed})")
+    return 1 if failed else 0
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    manifest = mp.extract_mod_project(
+        args.vanilla_root, args.mod_dir, args.project_dir, name=args.name
+    )
+    print(
+        f"Extracted mod project '{manifest['name']}' -> {args.project_dir} "
+        f"(gamedata={len(manifest['gamedata_patches'])}, "
+        f"terrains={len(manifest['terrain_patches'])}, "
+        f"msg={len(manifest['msg_patches'])}, "
+        f"assets={manifest['asset_files_count']})"
+    )
+    return 0
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    counts = mp.build_mod(
+        args.vanilla_root, args.project_dir, args.out_romfs_dir, clean=not args.no_clean
+    )
+    print(
+        f"Built romfs mod -> {args.out_romfs_dir} "
+        f"(gamedata={counts['gamedata']}, terrains={counts['terrains']}, "
+        f"msg={counts['msg']}, assets={counts['assets']})"
+    )
+    return 0
+
+
+def cmd_map_list(args: argparse.Namespace) -> int:
+    sess = mc.MapConfigSession(args.vanilla_root)
+    q = (args.search or "").strip().lower()
+    for st in sess.stages():
+        if q and q not in f"{st.stage_id} {st.title} {st.dispos_name} {st.terrain_name}".lower():
+            continue
+        en_cnt = sess.stage_enemy_count(st)
+        sub_c, base_c = sess.stage_chests(st)
+        print(
+            f"{st.stage_id:10s} | {st.title:20s} | dispos={st.dispos_name:15s} "
+            f"| terr={st.terrain_name:6s} | enemies={en_cnt:2d} | chests={len(sub_c)+len(base_c)}"
+        )
+    return 0
+
+
+def cmd_map_preset(args: argparse.Namespace) -> int:
+    sess = mc.MapConfigSession(args.vanilla_root, args.base_mod)
+    stage_ids = [s.strip() for s in args.stages.split(",") if s.strip()] if args.stages else None
+    report = sess.apply_preset(
+        stage_ids,
+        level_delta=args.level_delta,
+        stat_add=args.stat_add,
+        stat_scale=args.stat_scale,
+        drop_mode=args.drop_mode,
+        add_drop_item=args.add_drop,
+    )
+    if args.project_out:
+        manifest = sess.export_project(args.project_out)
+        print(f"Exported project -> {args.project_out} ({manifest['gamedata_patches']})")
+    counts = sess.export_romfs(args.out_romfs_dir)
+    print(f"Preset report={report}, exported romfs={counts} -> {args.out_romfs_dir}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_diff = sub.add_parser("diff", help="Diff mod GameData/*.bin against vanilla GameData/")
+    p_diff.add_argument("vanilla_dir", type=Path)
+    p_diff.add_argument("mod_dir", type=Path)
+    p_diff.add_argument("--out", type=Path, default=None)
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_insp = sub.add_parser("inspect", help="Inspect tables/rows inside a .bin file")
+    p_insp.add_argument("bin_file", type=Path)
+    p_insp.add_argument("--table", default="")
+    p_insp.add_argument("--key", default="")
+    p_insp.add_argument("--limit", type=int, default=20)
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_ver = sub.add_parser("verify", help="Verify read -> write -> read round-trip")
+    p_ver.add_argument("paths", nargs="+", type=Path)
+    p_ver.set_defaults(func=cmd_verify)
+
+    p_ext = sub.add_parser("extract", help="Extract an existing mod into an editable patch project")
+    p_ext.add_argument("vanilla_root", type=Path)
+    p_ext.add_argument("mod_dir", type=Path)
+    p_ext.add_argument("project_dir", type=Path)
+    p_ext.add_argument("--name", default=None)
+    p_ext.set_defaults(func=cmd_extract)
+
+    p_bld = sub.add_parser("build", help="Build a playable romfs/ mod from a patch project")
+    p_bld.add_argument("vanilla_root", type=Path)
+    p_bld.add_argument("project_dir", type=Path)
+    p_bld.add_argument("out_romfs_dir", type=Path)
+    p_bld.add_argument("--no-clean", action="store_true")
+    p_bld.set_defaults(func=cmd_build)
+
+    p_ml = sub.add_parser("map-list", help="List stages, enemies, and chest counts")
+    p_ml.add_argument("vanilla_root", type=Path)
+    p_ml.add_argument("--search", default="")
+    p_ml.set_defaults(func=cmd_map_list)
+
+    p_mp = sub.add_parser("map-preset", help="Apply batch enemy/drop preset and export romfs mod")
+    p_mp.add_argument("vanilla_root", type=Path)
+    p_mp.add_argument("out_romfs_dir", type=Path)
+    p_mp.add_argument("--base-mod", type=Path, default=None)
+    p_mp.add_argument("--stages", default="", help="Comma-separated stage IDs (empty = all)")
+    p_mp.add_argument("--level-delta", type=int, default=0)
+    p_mp.add_argument("--stat-add", type=int, default=0)
+    p_mp.add_argument("--stat-scale", type=float, default=1.0)
+    p_mp.add_argument("--drop-mode", choices=("none", "first", "all"), default="none")
+    p_mp.add_argument("--add-drop", default="")
+    p_mp.add_argument("--project-out", type=Path, default=None)
+    p_mp.set_defaults(func=cmd_map_preset)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

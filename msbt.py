@@ -11,7 +11,8 @@ import struct
 
 
 def _raw(path: str) -> bytes:
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     if path.endswith(".zst"):
         import zstandard
         data = zstandard.ZstdDecompressor().decompressobj().decompress(data)
@@ -122,3 +123,217 @@ def english_dir(msg_dir: str) -> str:
         if os.path.isdir(os.path.join(msg_dir, name)):
             return os.path.join(msg_dir, name)
     return os.path.join(msg_dir, "EUen")
+
+
+# ---------------------------------------------------------------------------
+# Lossless MSBT parser / patcher / writer (supports LBL1, ATO1, ATR1, TSY1, TXT2, AOCM)
+# ---------------------------------------------------------------------------
+def _lbl1_hash(label: str, num_buckets: int) -> int:
+    h = 0
+    for b in label.encode("ascii"):
+        h = (h * 0x492 + b) & 0xFFFFFFFF
+    return h % num_buckets
+
+
+class MsbtDocument:
+    """Lossless in-memory MSBT document supporting adding/updating/removing labeled texts."""
+
+    def __init__(self, raw: bytes):
+        if raw[:8] != b"MsgStdBn":
+            raise ValueError("Not a valid MSBT binary")
+        self.header = bytearray(raw[:32])
+        self.utf16 = raw[0x0C] == 1
+        sec_cnt = struct.unpack_from("<H", raw, 14)[0]
+        self.sections: list[tuple[str, bytearray]] = []
+        pos = 32
+        for _ in range(sec_cnt):
+            tag = raw[pos:pos + 4].decode("ascii")
+            ssz = struct.unpack_from("<I", raw, pos + 4)[0]
+            self.sections.append((tag, bytearray(raw[pos + 16:pos + 16 + ssz])))
+            pos += 16 + ((ssz + 15) & ~15)
+
+        sec_map = {t: b for t, b in self.sections}
+        # Parse LBL1
+        lbl = sec_map["LBL1"]
+        self.num_buckets = struct.unpack_from("<I", lbl, 0)[0]
+        self.labels: dict[str, int] = {}
+        for k in range(self.num_buckets):
+            cnt, off = struct.unpack_from("<II", lbl, 4 + 8 * k)
+            at = off
+            for _ in range(cnt):
+                ln = lbl[at]
+                name = lbl[at + 1:at + 1 + ln].decode("ascii")
+                idx = struct.unpack_from("<I", lbl, at + 1 + ln)[0]
+                self.labels[name] = idx
+                at += 1 + ln + 4
+
+        # Parse TXT2 as raw entry byte slices to preserve control tags in untouched lines
+        txt = sec_map["TXT2"]
+        cnt = struct.unpack_from("<I", txt, 0)[0]
+        offs = [struct.unpack_from("<I", txt, 4 + 4 * k)[0] for k in range(cnt)]
+        ends = offs[1:] + [len(txt)]
+        self.txt_entries: list[bytes] = [bytes(txt[offs[k]:ends[k]]) for k in range(cnt)]
+
+    def _encode_text(self, text: str) -> bytes:
+        if self.utf16:
+            return text.encode("utf-16-le") + b"\x00\x00"
+        return text.encode("utf-8") + b"\x00"
+
+    def _decode_entry(self, blob: bytes) -> str:
+        if self.utf16:
+            return strip_tags(blob.decode("utf-16-le", "replace")).split("\x00")[0].strip()
+        end = blob.find(b"\x00")
+        s = blob[:end if end >= 0 else len(blob)].decode("utf-8", "replace")
+        return s.split("\x0e")[0].strip()
+
+    def get_texts(self) -> dict[str, str]:
+        return {
+            name: self._decode_entry(self.txt_entries[idx])
+            for name, idx in self.labels.items()
+            if 0 <= idx < len(self.txt_entries)
+        }
+
+    def set_text(self, label: str, text: str) -> None:
+        blob = self._encode_text(text)
+        if label in self.labels:
+            self.txt_entries[self.labels[label]] = blob
+            return
+        new_idx = len(self.txt_entries)
+        self.txt_entries.append(blob)
+        self.labels[label] = new_idx
+        self._append_auxiliary_entry()
+
+    def remove_label(self, label: str) -> bool:
+        if label not in self.labels:
+            return False
+        del self.labels[label]
+        return True
+
+    def _append_auxiliary_entry(self) -> None:
+        """Keep ATR1, TSY1, and AOCM counts aligned with TXT2 when adding a new message."""
+        sec_map = {t: b for t, b in self.sections}
+        if "ATR1" in sec_map:
+            atr = sec_map["ATR1"]
+            cnt, attr_sz = struct.unpack_from("<II", atr, 0)
+            old_table_end = 8 + cnt * attr_sz
+            tail = bytes(atr[old_table_end:])
+            # Determine string-offset fields inside each attribute record from ATO1 (if present)
+            str_field_offs: list[int] = []
+            if "ATO1" in sec_map and attr_sz > 0:
+                ato = sec_map["ATO1"]
+                vals = [v for v in struct.unpack_from(f"<{len(ato) // 4}I", ato, 0) if v != 0xFFFFFFFF]
+                for i, off in enumerate(vals):
+                    nxt = vals[i + 1] if i + 1 < len(vals) else attr_sz
+                    if nxt - off == 4 and off + 4 <= attr_sz:
+                        str_field_offs.append(off)
+            # Shift existing records' trailing-pool offsets by +attr_sz
+            new_records = bytearray(atr[8:old_table_end])
+            for r in range(cnt):
+                rbase = r * attr_sz
+                for foff in str_field_offs:
+                    val = struct.unpack_from("<I", new_records, rbase + foff)[0]
+                    if val >= old_table_end:
+                        struct.pack_into("<I", new_records, rbase + foff, val + attr_sz)
+            # Append a clean record pointing string offsets at an empty NUL in tail (or cloned defaults)
+            new_rec = bytearray(attr_sz)
+            if attr_sz > 0:
+                nul_pos = tail.find(b"\x00")
+                if nul_pos < 0:
+                    tail += b"\x00"
+                    nul_pos = len(tail) - 1
+                new_tail_off = 8 + (cnt + 1) * attr_sz + nul_pos
+                for foff in str_field_offs:
+                    struct.pack_into("<I", new_rec, foff, new_tail_off)
+            sec_map["ATR1"][:] = struct.pack("<II", cnt + 1, attr_sz) + new_records + new_rec + tail
+
+        if "TSY1" in sec_map:
+            tsy = sec_map["TSY1"]
+            default_style = tsy[-4:] if len(tsy) >= 4 else b"\x00\x00\x00\x00"
+            tsy.extend(default_style)
+
+        if "AOCM" in sec_map:
+            aocm = sec_map["AOCM"]
+            if len(aocm) >= 2:
+                cnt = struct.unpack_from("<H", aocm, 0)[0]
+                struct.pack_into("<H", aocm, 0, cnt + 1)
+                aocm.append(0xFF)
+
+    def to_bytes(self) -> bytes:
+        # Rebuild LBL1
+        buckets: list[list[tuple[str, int]]] = [[] for _ in range(self.num_buckets)]
+        for label, idx in self.labels.items():
+            buckets[_lbl1_hash(label, self.num_buckets)].append((label, idx))
+        lbl_hdr = bytearray(4 + 8 * self.num_buckets)
+        struct.pack_into("<I", lbl_hdr, 0, self.num_buckets)
+        lbl_body = bytearray()
+        for k, entries in enumerate(buckets):
+            struct.pack_into("<II", lbl_hdr, 4 + 8 * k, len(entries), len(lbl_hdr) + len(lbl_body))
+            for label, idx in entries:
+                enc = label.encode("ascii")
+                lbl_body.append(len(enc))
+                lbl_body.extend(enc)
+                lbl_body.extend(struct.pack("<I", idx))
+
+        # Rebuild TXT2
+        n_txt = len(self.txt_entries)
+        txt_hdr = bytearray(4 + 4 * n_txt)
+        struct.pack_into("<I", txt_hdr, 0, n_txt)
+        txt_body = bytearray()
+        for k, blob in enumerate(self.txt_entries):
+            struct.pack_into("<I", txt_hdr, 4 + 4 * k, len(txt_hdr) + len(txt_body))
+            txt_body.extend(blob)
+
+        out_secs = []
+        for tag, buf in self.sections:
+            if tag == "LBL1":
+                sec_bytes = bytes(lbl_hdr) + bytes(lbl_body)
+            elif tag == "TXT2":
+                sec_bytes = bytes(txt_hdr) + bytes(txt_body)
+            else:
+                sec_bytes = bytes(buf)
+            out_secs.append((tag, sec_bytes))
+
+        body = bytearray()
+        for tag, sec_bytes in out_secs:
+            body.extend(tag.encode("ascii"))
+            body.extend(struct.pack("<I", len(sec_bytes)))
+            body.extend(b"\x00" * 8)
+            body.extend(sec_bytes)
+            rem = len(sec_bytes) & 15
+            if rem:
+                body.extend(b"\xab" * (16 - rem))
+
+        hdr = bytearray(self.header)
+        struct.pack_into("<H", hdr, 14, len(out_secs))
+        struct.pack_into("<I", hdr, 18, 32 + len(body))
+        return bytes(hdr) + bytes(body)
+
+
+def load_doc(path: str) -> MsbtDocument:
+    return MsbtDocument(_raw(path))
+
+
+def save_doc(doc: MsbtDocument, path: str, *, level: int = 19) -> None:
+    raw = doc.to_bytes()
+    if path.endswith(".zst"):
+        import zstandard
+        raw = zstandard.ZstdCompressor(level=level).compress(raw)
+    with open(path, "wb") as fh:
+        fh.write(raw)
+
+
+def diff_msbt(vanilla_path: str, mod_path: str) -> dict[str, dict[str, str]]:
+    van = read(vanilla_path) if vanilla_path else {}
+    mod = read(mod_path)
+    added = {k: v for k, v in mod.items() if k not in van}
+    modified = {k: v for k, v in mod.items() if k in van and van[k] != v}
+    removed = [k for k in van if k not in mod]
+    out: dict = {}
+    if added:
+        out["added"] = added
+    if modified:
+        out["modified"] = modified
+    if removed:
+        out["removed"] = removed
+    return out
+
