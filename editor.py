@@ -3025,7 +3025,9 @@ class App(AdvancedMixin, tk.Tk):
                 if val is not None:
                     gained[k] = val
         preview = estimate_unit_stats(u.pid, u.job_hash, gained)
-        self.fill_caps_btn.configure(state="normal" if can_fill_caps(u.pid, u.job_hash) else "disabled")
+        self.fill_caps_btn.configure(
+            state="normal" if (not is_enemy(u) and can_fill_caps(u.pid, u.job_hash)) else "disabled"
+        )
         if preview.move is not None and preview.vision is not None:
             self.move_vision_lbl.configure(text=f"移动 {preview.move} · 视界 {preview.vision}")
         else:
@@ -3049,7 +3051,7 @@ class App(AdvancedMixin, tk.Tk):
 
     def fill_stat_caps(self):
         u = self._current()
-        if not u:
+        if not u or self._read_only():
             return
         if not can_fill_caps(u.pid, u.job_hash):
             self.flash("缺少角色或兵种属性目录，无法按上限补满。", "warn")
