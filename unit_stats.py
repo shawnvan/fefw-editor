@@ -11,6 +11,7 @@ from fefw_core import id_hash
 CATALOG_PATH = Path(__file__).with_name("unit_stats.json")
 DEFAULT_CAPS = [99] * 9
 ZERO_VEC = [0] * 9
+MOVE_MAX = 16
 
 _CACHE: dict | None = None
 
@@ -68,12 +69,15 @@ class UnitStatPreview:
     vision: int | None
     has_person: bool
     has_job: bool
+    base_move: int | None = None
+    move_gain: int = 0
 
 
 def estimate_unit_stats(
     pid: str | int | None,
     job_hash: int | str | None,
     gained_stats: list[int] | tuple[int, ...],
+    move_gain: int = 0,
 ) -> UnitStatPreview:
     """Compute estimated total stats, growth rates, and caps for a unit."""
     cat = _load_catalog()
@@ -116,10 +120,13 @@ def estimate_unit_stats(
             total_growth=pg + jg,
         ))
 
+    base_move = None
     move = None
     vision = None
+    gain = int(move_gain)
     if j_entry is not None:
-        move = j_entry.get("move", 0) + (p_entry.get("move", 0) if p_entry else 0)
+        base_move = j_entry.get("move", 0) + (p_entry.get("move", 0) if p_entry else 0)
+        move = base_move + gain
         vision = j_entry.get("vision", 0) + (p_entry.get("vision", 0) if p_entry else 0)
 
     return UnitStatPreview(
@@ -128,6 +135,8 @@ def estimate_unit_stats(
         vision=vision,
         has_person=p_entry is not None,
         has_job=j_entry is not None,
+        base_move=base_move,
+        move_gain=gain,
     )
 
 

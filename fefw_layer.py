@@ -41,7 +41,8 @@ def _meta(person: int) -> dict:
 
 _BASE_SLOTS = ("base", "uid", "pid", "name", "stats_off", "level_off", "exp_off",
                "hp_off", "class_off", "stats", "level", "exp", "max_hp", "klass",
-               "rank_offs", "skill_off", "job_hash", "hp_width")
+               "rank_offs", "skill_off", "job_hash", "hp_width",
+               "move_off", "move_gain")
 
 
 class UnitRecord(_UnitRecord):
@@ -92,6 +93,7 @@ def _record(f: core.SaveFile, u: core.SaveUnit) -> UnitRecord:
                      exp=into if 0 <= into <= 99 else raw % 100,
                      klass=u.klass, max_hp=hp_val, hp_width=hp_w,
                      rank_offs=[], skill_off=0, job_hash=u.klass,
+                     move_off=u.move_off, move_gain=u.move_gain,
                      start=u.start, classes=list(u.classes),
                      masteries=list(u.masteries))
     return rec
