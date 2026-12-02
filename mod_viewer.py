@@ -740,10 +740,12 @@ class ModViewerApp(tk.Tk):
         data = json.loads(path.read_text(encoding="utf-8"))
         entries: list[dict[str, Any]] = []
         w, h = data.get("width", 0), data.get("height", 0)
+        raw_unders = data.get("unders", [])
+        stride = 32 if len(raw_unders) == 1024 else w
         chests_base = [
-            (idx % w, idx // w, tid)
-            for idx, tid in enumerate(data.get("unders", []))
-            if "宝箱" in tid
+            (idx % stride, idx // stride, tid)
+            for idx, tid in enumerate(raw_unders)
+            if "宝箱" in tid and stride > 0 and (idx % stride) < w and (idx // stride) < h
         ]
         entries.append({
             "table": path.stem, "group": "基础地图", "status": "地形", "tag": "",

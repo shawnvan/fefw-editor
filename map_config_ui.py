@@ -8,6 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import gamedata_bin as gb
+from map_canvas import MapCanvasFrame
 import map_config as mc
 
 _DERIVED_ITEM_RE = re.compile(r"(＋[０-９0-9]+|_チュートリアル|_SC\d+|_SCXX)")
@@ -197,9 +198,9 @@ class MapConfigEditorFrame(ttk.Frame):
         sb.pack(side="right", fill="y")
         self.stage_tree.bind("<<TreeviewSelect>>", self._on_stage_select)
 
-        # ---- Pane 2: units + chests on selected stage
+        # ---- Pane 2: tactical map + units + chests on selected stage
         mid = ttk.Frame(paned, style="Card.TFrame", padding=8)
-        paned.add(mid, weight=3)
+        paned.add(mid, weight=4)
 
         stage_bar = ttk.Frame(mid, style="Card.TFrame")
         stage_bar.pack(fill="x")
@@ -221,8 +222,23 @@ class MapConfigEditorFrame(ttk.Frame):
         ttk.Entry(lv_bar, textvariable=self.st_abs_lv, width=5).pack(side="left", padx=(4, 8))
         ttk.Button(lv_bar, text="应用关卡等级", command=self._apply_stage_levels).pack(side="left")
 
-        ttk.Label(mid, text="配置单位（敌军 / 增援 / 我方）", style="Muted.TLabel").pack(anchor="w")
-        u_wrap = ttk.Frame(mid, style="Card.TFrame")
+        mid_paned = ttk.PanedWindow(mid, orient="vertical")
+        mid_paned.pack(fill="both", expand=True)
+
+        self.map_canvas = MapCanvasFrame(
+            mid_paned,
+            palette=self.p,
+            on_select_unit=self._on_map_select_unit,
+            on_select_chest=self._on_map_select_chest,
+            on_tile_action=self._on_map_tile_action,
+        )
+        mid_paned.add(self.map_canvas, weight=3)
+
+        list_panel = ttk.Frame(mid_paned, style="Card.TFrame", padding=(0, 6, 0, 0))
+        mid_paned.add(list_panel, weight=2)
+
+        ttk.Label(list_panel, text="配置单位（敌军 / 增援 / 我方）", style="Muted.TLabel").pack(anchor="w")
+        u_wrap = ttk.Frame(list_panel, style="Card.TFrame")
         u_wrap.pack(fill="both", expand=True, pady=(2, 6))
         self.unit_tree = ttk.Treeview(
             u_wrap, columns=("lv", "pos", "items"), show="tree headings", selectmode="browse"
@@ -242,8 +258,8 @@ class MapConfigEditorFrame(ttk.Frame):
         usb.pack(side="right", fill="y")
         self.unit_tree.bind("<<TreeviewSelect>>", self._on_unit_select)
 
-        ttk.Label(mid, text="地图宝箱（来自 Terrains/*.txt）", style="Muted.TLabel").pack(anchor="w")
-        c_wrap = ttk.Frame(mid, style="Card.TFrame", height=140)
+        ttk.Label(list_panel, text="地图宝箱（来自 Terrains/*.txt）", style="Muted.TLabel").pack(anchor="w")
+        c_wrap = ttk.Frame(list_panel, style="Card.TFrame", height=110)
         c_wrap.pack(fill="x", pady=(2, 0))
         c_wrap.pack_propagate(False)
         self.chest_tree = ttk.Treeview(
@@ -456,6 +472,16 @@ class MapConfigEditorFrame(ttk.Frame):
                 continue
             self.stage_tree.insert("", "end", iid=st.stage_id, text=st.stage_id, values=(st.title, st.terrain_name))
 
+    def _refresh_map_canvas(self) -> None:
+        sel_unit = (self._cur_unit[0], self._cur_unit[1]) if self._cur_unit else None
+        self.map_canvas.set_data(
+            self.session,
+            self._cur_stage,
+            only_enemies=self.only_enemies.get(),
+            selected_unit=sel_unit,
+            selected_chest=self._cur_chest,
+        )
+
     def _on_stage_select(self, _e=None) -> None:
         sel = self.stage_tree.selection()
         if not sel or not self.session:
@@ -464,19 +490,26 @@ class MapConfigEditorFrame(ttk.Frame):
         if st is None:
             return
         self._cur_stage = st
+        self._cur_unit = None
+        self._cur_person = None
+        self._cur_chest = None
         self.stage_lbl.configure(text=f"{st.stage_id} · {st.title} ({st.dispos_name} / {st.terrain_name})")
         self.st_rel_lv.set(str(st.rel_level))
         self.st_abs_lv.set(str(st.abs_level))
-        self._refresh_stage_units()
-        self._refresh_stage_chests()
+        self._refresh_stage_units(redraw_map=False)
+        self._refresh_stage_chests(redraw_map=False)
+        self._refresh_map_canvas()
 
-    def _refresh_stage_units(self) -> None:
+    def _refresh_stage_units(self, *, redraw_map: bool = True) -> None:
         self.unit_tree.delete(*self.unit_tree.get_children())
         self._unit_rows.clear()
         st = self._cur_stage
         if not st or not self.session:
+            if redraw_map:
+                self._refresh_map_canvas()
             return
         only_en = self.only_enemies.get()
+        cur_uid = f"U:{self._cur_unit[0]}:{self._cur_unit[1]}" if self._cur_unit else None
         for grp in self.session.dispos_groups(st):
             gid = f"G:{grp.name}"
             inserted_grp = False
@@ -508,12 +541,19 @@ class MapConfigEditorFrame(ttk.Frame):
                     values=(lv, pos, " / ".join(items_txt)),
                     tags=("drop",) if has_drop else (),
                 )
+        if cur_uid and cur_uid in self._unit_rows:
+            self.unit_tree.selection_set(cur_uid)
+            self.unit_tree.see(cur_uid)
+        if redraw_map:
+            self._refresh_map_canvas()
 
-    def _refresh_stage_chests(self) -> None:
+    def _refresh_stage_chests(self, *, redraw_map: bool = True) -> None:
         self.chest_tree.delete(*self.chest_tree.get_children())
         self._chest_rows.clear()
         st = self._cur_stage
         if not st or not self.session:
+            if redraw_map:
+                self._refresh_map_canvas()
             return
         sub_c, base_c = self.session.stage_chests(st)
         for i, c in enumerate(sub_c):
@@ -524,6 +564,8 @@ class MapConfigEditorFrame(ttk.Frame):
             cid = f"BC:{i}"
             self._chest_rows[cid] = {"editable": False, **c}
             self.chest_tree.insert("", "end", iid=cid, text="基础地图", values=(f"({c['x']}, {c['z']})", c["tid"]))
+        if redraw_map:
+            self._refresh_map_canvas()
 
     def _on_unit_select(self, _e=None) -> None:
         sel = self.unit_tree.selection()
@@ -565,6 +607,7 @@ class MapConfigEditorFrame(ttk.Frame):
                 self.p_stat_vars[(sk, suf)].set(str(prow.values.get(sk + suf, 0)))
         self.p_drops_var.set(", ".join(prow.values.get("落下アイテム", [])))
         self.p_skills_var.set(", ".join(prow.values.get("強制スキル", [])))
+        self._refresh_map_canvas()
 
     def _on_chest_select(self, _e=None) -> None:
         sel = self.chest_tree.selection()
@@ -578,6 +621,88 @@ class MapConfigEditorFrame(ttk.Frame):
             self.c_tid.set(c["tid"])
         kind_txt = "子图宝箱（可编辑/删除）" if c["editable"] else "基础地图固有宝箱（只读）"
         self.c_info.configure(text=f"{kind_txt} · ({c['x']}, {c['z']}) {c['tid']}")
+        self._refresh_map_canvas()
+
+    def _on_map_select_unit(self, gname: str, r_idx: int) -> None:
+        uid = f"U:{gname}:{r_idx}"
+        if uid not in self._unit_rows:
+            return
+        self.unit_tree.selection_set(uid)
+        self.unit_tree.see(uid)
+        self._on_unit_select()
+        self.nb.select(0)
+
+    def _on_map_select_chest(self, chest: dict[str, Any]) -> None:
+        is_sub = chest.get("source") == "submap"
+        target_cid: str | None = None
+        for cid, row in self._chest_rows.items():
+            if is_sub and row.get("editable") and row.get("under_index") == chest.get("under_index"):
+                target_cid = cid
+                break
+            if not is_sub and not row.get("editable") and row.get("x") == chest.get("x") and row.get("z") == chest.get("z"):
+                target_cid = cid
+                break
+        if target_cid is not None:
+            self.chest_tree.selection_set(target_cid)
+            self.chest_tree.see(target_cid)
+            self._on_chest_select()
+            self.nb.select(2)
+
+    def _on_map_tile_action(self, mode: str, x: int, z: int) -> None:
+        if not self.session or not self._cur_stage:
+            return
+        if mode == "move_unit":
+            if not self._cur_unit:
+                messagebox.showinfo("提示", "请先选中一个单位，再点击地图移动其坐标。")
+                return
+            gname, r_idx, row = self._cur_unit
+            row.values["配置X"] = x
+            row.values["配置Z"] = z
+            self.u_vars["x"].set(str(x))
+            self.u_vars["z"].set(str(z))
+            self.session.mark_bin_dirty(f"Dispos/{self._cur_stage.dispos_name}.bin")
+            self._refresh_stage_units()
+            self._update_dirty_lbl()
+            self._set_status(f"已将 {gname}[{r_idx}] 移动到 ({x}, {z})")
+        elif mode == "move_chest":
+            if not self._cur_chest or not self._cur_chest.get("editable"):
+                messagebox.showinfo("提示", "请先选中一个「子图可编辑」宝箱，再点击地图移动。")
+                return
+            tid = self.c_tid.get() or self._cur_chest["tid"]
+            under_idx = self._cur_chest["under_index"]
+            self.session.update_chest(self._cur_stage, under_idx, x, z, tid)
+            self.c_x.set(str(x))
+            self.c_z.set(str(z))
+            self._cur_chest = {"editable": True, "tid": tid, "x": x, "z": z, "under_index": under_idx}
+            self._refresh_stage_chests()
+            self._select_chest_by_under_index(under_idx)
+            self._update_dirty_lbl()
+            self._set_status(f"已将子图宝箱移动到 ({x}, {z})")
+        elif mode == "place_chest":
+            tid = self.c_tid.get() or mc.CHEST_TIDS[1]
+            self.session.add_chest(self._cur_stage, x, z, tid)
+            self.c_x.set(str(x))
+            self.c_z.set(str(z))
+            self._refresh_stage_chests(redraw_map=False)
+            sub_ids = [cid for cid, row in self._chest_rows.items() if row.get("editable")]
+            if sub_ids:
+                last_cid = sub_ids[-1]
+                self.chest_tree.selection_set(last_cid)
+                self.chest_tree.see(last_cid)
+                self._on_chest_select()
+            else:
+                self._refresh_map_canvas()
+            self.nb.select(2)
+            self._update_dirty_lbl()
+            self._set_status(f"已在 ({x}, {z}) 放置宝箱 {tid}")
+
+    def _select_chest_by_under_index(self, under_index: int) -> None:
+        for cid, row in self._chest_rows.items():
+            if row.get("editable") and row.get("under_index") == under_index:
+                self.chest_tree.selection_set(cid)
+                self.chest_tree.see(cid)
+                self._on_chest_select()
+                return
 
     def _pick_unit_item(self, slot_idx: int) -> None:
         if not self.session:

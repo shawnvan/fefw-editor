@@ -187,6 +187,95 @@ class GameDataBinTests(unittest.TestCase):
             sc_sm = next(s for s in rebuilt_terr["submaps"] if s["name"] == "SC11_07")
             self.assertIn({"tid": "TID_宝箱_左", "x": 11, "z": 14}, sc_sm["unders"])
 
+    def test_terrain_stride_and_grid_metadata(self):
+        if not (GAMEDATA / "Terrains" / "Tr004.txt").is_file() or not (GAMEDATA / "Terrain.bin").is_file():
+            self.skipTest("GameData terrain assets not present")
+        sess = mc.MapConfigSession(ROOT)
+
+        rgb, zh, _kind = sess.catalog.terrain_info("TID_宝箱_下")
+        self.assertEqual(zh, "宝箱")
+        self.assertTrue(any(c > 0 for c in rgb))
+
+        tr004_stage = next((s for s in sess.stages() if s.terrain_name == "Tr004"), None)
+        self.assertIsNotNone(tr004_stage)
+        _sub_c, base_c = sess.stage_chests(tr004_stage)
+        base_coords = {(c["x"], c["z"]): c["tid"] for c in base_c}
+        self.assertEqual(base_coords.get((2, 2)), "TID_宝箱_下")
+        self.assertEqual(base_coords.get((18, 18)), "TID_宝箱_上")
+
+        sc11 = sess.stage_by_id("SC11_07")
+        grid = sess.stage_terrain_grid(sc11)
+        self.assertIsNotNone(grid)
+        self.assertEqual(len(grid["unders"]), grid["height"])
+        self.assertEqual(len(grid["unders"][0]), grid["width"])
+        self.assertIsNotNone(grid["submap"])
+        ox, oz, sx, sz = grid["submap"]
+        self.assertGreater(sx, 0)
+        self.assertGreater(sz, 0)
+        self.assertTrue(0 <= ox < grid["width"])
+        self.assertTrue(0 <= oz < grid["height"])
+
+    def test_map_canvas_gui_smoke(self):
+        if not (GAMEDATA / "BattleField.bin").is_file() or not (GAMEDATA / "Terrains" / "Tr005.txt").is_file():
+            self.skipTest("GameData assets not present")
+        import tkinter as tk
+        from map_canvas import DEFAULT_PALETTE
+        from map_config_ui import MapConfigEditorFrame
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+        try:
+            frame = MapConfigEditorFrame(root, DEFAULT_PALETTE, lambda _s: None)
+            frame.pack(fill="both", expand=True)
+            frame.load_session(ROOT)
+            sess = frame.session
+            self.assertIsNotNone(sess)
+            frame.stage_tree.selection_set("SC11_07")
+            frame._on_stage_select()
+            root.update_idletasks()
+
+            canvas_frame = frame.map_canvas
+            self.assertIsNotNone(canvas_frame._grid_data)
+            self.assertGreater(len(canvas_frame._tile_units), 0)
+
+            (ux, uz), units_at_tile = next(iter(canvas_frame._tile_units.items()))
+            desc = canvas_frame.describe_tile(ux, uz)
+            self.assertIn(f"({ux}, {uz})", desc)
+
+            # Click unit tile -> selects unit in MapConfigEditorFrame
+            canvas_frame.click_tile(ux, uz)
+            self.assertIsNotNone(frame._cur_unit)
+            self.assertEqual(frame._cur_unit[0], units_at_tile[0]["group"])
+            self.assertEqual(frame._cur_unit[1], units_at_tile[0]["row_idx"])
+
+            # Move selected unit via map click
+            new_x = 1 if ux != 1 else 2
+            new_z = 1 if uz != 1 else 2
+            canvas_frame.set_interaction_mode("move_unit")
+            canvas_frame.click_tile(new_x, new_z)
+            _, _, moved_row = frame._cur_unit
+            self.assertEqual(moved_row.values["配置X"], new_x)
+            self.assertEqual(moved_row.values["配置Z"], new_z)
+            self.assertEqual(frame.u_vars["x"].get(), str(new_x))
+            self.assertEqual(frame.u_vars["z"].get(), str(new_z))
+            self.assertEqual(sess.dirty_summary(), (1, 0))
+            self.assertIn("Dispos/SC11_07.bin", sess._dirty_bins)
+
+            # Place a new submap chest via map click
+            sub_before, _ = sess.stage_chests(frame._cur_stage)
+            canvas_frame.set_interaction_mode("place_chest")
+            canvas_frame.click_tile(10, 12)
+            sub_after, _ = sess.stage_chests(frame._cur_stage)
+            self.assertEqual(len(sub_after), len(sub_before) + 1)
+            self.assertEqual((sub_after[-1]["x"], sub_after[-1]["z"]), (10, 12))
+            self.assertEqual(sess.dirty_summary(), (1, 1))
+            self.assertIn("Tr005.txt", sess._dirty_terrains)
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

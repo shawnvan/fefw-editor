@@ -95,12 +95,14 @@ class GameCatalog:
         self._person_msgs = self._load_msbt("Person.msbt.zst")
         self._item_msgs = self._load_msbt("Item.msbt.zst")
         self._skill_msgs = self._load_msbt("Skill.msbt.zst")
+        self._terrain_msgs = self._load_msbt("Terrain.msbt.zst")
 
         self.person_names: dict[str, str] = {}
         self.all_items: list[tuple[str, str]] = []   # [(iid, display)]
         self.item_entries: list[tuple[str, str, str, str]] = []  # [(iid, display, filter_group, kind_label)]
         self.all_skills: list[tuple[str, str]] = []  # [(sid, display)]
         self.all_jobs: list[tuple[str, str]] = []    # [(jid, display)]
+        self.terrain_styles: dict[str, tuple[tuple[int, int, int], str, int]] = {}
         self._build_catalogs()
 
     @staticmethod
@@ -158,6 +160,26 @@ class GameCatalog:
                 for r in tbl.rows:
                     if r.key:
                         self.person_names[r.key] = self.person_name(r.key, r.values.get("名前", ""))
+
+        terrain_bin = self.van_gd / "Terrain.bin"
+        if terrain_bin.is_file():
+            tbl = gb.read_bin(terrain_bin).table("地形属性")
+            if tbl:
+                for r in tbl.rows:
+                    if not r.key:
+                        continue
+                    rgb = (int(r.values.get("R", 0)), int(r.values.get("G", 0)), int(r.values.get("B", 0)))
+                    nkey = r.values.get("名前", "")
+                    zh = self._terrain_msgs.get(nkey, "") or r.key.removeprefix("TID_")
+                    kind = int(r.values.get("種類", 0))
+                    self.terrain_styles[r.key] = (rgb, zh, kind)
+
+    def terrain_info(self, tid: str) -> tuple[tuple[int, int, int], str, int]:
+        if tid in self.terrain_styles:
+            return self.terrain_styles[tid]
+        if not tid:
+            return (42, 46, 56), "空", 0
+        return (160, 160, 160), tid.removeprefix("TID_"), 0
 
     def _cn_lookup(self, cat: str, key: str) -> str:
         if not key:
@@ -365,11 +387,16 @@ class MapConfigSession:
         if terr is None:
             return [], []
         w = int(terr.get("width", 0))
+        h = int(terr.get("height", 0))
+        raw_unders = terr.get("unders", [])
+        stride = 32 if len(raw_unders) == 1024 else w
         base_chests = []
-        if w > 0:
-            for idx, tid in enumerate(terr.get("unders", [])):
+        if stride > 0:
+            for idx, tid in enumerate(raw_unders):
                 if "宝箱" in tid:
-                    base_chests.append({"tid": tid, "x": idx % w, "z": idx // w})
+                    cx, cz = idx % stride, idx // stride
+                    if 0 <= cx < w and 0 <= cz < h:
+                        base_chests.append({"tid": tid, "x": cx, "z": cz})
         sm = next((s for s in terr.get("submaps", []) if s.get("name") == stage.submap_name), None)
         sub_chests = []
         if sm is not None:
@@ -377,6 +404,58 @@ class MapConfigSession:
                 if "宝箱" in u.get("tid", ""):
                     sub_chests.append({"tid": u["tid"], "x": int(u["x"]), "z": int(u["z"]), "under_index": u_idx})
         return sub_chests, base_chests
+
+    def stage_terrain_grid(self, stage: StageInfo) -> dict[str, Any] | None:
+        """Build resolved 2D terrain grid (base + submap unders/uppers) for visualization."""
+        terr = self._load_terrain(stage.terrain_name)
+        if terr is None:
+            return None
+        w = int(terr.get("width", 0))
+        h = int(terr.get("height", 0))
+        raw_unders = terr.get("unders", [])
+        stride = 32 if len(raw_unders) == 1024 else w
+        grid: list[list[str]] = []
+        for z in range(h):
+            row: list[str] = []
+            for x in range(w):
+                idx = z * stride + x
+                tid = raw_unders[idx] if 0 <= idx < len(raw_unders) else ""
+                row.append(tid)
+            grid.append(row)
+
+        uppers: dict[tuple[int, int], str] = {}
+        raw_uppers = terr.get("uppers", [])
+        for idx, tid in enumerate(raw_uppers):
+            if tid:
+                ux, uz = idx % stride, idx // stride
+                if 0 <= ux < w and 0 <= uz < h:
+                    uppers[(ux, uz)] = tid
+
+        sm = next((s for s in terr.get("submaps", []) if s.get("name") == stage.submap_name), None)
+        submap_bounds = None
+        if sm is not None:
+            submap_bounds = (
+                int(sm.get("offsetX", 0)),
+                int(sm.get("offsetZ", 0)),
+                int(sm.get("sizeX", w)),
+                int(sm.get("sizeZ", h)),
+            )
+            for u in sm.get("unders", []):
+                ux, uz, tid = int(u.get("x", -1)), int(u.get("z", -1)), u.get("tid", "")
+                if 0 <= ux < w and 0 <= uz < h and tid:
+                    grid[uz][ux] = tid
+            for u in sm.get("uppers", []):
+                ux, uz, tid = int(u.get("x", -1)), int(u.get("z", -1)), u.get("tid", "")
+                if 0 <= ux < w and 0 <= uz < h and tid:
+                    uppers[(ux, uz)] = tid
+
+        return {
+            "width": w,
+            "height": h,
+            "submap": submap_bounds,
+            "unders": grid,
+            "uppers": uppers,
+        }
 
     def add_chest(self, stage: StageInfo, x: int, z: int, tid: str = "TID_宝箱_下") -> None:
         if tid not in CHEST_TIDS:
