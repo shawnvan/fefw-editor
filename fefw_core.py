@@ -477,6 +477,7 @@ class SaveUnit:
     classes: list              # [(class id u32, value u8, flags u8)]
     items: list                # [item id u32]  (first section)
     skill_lists: list          # [[id, ...], ...] sections 1..n
+    move_gain: int = 0         # s16 at +57 (permanent move bonus, e.g. Shoes of the Wind)
     name: str | None = None
     look: bytes | None = None
     look_off: int = -1
@@ -499,6 +500,10 @@ class SaveUnit:
     def max_hp_off(self) -> int:
         return self.start + 66
 
+    @property
+    def move_off(self) -> int:
+        return self.start + 57
+
     def stat_off(self, i: int) -> int:
         return self.start + 37 + i * 2
 
@@ -514,6 +519,7 @@ class SaveUnit:
         klass = f.u32(at + 14)
         progress = bytes(p[at + 26:at + 35])
         stats = [struct.unpack_from("<h", p, at + 37 + i * 2)[0] for i in range(9)]
+        move_gain = struct.unpack_from("<h", p, at + 57)[0]
         sec = f.ptr(at + 72)
         i = at + 76
         nm = p[i]
@@ -581,7 +587,7 @@ class SaveUnit:
         return cls(start=at, end=end, flags=flags, person=person, klass=klass,
                    progress=progress, stats=stats, masteries=masteries,
                    classes=classes, items=items, skill_lists=skill_lists,
-                   name=name, look=look, look_off=look_off,
+                   move_gain=move_gain, name=name, look=look, look_off=look_off,
                    counters_off=counters_off, counters=counters)
 
 

@@ -400,7 +400,8 @@ class SaveFile:
 class UnitRecord:
     __slots__ = ("base", "uid", "pid", "name", "stats_off", "level_off", "exp_off",
                  "hp_off", "class_off", "stats", "level", "exp", "max_hp", "klass",
-                 "rank_offs", "skill_off", "job_hash", "hp_width")
+                 "rank_offs", "skill_off", "job_hash", "hp_width",
+                 "move_off", "move_gain")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -415,6 +416,17 @@ class UnitRecord:
         if i == 0 and not self.hp_width:
             return False
         struct.pack_into("<H", payload, self.stats_off + 2 * i, int(value) & 0xFFFF)
+        return True
+
+    def set_move(self, value: int, payload: bytearray) -> bool:
+        """Write the permanent movement bonus (s16 at u.start + 57)."""
+        if self.move_off is None:
+            return False
+        v = int(value)
+        if not -0x8000 <= v <= 0x7FFF:
+            return False
+        struct.pack_into("<h", payload, self.move_off, v)
+        self.move_gain = v
         return True
 
     def set_hp(self, value: int, payload: bytearray) -> bool:
@@ -691,6 +703,8 @@ def _make(payload: bytes, o: int, uid: int, meta: dict, s: int, b: int,
         rank_offs=_find_ranks(payload, o),
         skill_off=find_skills(payload, b + 5),
         job_hash=klass,
+        move_off=b - 2,
+        move_gain=struct.unpack_from("<h", payload, b - 2)[0],
     )
 
 
@@ -1022,6 +1036,9 @@ class SaveSet:
 
     def patch_exp(self, uid: int, value: int) -> int:
         return self._write(uid, lambda u, sv: u.set_exp(value, sv.payload))
+
+    def patch_move(self, uid: int, value: int) -> int:
+        return self._write(uid, lambda u, sv: u.set_move(value, sv.payload))
 
     # -- io -------------------------------------------------------------
     def write(self) -> list[str]:

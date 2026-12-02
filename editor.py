@@ -36,7 +36,7 @@ from fefw_layer import (GRADES, ITEM_KINDS, SKILL_NAMES, SKILL_THRESHOLDS,  # no
                         item_kind, item_label, job_ids, job_name, next_threshold, pick_live)
 import fefw_layer as layer  # noqa: E402
 import supports  # noqa: E402  (support pair chart + conversation flags)
-from unit_stats import can_fill_caps, estimate_unit_stats, max_gained_for_cap  # noqa: E402
+from unit_stats import MOVE_MAX, can_fill_caps, estimate_unit_stats, max_gained_for_cap  # noqa: E402
 from weapon_stats import item_preview_text  # noqa: E402
 from zh_names import CHARACTERS  # noqa: E402
 import fefw_core as core  # noqa: E402  (save object tree: resizing edits)
@@ -1340,9 +1340,20 @@ class App(AdvancedMixin, tk.Tk):
         self.maxhp_lbl.pack(anchor="w")
         mvbox = ttk.Frame(row, style="Card.TFrame")
         mvbox.pack(side="left", padx=(20, 0))
-        ttk.Label(mvbox, text="移动力 / 视界", style="StatName.TLabel").pack(anchor="w")
-        self.move_vision_lbl = ttk.Label(mvbox, text="—", style="CardMuted.TLabel")
-        self.move_vision_lbl.pack(anchor="w", pady=(4, 0))
+        ttk.Label(mvbox, text="移动力", style="StatName.TLabel").pack(anchor="w")
+        mv_ctrl = ttk.Frame(mvbox, style="Card.TFrame")
+        mv_ctrl.pack(anchor="w", pady=(4, 0))
+        self.move_var = tk.StringVar()
+        self.move_spin = ttk.Spinbox(mv_ctrl, from_=0, to=MOVE_MAX, width=4,
+                                     textvariable=self.move_var, command=self.commit_move,
+                                     validate="key", validatecommand=vcmd, style="Stat.TSpinbox")
+        self.move_spin.pack(side="left")
+        self._stat_spins.append(self.move_spin)
+        self.move_spin.bind("<Return>", lambda e: self.commit_move())
+        self.move_spin.bind("<FocusOut>", lambda e: self.commit_move())
+        self.move_spin.bind("<KeyRelease>", lambda _e: self._refresh_stat_preview(live=True))
+        self.move_vision_lbl = ttk.Label(mv_ctrl, text="—", style="CardMuted.TLabel")
+        self.move_vision_lbl.pack(side="left", padx=(10, 0))
         self.lv1_exp99_btn = ttk.Button(
             row, text='设为 LV 1 · EXP 99', style="Small.TButton",
             command=self.set_current_lv1_exp99)
@@ -2570,9 +2581,10 @@ class App(AdvancedMixin, tk.Tk):
         self.unit_sub.configure(text="" if self.sv else "请先打开存档文件夹。")
         self.copies_chip.configure(text="")
         self.sync_btn.pack_forget()
-        for v in self.stat_vars + [self.lvl_var, self.exp_var]:
+        for v in self.stat_vars + [self.lvl_var, self.exp_var, self.move_var]:
             v.set("")
         self.maxhp_lbl.configure(text="—")
+        self.move_spin.configure(from_=0, to=MOVE_MAX)
         self.move_vision_lbl.configure(text="—")
         self.fill_caps_btn.configure(state="disabled")
         self.lv1_exp99_btn.configure(state="disabled")
@@ -2612,9 +2624,14 @@ class App(AdvancedMixin, tk.Tk):
         self.unit_sub.configure(text=f"{u.job}   ·   LV {u.level}   ·   {pid}")
         # what the form shows; a field only writes when it differs from this, so
         # tabbing through fields never copies untouched values into other slots
-        self._shown = {"lvl": u.level, "exp": u.exp, **dict(enumerate(u.stats))}
+        preview = estimate_unit_stats(u.pid, u.job_hash, u.stats, u.move_gain)
+        lo, hi = self._move_bounds(preview)
+        self.move_spin.configure(from_=lo, to=hi)
+        mv_val = self._current_move_value(u, preview)
+        self._shown = {"lvl": u.level, "exp": u.exp, "move": mv_val, **dict(enumerate(u.stats))}
         self.lvl_var.set(str(u.level))
         self.exp_var.set(str(u.exp))
+        self.move_var.set(str(mv_val))
         self.exp_bar.set(min(u.exp, 100) / 100)
         self.maxhp_lbl.configure(text=str(u.max_hp) if u.max_hp else "—")
         top = max(40, max(u.stats))
@@ -2824,6 +2841,7 @@ class App(AdvancedMixin, tk.Tk):
             return
         self.commit_level()
         self.commit_exp()
+        self.commit_move()
         for i in range(len(STAT_NAMES)):
             self.commit_stat(i)
 
@@ -2876,6 +2894,48 @@ class App(AdvancedMixin, tk.Tk):
         if n:
             self._update_copies_chip(u)
             self.flash(f"{u.name}：EXP → {v}（{self._where(n, s)}）")
+
+    @staticmethod
+    def _move_bounds(preview) -> tuple[int, int]:
+        if preview.base_move is not None:
+            lo = preview.base_move
+            return lo, max(lo, MOVE_MAX)
+        return 0, MOVE_MAX
+
+    @staticmethod
+    def _current_move_value(u, preview) -> int:
+        return preview.move if preview.move is not None else u.move_gain
+
+    def commit_move(self):
+        u = self._current()
+        if not u or self.move_var.get() == "":
+            return
+        cur_preview = estimate_unit_stats(u.pid, u.job_hash, u.stats, u.move_gain)
+        lo, hi = self._move_bounds(cur_preview)
+        cur_val = self._current_move_value(u, cur_preview)
+        v = self._num(self.move_var, lo, hi)
+        if v is None:
+            return self._bad_input(self.move_var, lo, hi, cur_val, "移动力")
+        if v == self._shown.get("move"):
+            return
+        self._shown["move"] = v
+
+        def fn(r, sv):
+            rp = estimate_unit_stats(r.pid, r.job_hash, r.stats, r.move_gain)
+            gain = max(0, min(MOVE_MAX, v) - rp.base_move) if rp.base_move is not None else max(0, min(MOVE_MAX, v))
+            if r.move_gain == gain:
+                return False
+            return r.set_move(gain, sv.payload)
+
+        n, s = self._edit_units(fn)
+        new_preview = estimate_unit_stats(u.pid, u.job_hash, u.stats, u.move_gain)
+        actual_mv = self._current_move_value(u, new_preview)
+        self._shown["move"] = actual_mv
+        self.move_var.set(str(actual_mv))
+        self._refresh_stat_preview()
+        if n:
+            self._update_copies_chip(u)
+            self.flash(f"{u.name}：移动力 → {actual_mv}（{self._where(n, s)}）")
 
     @staticmethod
     def _is_enemy_person(person: int) -> bool:
@@ -3024,14 +3084,24 @@ class App(AdvancedMixin, tk.Tk):
                 val = self._num(var, 0, STAT_MAX)
                 if val is not None:
                     gained[k] = val
-        preview = estimate_unit_stats(u.pid, u.job_hash, gained)
+        mv_gain = u.move_gain
+        base_prev = estimate_unit_stats(u.pid, u.job_hash, gained, u.move_gain)
+        if live and self.move_var.get() != "":
+            lo, hi = self._move_bounds(base_prev)
+            mv_val = self._num(self.move_var, lo, hi)
+            if mv_val is not None:
+                mv_gain = max(0, mv_val - base_prev.base_move) if base_prev.base_move is not None else mv_val
+        preview = estimate_unit_stats(u.pid, u.job_hash, gained, mv_gain)
         self.fill_caps_btn.configure(
             state="normal" if (not is_enemy(u) and can_fill_caps(u.pid, u.job_hash)) else "disabled"
         )
-        if preview.move is not None and preview.vision is not None:
-            self.move_vision_lbl.configure(text=f"移动 {preview.move} · 视界 {preview.vision}")
+        if preview.base_move is not None and preview.vision is not None:
+            bonus = f" +{mv_gain}" if mv_gain > 0 else (f" {mv_gain}" if mv_gain < 0 else "")
+            self.move_vision_lbl.configure(
+                text=f"基{preview.base_move}{bonus} · 上限{MOVE_MAX} · 视界 {preview.vision}"
+            )
         else:
-            self.move_vision_lbl.configure(text="—")
+            self.move_vision_lbl.configure(text=f"加成 {mv_gain} · 上限{MOVE_MAX}")
         for k, row in enumerate(preview.stats):
             if row.over_cap:
                 tag = " · 溢出"
@@ -3132,8 +3202,11 @@ class App(AdvancedMixin, tk.Tk):
             return
         lv = self._num(self.lvl_var, 1, 99)
         ex = self._num(self.exp_var, 0, 255)
+        cur_preview = estimate_unit_stats(u.pid, u.job_hash, u.stats, u.move_gain)
+        mlo, mhi = self._move_bounds(cur_preview)
+        mv = self._num(self.move_var, mlo, mhi)
         stats = [self._num(v, 0, STAT_MAX) for v in self.stat_vars]
-        if lv is None or ex is None or None in stats:
+        if lv is None or ex is None or mv is None or None in stats:
             self.flash("某个字段不是有效的数字。", "warn")
             return
 
@@ -3141,6 +3214,9 @@ class App(AdvancedMixin, tk.Tk):
             r.set_level(lv, sv.payload)
             r.set_exp(ex, sv.payload)
             r.level, r.exp = lv, ex
+            rp = estimate_unit_stats(r.pid, r.job_hash, r.stats, r.move_gain)
+            mgain = max(0, min(MOVE_MAX, mv) - rp.base_move) if rp.base_move is not None else max(0, min(MOVE_MAX, mv))
+            r.set_move(mgain, sv.payload)
             if r.hp_width:
                 hp_gain = self._clamp_hp_gain(r, stats[0])
                 if hp_gain != r.stats[0] and not self._move_max_hp(r, sv, hp_gain - r.stats[0]):
@@ -3157,7 +3233,10 @@ class App(AdvancedMixin, tk.Tk):
         for k, v in enumerate(self.stat_vars):
             v.set(str(u.stats[k]))
             self.stat_bars[k].set(u.stats[k] / top)
-        self._shown = {"lvl": lv, "exp": ex, **dict(enumerate(u.stats))}
+        new_preview = estimate_unit_stats(u.pid, u.job_hash, u.stats, u.move_gain)
+        actual_mv = self._current_move_value(u, new_preview)
+        self.move_var.set(str(actual_mv))
+        self._shown = {"lvl": lv, "exp": ex, "move": actual_mv, **dict(enumerate(u.stats))}
         self._tree_lv(u.uid, lv)
         self._refresh_stat_preview()
         self._update_copies_chip(u)
