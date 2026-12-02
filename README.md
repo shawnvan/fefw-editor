@@ -47,9 +47,9 @@
   结合当前路线、剧情部数/章节、游戏内日期时间与名声等级，标注「可接取 / 进行中 / 可汇报 / 已完成 / 已过期失效 / 前置条件未满足」等状态，
   支持按类型与状态筛选、状态优先排序，以及双击或点击按钮快速跳转到前置/关联任务。
 - **左侧分组导航与清晰字号**。以左侧分组垂直导航栏替代拥挤的顶部横向页签，并增大界面与列表字号。
-- **单位属性总计预览与按上限补满**。在「单位 → 属性」中实时估算并显示每项属性的「总计」
+- **单位属性总计预览、按上限补满与移动力编辑**。在「单位 → 状态」中实时估算并显示每项属性的「总计」
   （个人基础 + 成长［受个人上限约束］ + 职业补正）、基础值、职业补正、成长率与个人上限，
-  并显示当前职业的移动力与视界；点击「按个人上限补满」可一键补满升级成长点并同步最大 HP（写入受记录存储宽度保护）。
+  并支持直接编辑单位移动力（上限 16，按角色与兵种基础移动力自动换算并写入永久移动力加成，旁侧实时显示基础值、加成、上限与视界）；点击「按个人上限补满」可一键补满己方单位升级成长点并同步最大 HP（写入受记录存储宽度保护，只读敌人/NPC 已禁用）。
 - **单位快捷重置 LV 1 · EXP 99**。在单位列表操作区提供「全员设为 LV 1 · EXP 99」，
   在角色「状态」页提供「设为 LV 1 · EXP 99」快捷按钮。
   按目标槽位的完整玩家名册（含主队、后备与同路线镜像槽位）仅重置己方单位的等级与经验以便快速练级，
@@ -73,7 +73,7 @@
 
 | Page | What |
 |---|---|
-| **Units (单位)** | Level, EXP (including one-click LV 1 / EXP 99 reset for a single unit or the whole player roster), HP and stat gains (with live total stat, growth, cap and movement/vision previews, plus one-click fill to personal caps); carried items; classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, or change its **Unit #**, with duplicate checks. |
+| **Units (单位)** | Level, EXP (including one-click LV 1 / EXP 99 reset for a single unit or the whole player roster), movement (direct editing up to 16, converted to permanent movement bonus with live base/bonus/vision preview), HP and stat gains (with live total stat, growth, cap previews, plus one-click fill to personal caps for party units); carried items; classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, or change its **Unit #**, with duplicate checks. |
 | **Convoy (道具袋)** | Add, swap or remove items and materials (including Building Materials), change quantities, stock all materials, and repair damaged storage lists. |
 | **Gold (金币)** | View and set the amount held in the selected save. |
 | **Player** | Gold, renown EXP and Karma Shards; difficulty, mode and playthrough number; Part 1/2 and Eshmel Part 3 chapter selection, optional chapter-start files, and **Troubleshoot Progress**. |
