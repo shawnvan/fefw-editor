@@ -475,7 +475,7 @@ class ItemPicker(ttk.Frame):
 # the app
 # --------------------------------------------------------------------------
 class _PageStack(ttk.Frame):
-    """Stacked page container that switches pages via lift() without Notebook remap flicker."""
+    """Stacked page container that places pages lazily and switches via lift()."""
 
     def __init__(self, master, **kw):
         super().__init__(master, **kw)
@@ -483,6 +483,7 @@ class _PageStack(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self._pages: list[ttk.Frame] = []
         self._titles: dict[str, str] = {}
+        self._placed: set[str] = set()
         self._current: str = ""
 
     def add(self, child: ttk.Frame, *, text: str = ""):
@@ -491,11 +492,19 @@ class _PageStack(ttk.Frame):
         self._titles[key] = text
         if not self._current:
             self._current = key
-            child.grid(row=0, column=0, sticky="nsew")
+            child.place(in_=self, x=0, y=0, relwidth=1, relheight=1)
             child.lift()
+            self._placed.add(key)
 
     def tabs(self) -> tuple[str, ...]:
         return tuple(str(p) for p in self._pages)
+
+    def index(self, page_id) -> int:
+        key = str(page_id)
+        for i, p in enumerate(self._pages):
+            if str(p) == key:
+                return i
+        raise tk.TclError(f"unknown page {page_id}")
 
     def tab(self, page_id, option: str | None = None):
         key = str(page_id)
@@ -509,14 +518,18 @@ class _PageStack(ttk.Frame):
         key = str(page_id)
         if key not in self._titles or key == self._current:
             return self._current
-        prev = next((p for p in self._pages if str(p) == self._current), None)
+        prev_key = self._current
         nxt = next((p for p in self._pages if str(p) == key), None)
         self._current = key
         if nxt is not None:
-            nxt.grid(row=0, column=0, sticky="nsew")
+            if key not in self._placed:
+                nxt.place(in_=self, x=0, y=0, relwidth=1, relheight=1)
+                self._placed.add(key)
             nxt.lift()
-        if prev is not None:
-            prev.grid_remove()
+        # Keep keyboard focus out of lowered pages so Tab stays on the active page.
+        focused = self.winfo_toplevel().focus_get()
+        if focused is not None and (str(focused) == prev_key or str(focused).startswith(prev_key + ".")) and nxt is not None:
+            nxt.focus_set()
         self.event_generate("<<NotebookTabChanged>>")
         return self._current
 
@@ -527,11 +540,67 @@ class _PageStack(ttk.Frame):
         self.select(self._pages[(cur + delta) % len(self._pages)])
         return "break"
 
+    def bind_focus_guard(self):
+        top = self.winfo_toplevel()
+
+        def _guard_focus(e):
+            w = e.widget
+            if not isinstance(w, tk.Misc):
+                return
+            w_path = str(w)
+            owner = next((k for k in self._titles if w_path == k or w_path.startswith(k + ".")), None)
+            if owner is not None and owner != self._current:
+                cur_page = next((p for p in self._pages if str(p) == self._current), None)
+                if cur_page is not None:
+                    cur_page.focus_set()
+
+        top.bind("<FocusIn>", _guard_focus, add="+")
+
     def enable_traversal(self):
         top = self.winfo_toplevel()
         top.bind("<Control-Tab>", lambda _e: self._step(1))
         top.bind("<Control-Shift-Tab>", lambda _e: self._step(-1))
         top.bind("<Control-ISO_Left_Tab>", lambda _e: self._step(-1))
+        self.bind_focus_guard()
+
+
+class _TabbedStack(ttk.Frame):
+    """Notebook-compatible sub-tab bar backed by _PageStack to avoid ttk.Notebook remap stalls."""
+
+    def __init__(self, master, **kw):
+        super().__init__(master, style="TFrame", **kw)
+        self._bar = ttk.Frame(self, style="TFrame")
+        self._bar.pack(side="top", fill="x", pady=(4, 0))
+        self._stack = _PageStack(self, style="TFrame")
+        self._stack.pack(side="top", fill="both", expand=True)
+        self._buttons: dict[str, ttk.Button] = {}
+        self._stack.bind_focus_guard()
+
+    def add(self, child: ttk.Frame, *, text: str = ""):
+        key = str(child)
+        btn = ttk.Button(self._bar, text=text, style="SubTab.TButton",
+                         command=lambda k=key: self.select(k))
+        btn.pack(side="left", padx=(0, 2))
+        self._buttons[key] = btn
+        self._stack.add(child, text=text)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        cur = self._stack.select()
+        for key, btn in self._buttons.items():
+            btn.configure(style="SubTabActive.TButton" if key == cur else "SubTab.TButton")
+
+    def select(self, page_id=None):
+        res = self._stack.select(page_id)
+        if page_id is not None:
+            self._sync_buttons()
+        return res
+
+    def tabs(self) -> tuple[str, ...]:
+        return self._stack.tabs()
+
+    def index(self, page_id) -> int:
+        return self._stack.index(page_id)
 
 
 class App(AdvancedMixin, tk.Tk):
@@ -551,6 +620,9 @@ class App(AdvancedMixin, tk.Tk):
         self._canvases: list[tk.Canvas] = []
         self._combos: list[ttk.Combobox] = []
         self._img_cache: dict = {}
+        self._unit_img_cache: dict = {}
+        self._stale_pages: set[str] = set()
+        self._page_refreshers: dict[str, object] = {}
         self._fonts()
 
         # state
@@ -666,9 +738,12 @@ class App(AdvancedMixin, tk.Tk):
             pass
 
     def _fonts(self):
-        fam = _pick_family(["Segoe UI Variable Text", "Segoe UI", "Inter", "SF Pro Text",
-                            "Helvetica Neue", "Noto Sans", "Cantarell", "DejaVu Sans"],
-                           "TkDefaultFont")
+        candidates = (["PingFang SC", "Helvetica Neue", "Hiragino Sans GB", "STHeiti"]
+                      if sys.platform == "darwin" else []) + [
+            "Segoe UI Variable Text", "Segoe UI", "Inter", "SF Pro Text",
+            "Helvetica Neue", "Noto Sans", "Cantarell", "DejaVu Sans",
+        ]
+        fam = _pick_family(candidates, "TkDefaultFont")
         mono = _pick_family(["Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo",
                              "DejaVu Sans Mono"], "TkFixedFont")
         self.family, self.mono = fam, mono
@@ -829,6 +904,17 @@ class App(AdvancedMixin, tk.Tk):
               foreground=[("selected", p["fg"]), ("active", p["fg"])],
               lightcolor=[("selected", p["accent"])],
               expand=[("selected", (0, 0, 0, 0))])
+        s.configure("SubTab.TButton", background=p["bg"], foreground=p["muted"],
+                    padding=self.pad(16, 8), borderwidth=0, font=self.f_bold,
+                    lightcolor=p["bg"], darkcolor=p["bg"], bordercolor=p["bg"], focusthickness=0)
+        s.map("SubTab.TButton", background=[("active", p["raised"])],
+              foreground=[("active", p["fg"])],
+              lightcolor=[("active", p["raised"])], darkcolor=[("active", p["raised"])])
+        s.configure("SubTabActive.TButton", background=p["card"], foreground=p["fg"],
+                    padding=self.pad(16, 8), borderwidth=0, font=self.f_bold,
+                    lightcolor=p["accent"], darkcolor=p["card"], bordercolor=p["card"], focusthickness=0)
+        s.map("SubTabActive.TButton", background=[("active", p["card"])],
+              foreground=[("active", p["fg"])])
         s.configure("Main.TNotebook", background=p["bg"], borderwidth=0, tabmargins=0)
         s.layout("Main.TNotebook.Tab", [])
         if hasattr(self, "nav_tree"):
@@ -1009,8 +1095,12 @@ class App(AdvancedMixin, tk.Tk):
 
     def unit_image(self, name: str, pid: str, size: int,
                    uid: int | None = None, name_en: str = ""):
+        cache_key = (name, pid, size, uid, name_en)
+        if cache_key in self._unit_img_cache:
+            return self._unit_img_cache[cache_key]
         folder = os.path.join(ICON_DIR, "units")
         if not os.path.isdir(folder):
+            self._unit_img_cache[cache_key] = None
             return None
         ids = layer.unit_ids()
         base_pid = self._unit_base_pid(pid)
@@ -1030,11 +1120,14 @@ class App(AdvancedMixin, tk.Tk):
                     base_pid, base_pid[4:] if base_pid.startswith("PID_") else ""):
             if raw and raw not in candidates:
                 candidates.append(raw)
+        img = None
         for stem in candidates:
             path = os.path.join(folder, stem + ".png")
             if os.path.isfile(path):
-                return self._load_png(path, size)
-        return None
+                img = self._load_png(path, size)
+                break
+        self._unit_img_cache[cache_key] = img
+        return img
 
     def unit_list_icon(self, name: str, pid: str = "",
                        uid: int | None = None, name_en: str = ""):
@@ -1213,6 +1306,7 @@ class App(AdvancedMixin, tk.Tk):
             if cur and self.nav_tree.exists(cur) and self.nav_tree.selection() != (cur,):
                 self.nav_tree.selection_set(cur)
                 self.nav_tree.see(cur)
+            self._flush_stale_page()
 
         self.nav_tree.bind("<<TreeviewSelect>>", _nav_selected)
         self.pages.bind("<<NotebookTabChanged>>", _sync_nav, add="+")
@@ -1238,6 +1332,26 @@ class App(AdvancedMixin, tk.Tk):
         self._build_boons()
         self._build_quests()
         self._build_random()
+        self._page_refreshers = {
+            str(self.units_page): lambda: self.refresh_units(
+                keep=getattr(self, "_pending_unit_keep", None) if self.uid is None else self.uid),
+            str(self.convoy_page): self.refresh_convoy,
+            str(self.gold_page): self.locate_gold,
+            str(self.supports_page): self.refresh_supports,
+            str(self.player_page): self.refresh_player,
+            str(self.classes_page): self.refresh_classes_page,
+            str(self.mounts_page): self.refresh_mounts,
+            str(self.world_page): self.refresh_world_map,
+            str(self.tutorials_page): self.refresh_tutorials,
+            str(self.blessings_page): self.refresh_blessings,
+            str(self.fast_travel_page): self.refresh_fast_travel,
+            str(self.facilities_page): self.refresh_facilities,
+            str(self.deeds_page): self.refresh_deeds,
+            str(self.boons_page): self.refresh_boons,
+            str(self.quests_page): self.refresh_quests,
+            str(self.random_page): self.refresh_random,
+            str(self.flags_page): self.refresh_flags,
+        }
         self._style_trees()
         self._enable_multi_select_all()
         self._update_dirty()
@@ -1363,7 +1477,7 @@ class App(AdvancedMixin, tk.Tk):
         self.sync_btn = ttk.Button(chips, text='同步副本', style="Small.TButton",
                                    command=self.sync_copies)
 
-        self.unit_tabs = ttk.Notebook(main)
+        self.unit_tabs = _TabbedStack(main)
         self.unit_tabs.pack(fill="both", expand=True, padx=(10, 0), pady=(10, 0))
         self._build_stats_tab()
         self._build_skill_tab()
@@ -2314,14 +2428,44 @@ class App(AdvancedMixin, tk.Tk):
         else:
             text = "同时编辑此线路的其他存档（本文件夹没有）"
         self.mirror_chk.configure(text=text)
-        self.refresh_units(keep=keep)
-        self.refresh_convoy()
         self.locate_gold()
-        self.refresh_supports()
+        self._defer_pages(
+            (self.units_page, self.convoy_page, self.supports_page, self.mounts_page),
+            keep=keep,
+        )
         self.refresh_core_pages()
-        self.refresh_mounts()
         self._update_dirty()
         self.flash(f"已打开 {os.path.basename(path)} —— {self._visible_units()} 个单位。")
+
+    def _flush_stale_page(self, page_key: str | None = None):
+        key = page_key or self.pages.select()
+        if key not in self._stale_pages:
+            return
+        if key == str(self.deeds_page) and str(self.player_page) in self._stale_pages:
+            self._stale_pages.discard(str(self.player_page))
+            self.refresh_player()
+        self._stale_pages.discard(key)
+        fn = self._page_refreshers.get(key)
+        if fn is not None:
+            fn()
+
+    def _defer_pages(self, pages, *, keep=None):
+        cur = self.pages.select()
+        for page in pages:
+            key = str(page)
+            if page is self.units_page and keep is not None:
+                self._pending_unit_keep = keep
+            if key == cur:
+                self._stale_pages.discard(key)
+                if page is self.units_page and keep is not None:
+                    self._pending_unit_keep = None
+                    self.refresh_units(keep=keep)
+                else:
+                    fn = self._page_refreshers.get(key)
+                    if fn is not None:
+                        fn()
+            else:
+                self._stale_pages.add(key)
 
     def _update_file_label(self):
         if not self.sv:
@@ -2352,7 +2496,8 @@ class App(AdvancedMixin, tk.Tk):
         try:
             changed = [p for p in self.slot_paths if self._changed_on_disk(p)]
             if not changed:
-                self._populate_slot_box()  # Refresh missing/renamed-file labels too.
+                if any(not os.path.exists(p) for p in self.slot_paths):
+                    self._populate_slot_box()  # Refresh missing/renamed-file labels too.
                 return
             clean = [p for p in changed if p not in self.dirty]
             if clean:

@@ -190,6 +190,11 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         for sv in slots:
             try:
                 f = core.SaveFile(bytes(sv.payload))
+                cache = getattr(sv, "_core_cache", None)
+                if cache and cache[0] == (sv.path, id(sv.payload)) and cache[1].payload == sv.payload:
+                    for attr in ("_flag_maps_cache", "_tree_cache"):
+                        if hasattr(cache[1], attr):
+                            setattr(f, attr, getattr(cache[1], attr))
                 new = fn(f)
             except Exception as exc:          # noqa: BLE001 — atomic preflight
                 self.flash(f'未做更改：{os.path.basename(sv.path)} —— {exc}', 'error')
@@ -216,38 +221,19 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
     def refresh_after_core(self):
         keep = self.uid
         self._shown = {}
-        self.refresh_units(keep=keep)
-        self.refresh_convoy()
-        self.refresh_player()
-        self.refresh_classes_page()
-        self.refresh_flags()
-        self.refresh_supports()
-        self.refresh_world_map()
-        self.refresh_tutorials()
-        self.refresh_blessings()
-        self.refresh_fast_travel()
-        self.refresh_facilities()
-        self.refresh_deeds()
-        self.refresh_mounts()
-        self.refresh_boons()
-        self.refresh_quests()
-        self.refresh_random()
-        if self.pages.select() == str(self.mounts_page):
-            self.refresh_mounts()
+        self._defer_pages(
+            (self.units_page, self.convoy_page, self.supports_page, self.mounts_page),
+            keep=keep,
+        )
+        self.refresh_core_pages()
 
     def refresh_core_pages(self):
-        self.refresh_player()
-        self.refresh_classes_page()
-        self.refresh_flags()
-        self.refresh_world_map()
-        self.refresh_tutorials()
-        self.refresh_blessings()
-        self.refresh_fast_travel()
-        self.refresh_facilities()
-        self.refresh_deeds()
-        self.refresh_boons()
-        self.refresh_quests()
-        self.refresh_random()
+        self._defer_pages((
+            self.player_page, self.classes_page, self.flags_page, self.world_page,
+            self.tutorials_page, self.blessings_page, self.fast_travel_page,
+            self.facilities_page, self.deeds_page, self.mounts_page,
+            self.boons_page, self.quests_page, self.random_page,
+        ))
 
     # -------------------------------------------------------- pick a value
     def _picker(self, title: str, rows, current: int | None = None, *,
@@ -2410,12 +2396,6 @@ def _build_mounts(self):
                command=lambda: self.assign_ride(clear=True)).pack(side="left", padx=(6, 0))
     ttk.Button(ride_actions, text="设置好感度…", style="Small.TButton",
                command=self.set_mount_bond_ui).pack(side="left", padx=(6, 0))
-
-    def refresh_on_open(_event):
-        if self.pages.select() == str(self.mounts_page):
-            self.refresh_mounts()
-
-    self.pages.bind("<<NotebookTabChanged>>", refresh_on_open, add="+")
 
 
 def ride_profile(details, *, all_levels=False):

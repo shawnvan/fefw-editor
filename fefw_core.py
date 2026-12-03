@@ -13,6 +13,7 @@ Layout recap
 """
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass, field
 
@@ -1202,46 +1203,78 @@ def flag_maps(f: SaveFile, known=None) -> list:
             for index, start, flags in cached[2]]
 
 
+_HDR_STRUCT = struct.Struct("<IBH")
+_U32_STRUCT = struct.Struct("<I")
+_I32_STRUCT = struct.Struct("<i")
+_FLAG_MAP_FALLBACK_PAT = re.compile(rb"\x00(?=[^\x00].|\x00[^\x00])", re.DOTALL)
+_FLAG_MAP_PAT_CACHE: dict[int, re.Pattern[bytes]] = {}
+
+
 def _scan_flag_maps(f: SaveFile) -> list:
     blk = f.block("GameUserData")
     if not blk:
         return []
-    p = f.payload
+    p = bytes(f.payload)
+    blk_end = blk.end
+    max_b2 = (blk_end + 32) >> 16
+    if max_b2 < 255:
+        pat = _FLAG_MAP_PAT_CACHE.get(max_b2)
+        if pat is None:
+            pat = re.compile(
+                rf"[\x00-\x{max_b2:02x}](?=.\x00(?:[^\x00].|\x00[^\x00]))".encode("latin1"),
+                re.DOTALL,
+            )
+            _FLAG_MAP_PAT_CACHE[max_b2] = pat
+        delta = 2
+    else:
+        pat = _FLAG_MAP_FALLBACK_PAT
+        delta = 4
+    cur_min = blk.start + delta
+    stop_i = blk_end - 7
     out = []
-    i = blk.start
-    while i + 7 <= blk.end:
-        if p[i + 4] != 0:
-            i += 1
+    unpack_hdr = _HDR_STRUCT.unpack_from
+    unpack_u32 = _U32_STRUCT.unpack_from
+    unpack_i32 = _I32_STRUCT.unpack_from
+    for m in pat.finditer(p, cur_min, blk_end):
+        pos = m.start()
+        if pos < cur_min:
             continue
-        end = f.ptr(i)
-        n = f.u16(i + 5)
-        if n == 0 or end <= i or end > blk.end:
-            i += 1
+        i = pos - delta
+        if i > stop_i:
+            break
+        raw_ptr, _kind0, n = unpack_hdr(p, i)
+        end = (raw_ptr & 0xFFFFFF) - 32
+        if n == 0 or end <= i + 11 or end > blk_end or i + 7 + 5 * n > end or i + 11 + 9 * n < end:
             continue
         at = i + 7
-        flags = []
         ok = True
         for _ in range(n):
             if at + 5 > end:
                 ok = False
                 break
-            h = f.u32(at)
-            kind = p[at + 4]
-            if kind == 0xFF:
+            if p[at + 4] == 0xFF:
                 if at + 9 > end:
                     ok = False
                     break
-                flags.append(Flag(len(out), h, at + 5, True,
-                                  struct.unpack_from("<i", p, at + 5)[0]))
                 at += 9
             else:
-                flags.append(Flag(len(out), h, at + 4, False, kind))
                 at += 5
         if ok and 0 <= end - at <= 4:
-            out.append(FlagMap(len(out), i, flags))
-            i = at
-        else:
-            i += 1
+            at = i + 7
+            flags = []
+            idx = len(out)
+            append = flags.append
+            for _ in range(n):
+                h = unpack_u32(p, at)[0]
+                kind = p[at + 4]
+                if kind == 0xFF:
+                    append(Flag(idx, h, at + 5, True, unpack_i32(p, at + 5)[0]))
+                    at += 9
+                else:
+                    append(Flag(idx, h, at + 4, False, kind))
+                    at += 5
+            out.append(FlagMap(idx, i, flags))
+            cur_min = at + delta
     return out
 
 
