@@ -41,6 +41,7 @@ import learnsets
 import tutorials
 import flag_display
 import flag_labels
+import unit_entries
 from ui_util import enable_multi_select
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2156,7 +2157,7 @@ def _build_mounts(self):
     self.mount_tree.heading("mount", text='坐骑', anchor="w")
     self.mount_tree.column("#0", width=190)
     self.mount_tree.column("bat", width=230)
-    self.mount_tree.column("mount", width=140)
+    self.mount_tree.column("mount", width=165)
     self.mount_tree.container.pack(fill="both", expand=True)
 
     right = ttk.Frame(pane, style="Card.TFrame", padding=12)
@@ -2349,10 +2350,12 @@ def refresh_mounts(self):
             continue
         ride_pools[equipment[1]] = (source, rides)
     known_rides = [ride for _, rides in ride_pools.values() for ride in rides]
+    party_ride_ids = {ride.id for ride in ride_pools[store[1]][1]} if store and store[1] in ride_pools else set()
+    owned_ride_ids = {ride.id for ride in known_rides if ride.owner}
     equipped, equipped_rides = {}, {}
     for u in layer.find_units(self.sv.payload):
         unit = layer.unit_in(f, u.uid)
-        g = core.gear(f, unit) if unit else None
+        g = unit_entries.unit_gear(f, unit) if unit else None
         bat = g.legion if g else None
         bat_txt = ride_txt = "—"
         sections = []
@@ -2370,6 +2373,30 @@ def refresh_mounts(self):
             else:
                 ride_txt += "（归属待核对）"
             sections.append(f"{ride_txt}　·　{species}　·　{u.name}\n{info}")
+        elif g is not None:
+            auto_ride = layer.auto_ride_for_unit(u.uid, u.klass)
+            auto_id = int(auto_ride[0], 16) if auto_ride is not None else None
+            if auto_ride is not None and auto_id not in (party_ride_ids | owned_ride_ids):
+                ride_key, details = auto_ride
+                ride_txt = f"{details['name']}（角色默认）"
+                sections.append(
+                    f"{ride_txt}　·　{details['type']}　·　{u.name}\n"
+                    f"{ride_profile(details)}\n"
+                    f"类型 ID 0x{ride_key}　·　角色自動騎乗推断（存档坐骑槽位为空，待游戏内确认）"
+                )
+            else:
+                default_ride = layer.default_ride_for_class(u.klass)
+                if default_ride is not None:
+                    ride_key, details = default_ride
+                    ride_txt = f"{details['name']}（兵种默认）"
+                    note = "兵种默认坐骑（存档坐骑槽位为空）"
+                    if auto_ride is not None and auto_id in party_ride_ids and auto_id not in owned_ride_ids:
+                        note = f"主资源池中已有未配属的「{auto_ride[1]['name']}」，暂按兵种默认显示（游戏内回退行为待确认）"
+                    sections.append(
+                        f"{ride_txt}　·　{details['type']}　·　{u.name}\n"
+                        f"{ride_profile(details)}\n"
+                        f"类型 ID 0x{ride_key}　·　{note}"
+                    )
         iid = self.mount_tree.insert("", "end", text=" " + u.name,
                                      image=self.unit_list_icon(u.name, u.pid, uid=u.uid),
                                      values=(bat_txt, ride_txt))
@@ -2430,7 +2457,12 @@ def assign_ride(self, clear: bool = False):
     unit_name = self.mount_tree.item(selected[0], "text")
     identity = None
     message = f"已卸下 {unit_name} 的坐骑"
-    if not clear:
+    if clear:
+        f = self.core_of()
+        if f is not None and not layer.has_assigned_ride(f, uid):
+            self.flash("当前没有可卸下的配属坐骑。", "info")
+            return
+    else:
         pool_selection = self.pool_tree.selection()
         if not pool_selection:
             self.flash("请在右侧资源池选中要分配的坐骑。", "info")

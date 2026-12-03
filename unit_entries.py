@@ -170,6 +170,14 @@ def _unit_gear(f, u):
                      legion_at,cur-legion_at,legion)
 
 
+def unit_gear(f, u):
+    """Read equipment and number forwards, returning None if the layout is unrecognized."""
+    try:
+        return _unit_gear(f, u)
+    except (core.SaveError, IndexError, struct.error):
+        return None
+
+
 def _pool_groups(f, *, with_gear: bool = True):
     """Decode counted player, reserve and opponent lists without merging them."""
     pool=f.block('UnitPool')

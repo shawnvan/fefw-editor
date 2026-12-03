@@ -813,6 +813,60 @@ def ride_catalogue():
         return json.load(source)
 
 
+@lru_cache(maxsize=1)
+def _default_rides_by_class() -> dict[str, tuple[str, dict]]:
+    by_class: dict[str, tuple[str, dict]] = {}
+    for ride_id, details in ride_catalogue().items():
+        if not details.get("key", "").startswith("RID_デフォルト"):
+            continue
+        for class_id in details.get("classes", ()):
+            by_class[class_id] = (ride_id, details)
+    return by_class
+
+
+def default_ride_for_class(klass: int) -> tuple[str, dict] | None:
+    """Return (ride_id_hex, details) for a mounted class's default ride, if any."""
+    return _default_rides_by_class().get(f"{klass & 0xFFFFFFFF:08x}")
+
+
+@lru_cache(maxsize=1)
+def _auto_rides_by_person() -> dict[int, tuple[str, dict, frozenset[str]]]:
+    by_person: dict[int, tuple[str, dict, frozenset[str]]] = {}
+    for ride_id, details in ride_catalogue().items():
+        classes = frozenset(details.get("classes", ()))
+        for pid in details.get("auto_persons", ()):
+            by_person[core.id_hash(pid)] = (ride_id, details, classes)
+    return by_person
+
+
+def auto_ride_for_unit(person: int, klass: int) -> tuple[str, dict] | None:
+    """Return (ride_id_hex, details) for a unit's Person.bin auto-mount if class-compatible."""
+    entry = _auto_rides_by_person().get(person & 0xFFFFFFFF)
+    if entry is None:
+        return None
+    ride_id, details, classes = entry
+    return (ride_id, details) if f"{klass & 0xFFFFFFFF:08x}" in classes else None
+
+
+def has_assigned_ride(f: core.SaveFile, uid: int) -> bool:
+    """Return True unless the unit is confirmed to have no equipped or pool-owned ride."""
+    import unit_entries
+
+    u = unit_in(f, uid)
+    if u is None:
+        return True
+    g = unit_entries.unit_gear(f, u)
+    if g is None or g.ride is not None:
+        return True
+    try:
+        pools = _ride_pools(f)
+    except core.SaveError:
+        return True
+    return any(ride.owner == g.unit_number
+               for slots in pools.values()
+               for _, _, ride in slots if ride is not None)
+
+
 def _ride_pools(f):
     store = core.party_store(f)
     if store is None:
