@@ -12,6 +12,7 @@ CATALOG_PATH = Path(__file__).with_name("unit_stats.json")
 DEFAULT_CAPS = [99] * 9
 ZERO_VEC = [0] * 9
 MOVE_MAX = 16
+QUICK_RESET_MOVE = 8
 
 _CACHE: dict | None = None
 
@@ -159,3 +160,29 @@ def max_gained_for_cap(pid: str | int | None, job_hash: int | str | None, stat_i
     preview = estimate_unit_stats(pid, job_hash, ZERO_VEC)
     row = preview.stats[stat_index]
     return max(0, row.cap - row.base)
+
+
+def assess_min_move_gain(
+    pid: str | int | None,
+    job_hash: int | str | None,
+    current_gain: int,
+    min_move: int = QUICK_RESET_MOVE,
+) -> tuple[str, int | None]:
+    """Assess move adjustment toward `min_move` (0..MOVE_MAX).
+
+    Returns ``("update", gain)`` when a new permanent move gain should be written,
+    ``("ok", None)`` when current movement already meets ``min_move``, or
+    ``("unknown", None)`` when job movement data is missing from the catalog.
+    Raises ``ValueError`` if ``min_move`` is outside ``0..MOVE_MAX``.
+    """
+    if not 0 <= min_move <= MOVE_MAX:
+        raise ValueError(f"min_move must be within 0..{MOVE_MAX}, got {min_move}")
+    preview = estimate_unit_stats(pid, job_hash, ZERO_VEC, current_gain)
+    if preview.base_move is None or preview.move is None:
+        return "unknown", None
+    if preview.move >= min_move:
+        return "ok", None
+    target_gain = max(0, min_move - preview.base_move)
+    if target_gain == preview.move_gain:
+        return "ok", None
+    return "update", target_gain

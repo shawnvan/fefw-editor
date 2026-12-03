@@ -36,7 +36,14 @@ from fefw_layer import (GRADES, ITEM_KINDS, SKILL_NAMES, SKILL_THRESHOLDS,  # no
                         item_kind, item_label, job_ids, job_name, next_threshold, pick_live)
 import fefw_layer as layer  # noqa: E402
 import supports  # noqa: E402  (support pair chart + conversation flags)
-from unit_stats import MOVE_MAX, can_fill_caps, estimate_unit_stats, max_gained_for_cap  # noqa: E402
+from unit_stats import (  # noqa: E402
+    MOVE_MAX,
+    QUICK_RESET_MOVE,
+    assess_min_move_gain,
+    can_fill_caps,
+    estimate_unit_stats,
+    max_gained_for_cap,
+)
 from weapon_stats import item_preview_text  # noqa: E402
 from zh_names import CHARACTERS  # noqa: E402
 import fefw_core as core  # noqa: E402  (save object tree: resizing edits)
@@ -1268,7 +1275,7 @@ class App(AdvancedMixin, tk.Tk):
         ttk.Button(acts, text='移除单位', style="Small.TButton",
                    command=self.remove_current_unit).pack(fill="x", pady=(6, 0))
         self.all_lv1_exp99_btn = ttk.Button(
-            acts, text='全员设为 LV 1 · EXP 99', style="Small.TButton",
+            acts, text=f'全员设为 LV 1 · EXP 99 · 移动≥{QUICK_RESET_MOVE}', style="Small.TButton",
             command=self.set_all_units_lv1_exp99)
         self.all_lv1_exp99_btn.pack(fill="x", pady=(6, 0))
 
@@ -1354,10 +1361,12 @@ class App(AdvancedMixin, tk.Tk):
         self.move_spin.bind("<KeyRelease>", lambda _e: self._refresh_stat_preview(live=True))
         self.move_vision_lbl = ttk.Label(mv_ctrl, text="—", style="CardMuted.TLabel")
         self.move_vision_lbl.pack(side="left", padx=(10, 0))
+        quick_row = ttk.Frame(tab, style="Card.TFrame")
+        quick_row.pack(fill="x", pady=(10, 0))
         self.lv1_exp99_btn = ttk.Button(
-            row, text='设为 LV 1 · EXP 99', style="Small.TButton",
+            quick_row, text=f'设为 LV 1 · EXP 99 · 移动≥{QUICK_RESET_MOVE}', style="Small.TButton",
             command=self.set_current_lv1_exp99)
-        self.lv1_exp99_btn.pack(side="right", anchor="s", pady=(0, 4))
+        self.lv1_exp99_btn.pack(side="left")
 
         ttk.Separator(tab).pack(fill="x", pady=16)
         gh = ttk.Frame(tab, style="Card.TFrame")
@@ -2943,11 +2952,12 @@ class App(AdvancedMixin, tk.Tk):
         pid = meta.get("pid", "")
         return pid.startswith("PID_EN_") or pid.startswith("EN_")
 
-    def _reset_lv1_exp99_targets(self, uid: int | None = None) -> tuple[int, int] | None:
-        """Reset level to 1 and EXP to 99 across every target slot's full player roster."""
+    def _reset_lv1_exp99_targets(self, uid: int | None = None) -> tuple[int, int, int, int] | None:
+        """Reset LV to 1, EXP to 99, and movement to >= QUICK_RESET_MOVE across target rosters."""
         import unit_entries
         want_uid = None if uid is None else (uid & 0xFFFFFFFF)
-        plan: list[tuple[SaveFile, list]] = []
+        plan: list[tuple[SaveFile, list[tuple[object, bool, int | None]]]] = []
+        move_unknown = 0
         for sv in self._targets():
             try:
                 roster = unit_entries.roster_units(self.core_of(sv))
@@ -2961,68 +2971,137 @@ class App(AdvancedMixin, tk.Tk):
                     continue
                 if self._is_enemy_person(person):
                     continue
-                if sv.payload[su.level_off] != 1 or struct.unpack_from("<H", sv.payload, su.exp_off)[0] != 99:
-                    hits.append(su)
+                need_lv_exp = (
+                    sv.payload[su.level_off] != 1
+                    or struct.unpack_from("<H", sv.payload, su.exp_off)[0] != 99
+                )
+                cur_gain = struct.unpack_from("<h", sv.payload, su.move_off)[0]
+                mv_status, target_gain = assess_min_move_gain(
+                    person, su.klass & 0xFFFFFFFF, cur_gain, QUICK_RESET_MOVE
+                )
+                if mv_status == "unknown":
+                    move_unknown += 1
+                if need_lv_exp or target_gain is not None:
+                    hits.append((su, need_lv_exp, target_gain))
             if hits:
                 plan.append((sv, hits))
         if not plan:
-            return 0, 0
+            return 0, 0, 0, move_unknown
         touched = [sv for sv, _ in plan]
         self.push_undo(slots=touched)
         copies = 0
+        move_changed = 0
         for sv, hits in plan:
             keep_costume = self._cached_costume_flags(sv)
-            for su in hits:
-                sv.payload[su.level_off] = 1
-                struct.pack_into("<H", sv.payload, su.exp_off, 99)
+            for su, need_lv_exp, target_gain in hits:
+                if need_lv_exp:
+                    sv.payload[su.level_off] = 1
+                    struct.pack_into("<H", sv.payload, su.exp_off, 99)
+                if target_gain is not None:
+                    struct.pack_into("<h", sv.payload, su.move_off, target_gain)
+                    move_changed += 1
                 copies += 1
             if keep_costume is not None:
                 sv._costume_flags_cache = (bytes(sv.payload), keep_costume)
             sv.scan()
         self._touch(touched)
-        return copies, len(touched)
+        return copies, len(touched), move_changed, move_unknown
 
     def _sync_unit_lv_exp_ui(self, u):
-        """Sync the unit list row, header subtitle, and LV/EXP widgets to `u`."""
+        """Sync the unit list row, header subtitle, and LV/EXP/move widgets to `u`."""
         self._shown["lvl"] = u.level
         self._shown["exp"] = u.exp
         self.lvl_var.set(str(u.level))
         self.exp_var.set(str(u.exp))
         self.exp_bar.set(min(u.exp, 100) / 100)
+        person_key = u.uid if u.uid is not None else u.pid
+        preview = estimate_unit_stats(person_key, u.job_hash, u.stats, u.move_gain)
+        lo, hi = self._move_bounds(preview)
+        self.move_spin.configure(from_=lo, to=hi)
+        mv_val = self._current_move_value(u, preview)
+        self._shown["move"] = mv_val
+        self.move_var.set(str(mv_val))
+        self._refresh_stat_preview(live=True)
         self._tree_lv(u.uid, u.level)
         self.unit_sub.configure(text=f"{u.job}   ·   LV {u.level}   ·   {u.pid.replace('PID_', '')}")
+        return preview
 
     def set_current_lv1_exp99(self):
-        """Set the currently selected party unit to LV 1, EXP 99 across target rosters."""
+        """Set the currently selected party unit to LV 1, EXP 99, and movement >= QUICK_RESET_MOVE."""
         u = self._current()
         if not u or self._read_only():
             return
         res = self._reset_lv1_exp99_targets(u.uid)
         if res is None:
             return
-        n, s = res
+        n, s, mv_n, mv_unknown = res
         u = self._current()
         if u is not None:
-            self._sync_unit_lv_exp_ui(u)
+            preview = self._sync_unit_lv_exp_ui(u)
             self._update_copies_chip(u)
+            cur_mv = preview.move
+        else:
+            cur_mv = None
         if n:
             self.refresh_classes_page()
             name = u.name if u is not None else "该单位"
-            self.flash(f"{name}：LV → 1，EXP → 99（{self._where(n, s)}）", "ok")
+            if mv_n and mv_unknown:
+                self.flash(
+                    f"{name}：已设为 LV 1 · EXP 99，不足 {QUICK_RESET_MOVE} 的移动力 → {QUICK_RESET_MOVE}"
+                    f"（另有 {mv_unknown} 处记录因缺少兵种数据跳过移动力调整；{self._where(n, s)}）",
+                    "warn",
+                )
+            elif mv_n:
+                mv_note = (
+                    f"移动力 → {QUICK_RESET_MOVE}"
+                    if cur_mv == QUICK_RESET_MOVE
+                    else f"不足 {QUICK_RESET_MOVE} 的移动力 → {QUICK_RESET_MOVE}"
+                )
+                self.flash(f"{name}：已设为 LV 1 · EXP 99，{mv_note}（{self._where(n, s)}）", "ok")
+            elif mv_unknown:
+                self.flash(
+                    f"{name}：已设为 LV 1 · EXP 99"
+                    f"（{mv_unknown} 处记录因缺少兵种数据，已跳过移动力调整；{self._where(n, s)}）",
+                    "warn",
+                )
+            elif cur_mv is not None and cur_mv >= QUICK_RESET_MOVE:
+                self.flash(
+                    f"{name}：已设为 LV 1 · EXP 99（移动力 {cur_mv} ≥ {QUICK_RESET_MOVE} 未改动；{self._where(n, s)}）",
+                    "ok",
+                )
+            else:
+                self.flash(f"{name}：已设为 LV 1 · EXP 99（{self._where(n, s)}）", "ok")
         elif u is not None:
-            self.flash(f"{u.name} 已经是 LV 1 · EXP 99。", "info")
+            if mv_unknown:
+                self.flash(
+                    f"{u.name} 已经是 LV 1 · EXP 99，但有 {mv_unknown} 处记录因缺少兵种数据，已跳过移动力调整。",
+                    "warn",
+                )
+            elif cur_mv is not None and cur_mv >= QUICK_RESET_MOVE:
+                self.flash(
+                    f"{u.name} 已经是 LV 1 · EXP 99，且移动力 {cur_mv} ≥ {QUICK_RESET_MOVE}。",
+                    "info",
+                )
+            else:
+                self.flash(f"{u.name} 已经是 LV 1 · EXP 99。", "info")
 
     def set_all_units_lv1_exp99(self):
-        """Set every player unit (including reserves) to LV 1, EXP 99 without touching stats or skills."""
+        """Set every player unit (including reserves) to LV 1, EXP 99, and movement >= QUICK_RESET_MOVE."""
         if not self.sv:
             self.flash("请先打开存档文件夹。", "info")
             return
         res = self._reset_lv1_exp99_targets()
         if res is None:
             return
-        n, s = res
+        n, s, mv_n, mv_unknown = res
         if not n:
-            self.flash("所有己方单位均已是 LV 1 · EXP 99。", "info")
+            if mv_unknown:
+                self.flash(
+                    f"所有己方单位均已是 LV 1 · EXP 99，但有 {mv_unknown} 处记录因缺少兵种数据，已跳过移动力调整。",
+                    "warn",
+                )
+            else:
+                self.flash(f"所有己方单位均已是 LV 1 · EXP 99，且移动力 ≥ {QUICK_RESET_MOVE}。", "info")
             return
         for r in self.sv.units:
             if not is_enemy(r):
@@ -3032,9 +3111,24 @@ class App(AdvancedMixin, tk.Tk):
             self._sync_unit_lv_exp_ui(u)
             self._update_copies_chip(u)
         self.refresh_classes_page()
+        if mv_n and mv_unknown:
+            mv_note = (
+                f"移动力不足 {QUICK_RESET_MOVE} 的 {mv_n} 处记录已设为 {QUICK_RESET_MOVE}，"
+                f"另有 {mv_unknown} 处记录因缺少兵种数据跳过移动力调整；"
+            )
+            kind = "warn"
+        elif mv_n:
+            mv_note = f"移动力不足 {QUICK_RESET_MOVE} 的 {mv_n} 处记录已设为 {QUICK_RESET_MOVE}，"
+            kind = "ok"
+        elif mv_unknown:
+            mv_note = f"{mv_unknown} 处记录因缺少兵种数据跳过移动力调整，其余移动力均已 ≥ {QUICK_RESET_MOVE}；"
+            kind = "warn"
+        else:
+            mv_note = f"移动力均已 ≥ {QUICK_RESET_MOVE} 未改动，"
+            kind = "ok"
         self.flash(
-            f"已将全员设为 LV 1 · EXP 99（{self._where(n, s)}，未改动属性与技能）",
-            "ok",
+            f"已将全员设为 LV 1 · EXP 99（{mv_note}{self._where(n, s)}，未改动属性与技能）",
+            kind,
         )
 
     def commit_stat(self, i: int):
