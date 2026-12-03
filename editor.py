@@ -82,7 +82,8 @@ PALETTES = {
 KIND_COLORS = {
     "Sword": "#ef6f7c", "Lance": "#5fa8f5", "Axe": "#e39a52", "Bow": "#8fcf6a",
     "Tome": "#b77df0", "Staff": "#f2cc5c", "Fist": "#ff8f66", "Shield": "#4cc3c9",
-    "Weapon": "#d58aa8", "Accessory": "#f29ad8", "Consumable": "#5fd3a2", "Item": "#8e97a8",
+    "Weapon": "#d58aa8", "Accessory": "#f29ad8", "Consumable": "#5fd3a2", "Gift": "#f7a072",
+    "Spell Tome": "#c9a3ff", "Item": "#8e97a8",
 }
 
 GRADE_COLORS = ["#7b8494", "#8b93a3", "#5aa9e6", "#4c9be0", "#4fc29a", "#3fb489",
@@ -94,7 +95,8 @@ CAT_LABEL = {"weapon": "武器", "accessory": "装备", "consumable": "消耗品
 # filters, colours and slot locks); only what the user reads is translated
 KIND_ZH = {"Sword": "剑", "Lance": "枪", "Axe": "斧", "Bow": "弓", "Tome": "魔道书",
            "Staff": "杖", "Fist": "手甲", "Shield": "盾", "Weapon": "武器",
-           "Accessory": "装备", "Consumable": "消耗品", "Item": "道具", "Spell": "魔法"}
+           "Accessory": "装备", "Consumable": "消耗品", "Spell Tome": "魔法指南书",
+           "Gift": "礼物", "Item": "道具", "Spell": "魔法"}
 KIND_OF = {v: k for k, v in KIND_ZH.items()}
 
 
@@ -323,7 +325,7 @@ class ItemPicker(ttk.Frame):
         self.action_btn = ttk.Button(bottom, text=action_text, style="Accent.TButton",
                                      command=self._activate)
         self.action_btn.pack(side="right")
-        ttk.Label(bottom, text='也可双击或按回车',
+        ttk.Label(bottom, text='也可双击、按回车或拖拽到左侧列表',
                   style="CardFaint.TLabel").pack(side="left")
 
         self.item_preview = ttk.Label(self, style="CardMuted.TLabel", justify="left",
@@ -343,10 +345,39 @@ class ItemPicker(ttk.Frame):
         self.tree.bind("<Double-1>", lambda e: self._activate())
         self.tree.bind("<Return>", lambda e: self._activate())
         self.tree.bind("<<TreeviewSelect>>", self._update_item_preview)
+        # drag a row onto drop_tree; on_drop(item_id) adds it there
+        self.drop_tree = None
+        self.on_drop = None
+        self._drag = None
+        self.tree.bind("<ButtonPress-1>", self._drag_start, add="+")
+        self.tree.bind("<B1-Motion>", self._drag_move, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._drag_end, add="+")
         self.refresh()
 
     def _update_item_preview(self, _event=None):
         self.item_preview.configure(text=item_preview_text(self.selected()))
+
+    def _drag_start(self, e):
+        row = self.tree.identify_row(e.y)
+        self._drag = [row, e.x_root, e.y_root, False] if row and self.on_drop else None
+
+    def _drag_move(self, e):
+        d = self._drag
+        if not d:
+            return
+        if not d[3] and abs(e.x_root - d[1]) + abs(e.y_root - d[2]) > 6:
+            d[3] = True
+        if d[3]:
+            over = self.winfo_containing(e.x_root, e.y_root)
+            self.tree.configure(cursor="plus" if over is self.drop_tree else "X_cursor")
+
+    def _drag_end(self, e):
+        d, self._drag = self._drag, None
+        if not d or not d[3]:
+            return
+        self.tree.configure(cursor="")
+        if self.winfo_containing(e.x_root, e.y_root) is self.drop_tree:
+            self.on_drop(int(d[0], 16))
 
     def _to_list(self, _e=None):
         kids = self.tree.get_children()
@@ -1109,6 +1140,7 @@ class App(AdvancedMixin, tk.Tk):
         self.deeds_page = ttk.Frame(self.pages, padding=(14, 14, 14, 8))
         self.boons_page = ttk.Frame(self.pages, padding=(14, 14, 14, 8))
         self.quests_page = ttk.Frame(self.pages, padding=(14, 14, 14, 8))
+        self.random_page = ttk.Frame(self.pages, padding=(14, 14, 14, 8))
         self.pages.add(self.units_page, text='单位')
         self.pages.add(self.convoy_page, text='道具袋')
         self.pages.add(self.gold_page, text='金币')
@@ -1124,6 +1156,7 @@ class App(AdvancedMixin, tk.Tk):
         self.pages.add(self.deeds_page, text="伟业录")
         self.pages.add(self.boons_page, text="救世的祝福")
         self.pages.add(self.quests_page, text="任务")
+        self.pages.add(self.random_page, text="地图随机数")
         self.pages.add(self.flags_page, text='标记')
 
         nav_groups = [
@@ -1147,6 +1180,7 @@ class App(AdvancedMixin, tk.Tk):
                 (self.blessings_page, "加护"),
                 (self.deeds_page, "伟业录"),
                 (self.boons_page, "救世的祝福"),
+                (self.random_page, "地图随机数"),
                 (self.flags_page, "标记"),
             ]),
         ]
@@ -1203,9 +1237,29 @@ class App(AdvancedMixin, tk.Tk):
         self._build_deeds()
         self._build_boons()
         self._build_quests()
+        self._build_random()
         self._style_trees()
         self._enable_multi_select_all()
         self._update_dirty()
+
+    def _build_random(self):
+        card = ttk.Frame(self.random_page, style="Card.TFrame", padding=16)
+        card.pack(fill="x")
+        ttk.Label(card, text="地图随机数状态", style="CardH3.TLabel").pack(anchor="w")
+        ttk.Label(card, text="按存档顺序排列的状态字（X, Y, Z, W）",
+                  style="CardMuted.TLabel").pack(anchor="w", pady=(8, 4))
+        self.map_random_var = tk.StringVar(value="未选择存档槽位")
+        ttk.Entry(card, textvariable=self.map_random_var, state="readonly",
+                  font=self.f_mono, width=46).pack(anchor="w")
+
+    def refresh_random(self):
+        f = self.core_of()
+        if f is None:
+            self.map_random_var.set("未选择存档槽位")
+            return
+        state = f.map_random_state()
+        self.map_random_var.set("此存档槽位不可用" if state is None else
+                                " ".join(f"0x{word:08X}" for word in state))
 
     def _enable_multi_select_all(self):
         """Ctrl+A / Shift+drag on every list except the three row-pickers.
@@ -1268,6 +1322,8 @@ class App(AdvancedMixin, tk.Tk):
         acts.grid(row=4, column=0, sticky="ew", pady=(8, 0))
         ttk.Button(acts, text='添加单位…', style="Small.TButton",
                    command=self.open_add_unit).pack(fill="x", pady=(0, 6))
+        ttk.Button(acts, text="恢复退场单位", style="Small.TButton",
+                   command=self.revive_current_unit).pack(fill="x", pady=(0, 6))
         ttk.Button(acts, text='修改单位编号…', style="Small.TButton",
                    command=self.open_unit_number).pack(fill="x", pady=(0, 6))
         ttk.Button(acts, text='导入单位…', style="Small.TButton",
@@ -1368,6 +1424,12 @@ class App(AdvancedMixin, tk.Tk):
             command=self.set_current_lv1_exp99)
         self.lv1_exp99_btn.pack(side="left")
 
+        seedrow = ttk.Frame(tab, style="Card.TFrame")
+        seedrow.pack(fill="x", pady=(12, 0))
+        ttk.Label(seedrow, text="成长随机种子", style="CardMuted.TLabel").pack(side="left")
+        self.growth_seed_lbl = ttk.Label(seedrow, text="—", style="CardH3.TLabel")
+        self.growth_seed_lbl.pack(side="left", padx=(10, 0))
+
         ttk.Separator(tab).pack(fill="x", pady=16)
         gh = ttk.Frame(tab, style="Card.TFrame")
         gh.pack(fill="x", pady=(0, 10))
@@ -1377,6 +1439,9 @@ class App(AdvancedMixin, tk.Tk):
         self.fill_caps_btn = ttk.Button(gh_top, text='按个人上限补满', style="Small.TButton",
                                         command=self.fill_stat_caps)
         self.fill_caps_btn.pack(side="right")
+        self.match_level_btn = ttk.Button(gh_top, text="按等级 +1（匹配等级）",
+                                          style="Small.TButton", command=self.stats_match_level)
+        self.match_level_btn.pack(side="right", padx=(0, 6))
         ttk.Label(gh, style="CardFaint.TLabel", wraplength=700, justify="left",
                   text='输入框内为升级获得的属性点；右上角「总计」按 个人基础 + 成长(上限) + 职业补正 实时估算（不含装备、特技与能力药加成）。').pack(anchor="w")
 
@@ -1452,6 +1517,8 @@ class App(AdvancedMixin, tk.Tk):
         self.inv_picker = ItemPicker(pane, self, self.replace_item, "放入所选槽位")
         self.inv_picker.configure(padding=(12, 0, 0, 0))
         pane.add(self.inv_picker, weight=2)
+        self.inv_picker.drop_tree = self.inv_tree
+        self.inv_picker.on_drop = self._drop_inventory
 
     def _build_class_tab(self):
         tab = ttk.Frame(self.unit_tabs, style="Card.TFrame", padding=18)
@@ -1513,7 +1580,9 @@ class App(AdvancedMixin, tk.Tk):
                   text="每种可堆叠道具都有自己独立的道具袋槽位。“添加道具…”放入一整叠；不可堆叠"
                        "的装备（武器、魔法书、盾牌、多次使用的药剂）每件占一个槽位，放不下时"
                        "“添加”会拒绝。“移除”清空一个槽位；列表保持槽位总数不变，其后"
-                       "的内容都会安全移动。“所有材料…”会以数量 1 备齐每种矿石、肉、鱼和植物。"
+                       "的内容都会安全移动。在「类型 ▾」中勾选分类后点“批量添加所选…”，"
+                       "可按数量 1 备齐所选种类的每种道具（取最高锻造阶）；"
+                       "「全部材料」包含矿石、肉、鱼和植物。"
                   ).pack(side="bottom", anchor="w", pady=(8, 0))
         self.conv_item_preview = ttk.Label(left, style="CardMuted.TLabel", justify="left",
                                              wraplength=340)
@@ -1540,13 +1609,18 @@ class App(AdvancedMixin, tk.Tk):
                    command=self.add_convoy_item_ui).pack(side="left", padx=(10, 0))
         ttk.Button(ctl, text='移除', style="Small.TButton",
                    command=self.remove_convoy_item_ui).pack(side="left", padx=(6, 0))
-        ttk.Button(ctl, text='所有材料…', style="Small.TButton",
-                   command=self.fill_materials_ui).pack(side="left", padx=(6, 0))
+        self.bulk_btn = ttk.Button(ctl, text="类型 ▾", style="Small.TButton",
+                                   command=self.bulk_types_popup)
+        self.bulk_btn.pack(side="left", padx=(10, 0))
+        ttk.Button(ctl, text="批量添加所选…", style="Small.TButton",
+                   command=self.add_convoy_bulk_ui).pack(side="left", padx=(6, 0))
 
         right = ttk.Frame(pane, padding=(10, 0, 0, 0))
         pane.add(right, weight=1)
         self.conv_picker = ItemPicker(right, self, self.replace_convoy, "放入所选行")
         self.conv_picker.pack(fill="both", expand=True)
+        self.conv_picker.drop_tree = self.conv_tree
+        self.conv_picker.on_drop = self._drop_convoy
 
     # --------------------------------------------------------- gold page
     def _build_gold(self):
@@ -2501,6 +2575,8 @@ class App(AdvancedMixin, tk.Tk):
         """
         if self._read_only():
             return 0, 0
+        depth = len(getattr(self, "_undo_stack", []))
+        redo = list(getattr(self, "_redo_stack", []))
         self.push_undo()
         copies, touched = 0, []
         for sv in self._targets():
@@ -2514,6 +2590,9 @@ class App(AdvancedMixin, tk.Tk):
                     sv._costume_flags_cache = (bytes(sv.payload), keep_costume)
                 copies += hit
                 touched.append(sv)
+        if not touched and len(getattr(self, "_undo_stack", [])) > depth:
+            self._undo_stack.pop()          # nothing changed: no empty undo step
+            self._redo_stack[:] = redo
         self._touch(touched)
         return copies, len(touched)
 
@@ -2553,7 +2632,8 @@ class App(AdvancedMixin, tk.Tk):
                 continue
             cval = layer.unit_costume(cflags, u.pid, u.uid)
             ctext = "—" if (enemy and cval is None) else layer.costume_label(cval, short=True)
-            tree.insert("", "end", iid=str(u.uid), text=" " + u.name,
+            label = u.name + ("（已退场）" if getattr(u, "withdrawn", False) else "")
+            tree.insert("", "end", iid=str(u.uid), text=" " + label,
                         image=self.unit_list_icon(u.name, u.pid, uid=u.uid, name_en=original),
                         values=(numbers.get(u.uid, '—'), ctext, u.level), tags=("enemy",) if enemy else ())
             shown += 1
@@ -2605,6 +2685,7 @@ class App(AdvancedMixin, tk.Tk):
             tree.delete(*tree.get_children())
         self.inv_tree.delete(*self.inv_tree.get_children())
         self.class_now.configure(text="—")
+        self.growth_seed_lbl.configure(text="—")
 
     def _current(self):
         if not self.sv or self.uid is None:
@@ -2643,6 +2724,8 @@ class App(AdvancedMixin, tk.Tk):
         self.move_var.set(str(mv_val))
         self.exp_bar.set(min(u.exp, 100) / 100)
         self.maxhp_lbl.configure(text=str(u.max_hp) if u.max_hp else "—")
+        self.growth_seed_lbl.configure(
+            text="—" if u.growth_seed is None else f"0x{u.growth_seed:08X}")
         top = max(40, max(u.stats))
         for i, v in enumerate(self.stat_vars):
             v.set(str(u.stats[i]))
@@ -2830,6 +2913,7 @@ class App(AdvancedMixin, tk.Tk):
         for sp in self._stat_spins:
             sp.configure(state="disabled" if enemy else "normal")
         self.lv1_exp99_btn.configure(state="disabled" if enemy else "normal")
+        self.match_level_btn.configure(state="disabled" if enemy else "normal")
         if enemy:
             self.copies_chip.configure(text='🔒 敌人 / NPC — 只读', style="ChipWarn.TLabel")
         else:
@@ -3290,6 +3374,49 @@ class App(AdvancedMixin, tk.Tk):
         r.max_hp = new
         return True
 
+    def stats_match_level(self):
+        """Every stat gained to the unit's level (a level 10 unit: 10 in each),
+        as if each level gave exactly +1 to all of them.  Higher ones come down too."""
+        u = self._current()
+        if not u or self._read_only():
+            return
+        self._commit_form()
+        if all(v == u.level for v in u.stats):
+            self.flash(f"{u.name}：各项升级成长点均已等于 {u.level}。")
+            return
+
+        def fn(r, sv):
+            new = [r.level] * len(r.stats)
+            if r.hp_width:
+                new[0] = self._clamp_hp_gain(r, new[0])
+            else:
+                new[0] = r.stats[0]
+            if new == list(r.stats):
+                return False
+            if r.hp_width and new[0] != r.stats[0]:
+                if not self._move_max_hp(r, sv, new[0] - r.stats[0]):
+                    new[0] = r.stats[0]
+            changed = False
+            for k, val in enumerate(new):
+                if r.stats[k] != val:
+                    r.set_stat(k, val, sv.payload)
+                    r.stats[k] = val
+                    changed = True
+            return changed
+
+        n, s = self._edit_units(fn)
+        if not n:
+            return
+        self._shown.update(dict(enumerate(u.stats)))
+        top = max(40, max(u.stats))
+        for k, v in enumerate(self.stat_vars):
+            v.set(str(u.stats[k]))
+            self.stat_bars[k].set(u.stats[k] / top)
+        self.maxhp_lbl.configure(text=str(u.max_hp) if (u.max_hp and u.hp_width) else "—")
+        self._refresh_stat_preview()
+        self._update_copies_chip(u)
+        self.flash(f"{u.name}：升级获得属性点 → {u.level}（{self._where(n, s)}）", "ok")
+
     def sync_copies(self):
         u = self._current()
         if not u:
@@ -3449,6 +3576,13 @@ class App(AdvancedMixin, tk.Tk):
         self._touch(self._targets())
         self.refresh_inventory()
         self.flash(f"{u.name}：已添加 {item_label(new_id)}")
+
+    def _drop_inventory(self, new_id: int):
+        self.inv_picker.tree.selection_set(f"{new_id:08x}")
+        self.add_item()
+
+    def _drop_convoy(self, new_id: int):
+        self.add_convoy_item_ui(new_id)
 
     def remove_item(self):
         idx = self._inv_slot()

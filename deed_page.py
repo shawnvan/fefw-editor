@@ -13,7 +13,15 @@ class DeedPageMixin:
         page = self.deeds_page
         top = ttk.Frame(page, style="Card.TFrame", padding=(14, 10))
         top.pack(fill="x")
-        ttk.Label(top, text="伟业录", style="CardH3.TLabel").pack(anchor="w")
+        head = ttk.Frame(top, style="Card.TFrame")
+        head.pack(fill="x")
+        ttk.Label(head, text="伟业录", style="CardH3.TLabel").pack(side="left")
+        # the Player page's Karma Shards value, editable here too
+        karma = ttk.Entry(head, textvariable=self.player_vars["karma"], width=12, justify="right")
+        karma.pack(side="right")
+        karma.bind("<Return>", lambda e: self.apply_player("karma", 999_999))
+        karma.bind("<FocusOut>", lambda e: self.apply_player("karma", 999_999))
+        ttk.Label(head, text="因果碎片", style="Card.TLabel").pack(side="right", padx=(0, 8))
         self.deed_count = ttk.Label(top, style="CardMuted.TLabel")
         self.deed_count.pack(anchor="w", pady=(6, 0))
         self.deed_search = ttk.Entry(top)
@@ -102,6 +110,20 @@ class DeedPageMixin:
                 tree.insert("", "end", iid=iid, text=f"{title} · {tier['target']:,}", values=(
                     progress, tier["reward"], deeds.claim_label(state, zh=True),
                     EDITING_ZH[deeds.editing_label(h, values)], tier["name"], tier["hash"]))
+        for h, row in deeds.claims().items():
+            total += 1
+            state = values.get(h)
+            claimed += state == 4
+            unclaimed += state == 2
+            title = deeds.display_name(row)
+            if q and q not in f"{title} {row['label']} {row['category']} {row['name']} {h:08x}".casefold():
+                continue
+            iid = f"{h:08x}"
+            self._deed_rows[iid] = ("claim", h)
+            done = "已达成" if state in (2, 4) else "—"
+            tree.insert("", "end", iid=iid, text=title, values=(
+                done, row["reward"], deeds.claim_label(state, zh=True), EDITING_ZH["Read-only"],
+                row["name"], iid))
         tree.selection_set([i for i in keep if tree.exists(i)])
         if view:
             tree.yview_moveto(view[0])
@@ -120,6 +142,8 @@ class DeedPageMixin:
         if len(picked) != 1 or picked[0] not in self._deed_rows:
             return
         h, tier = self._deed_rows[picked[0]]
+        if h == "claim":
+            return self._claim_selected(tier)
         try:
             f = self.core_of()
             if f is None:
@@ -135,8 +159,9 @@ class DeedPageMixin:
         note = reason or (f"可输入 0 至 {deeds.maximum(h, values):,}，将更新该项目的全部 "
                           f"{len(row['milestones'])} 个目标。低于目标值时，游戏可能取消已领取状态。")
         if not reason:
-            evidence = ("推断：此计数项尚未经游戏验证。编辑仅修改累计值，请在游戏内读取存档后确认进度。"
-                        if row.get('inferred') else row.get('zh_editing_note', row.get('editing_note')))
+            evidence = row.get('zh_editing_note') or (
+                "推断：此计数项尚未经游戏验证。编辑仅修改累计值，请在游戏内读取存档后确认进度。"
+                if row.get('inferred') else row.get('editing_note'))
             if evidence:
                 note = evidence + '\n' + note
         self.deed_detail.configure(text=(
@@ -146,6 +171,21 @@ class DeedPageMixin:
         self.deed_value.insert(0, str(value))
         for widget in (self.deed_value, self.deed_apply, self.deed_target):
             widget.state(["disabled" if reason else "!disabled"])
+
+    def _claim_selected(self, h):
+        try:
+            f = self.core_of()
+            if f is None:
+                return
+            state = deeds.read(f).get(h)
+        except core.SaveError as exc:
+            self.deed_detail.configure(text=str(exc))
+            return
+        row = deeds.claims()[h]
+        note = row.get("zh_editing_note", row["editing_note"])
+        self.deed_detail.configure(text=(
+            f"{deeds.display_name(row)} · {deeds.claim_label(state, zh=True)} · {row['reward']:,} 因果碎片\n"
+            f"{row['name']} · {h:08x}\n{note}"))
 
     def fill_deed_target(self):
         picked = self.deed_tree.selection()
@@ -172,6 +212,8 @@ class DeedPageMixin:
             self.flash("请先选择一个目标。", "info")
             return
         h, _tier = self._deed_rows[picked[0]]
+        if h == "claim":
+            return
         try:
             value = int(self.deed_value.get().strip())
         except ValueError:

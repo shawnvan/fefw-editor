@@ -52,7 +52,7 @@ class UnitRecord(_UnitRecord):
     is the subclass's tuple, so the fields are set here by name.
     """
 
-    __slots__ = ("start", "classes", "masteries")
+    __slots__ = ("start", "classes", "masteries", "growth_seed", "withdrawn")
 
     def __init__(self, **kw):
         for k in _BASE_SLOTS:
@@ -60,6 +60,8 @@ class UnitRecord(_UnitRecord):
         self.start = kw.get("start", -1)
         self.classes = kw.get("classes") or []
         self.masteries = kw.get("masteries") or []
+        self.growth_seed: int | None = kw.get("growth_seed")
+        self.withdrawn: bool = bool(kw.get("withdrawn"))
 
     @property
     def copies(self) -> int:
@@ -85,6 +87,11 @@ def _record(f: core.SaveFile, u: core.SaveUnit) -> UnitRecord:
     raw = f.u16(u.exp_off)
     into = raw - (lvl - 1) * 100
     hp_val, hp_w = _read_hp(f.payload, u.level_off)
+    growth_seed = None
+    if (0 <= u.start and u.start + 0x16 <= u.end <= len(f.payload)
+            and f.payload[u.start + 4] == 36):
+        # Format 36: random_seed_; the next word is the separate lottery_seed_.
+        growth_seed = f.u32(u.start + 0x12)
     rec = UnitRecord(base=u.start + 10, uid=u.person & 0xFFFFFFFF,
                      pid=meta["pid"], name=meta.get("name") or meta["pid"],
                      stats_off=u.start + 37, level_off=u.start + 59,
@@ -95,13 +102,28 @@ def _record(f: core.SaveFile, u: core.SaveUnit) -> UnitRecord:
                      rank_offs=[], skill_off=0, job_hash=u.klass,
                      move_off=u.move_off, move_gain=u.move_gain,
                      start=u.start, classes=list(u.classes),
-                     masteries=list(u.masteries))
+                     masteries=list(u.masteries), growth_seed=growth_seed)
     return rec
 
 
 def find_units(payload: bytes) -> list:
     f = core.SaveFile(bytes(payload))
-    return [_record(f, u) for u in f.units()]
+    out = [_record(f, u) for u in f.units()]
+    try:
+        import unit_entries
+        seen = {r.start for r in out}
+        for kind, _, _, rows in unit_entries.pool_groups(f):
+            if kind != 5:
+                continue
+            for u, _ in rows:
+                if u.start not in seen:
+                    rec = _record(f, u)
+                    rec.withdrawn = True
+                    out.append(rec)
+                    seen.add(u.start)
+    except core.SaveError:
+        pass
+    return out
 
 
 def pick_live(recs):
@@ -437,7 +459,11 @@ def single_ids() -> set:
     if _SINGLE is None:
         try:
             with open(os.path.join(DATA_DIR, "item_stack.json"), encoding="utf8") as fh:
-                _SINGLE = {int(x, 16) for x in json.load(fh).get("single", [])}
+                data = json.load(fh)
+            # "reported_single": consumables players report as one per slot
+            # (issue #46) that the game-data rule in build_item_stack.py misses.
+            _SINGLE = {int(x, 16) for x in
+                       data.get("single", []) + data.get("reported_single", [])}
         except (OSError, ValueError):
             _SINGLE = set()
     return _SINGLE
@@ -571,6 +597,23 @@ def material_ids() -> list:
                 break
         _MATERIALS = out if inside else []
     return _MATERIALS
+
+
+def strongest_of_kind(kind: str) -> list:
+    """One id per item of a type (Sword, Lance, Accessory…), at its highest
+    forge level.  Internal ids (chapter copies, cutscene props, enemy-only
+    variants with "_" or brackets in the name) are left out."""
+    best: dict = {}
+    for iid, meta in item_ids().items():
+        jp = meta.get("jp") or ""
+        if is_shadow(meta) or item_kind(meta) != kind or re.search(r"[_|（(]", jp):
+            continue
+        m = re.search(r"＋([０-９0-9]+)$", jp)
+        lvl = int(m.group(1)) if m else 0
+        base = jp[:m.start()] if m else jp
+        if base not in best or lvl > best[base][0]:
+            best[base] = (lvl, iid)
+    return [iid for _lvl, iid in best.values()]
 
 
 def fill_materials(payload: bytearray, qty: int) -> "tuple[int, int, int, int]":
@@ -1178,4 +1221,90 @@ def with_removed_battalion(f: core.SaveFile, index: int) -> bytearray:
 
 def remove_battalion(payload: bytearray, index: int) -> bool:
     payload[:] = with_removed_battalion(core.SaveFile(bytes(payload)), index)
+    return True
+
+
+# --------------------------------------------------------------------------
+# mounts: names from the game's ride table, bonds per rider
+# --------------------------------------------------------------------------
+_RIDES: dict | None = None
+
+
+def ride_names() -> dict[int, dict]:
+    """Mount id (64-bit hash of its RID_ key) -> {jp, en, type, growth, unique}."""
+    global _RIDES
+    if _RIDES is None:
+        with open(os.path.join(DATA_DIR, "ride_names.json"), encoding="utf8") as fh:
+            _RIDES = {int(k, 16): v for k, v in json.load(fh)["mounts"].items()}
+    return _RIDES
+
+
+def ride_label(r) -> str:
+    cat = ride_catalogue().get(f"{r.id:016x}")
+    if cat:
+        name = cat["name"]
+    else:
+        meta = ride_names().get(r.id)
+        name = meta["en"] if meta else "未知坐骑 %016x" % r.id
+    return f"{r.name}（{name}）" if r.name and r.name != name else name
+
+
+BOND_PER_LEVEL = 20     # 10 points showed as level 1½ and 30 as 2½ in game
+
+
+def bond_level(points: int) -> float:
+    """Bond level as the game's gauge shows it (1 – 5), from bond points."""
+    return min(5.0, 1 + points / BOND_PER_LEVEL)
+
+
+def ride_bonds(r) -> list[tuple[int, int]]:
+    """(person serial, bond points) for each rider the mount knows."""
+    return [(r.allies[i], r.allies[i + 1]) for i in range(0, len(r.allies), 3)]
+
+
+def _with_bond(r, serial: int, points: int):
+    bonds = dict(ride_bonds(r))
+    bonds[serial] = points
+    allies = b"".join(bytes([s, p, 0]) for s, p in bonds.items())
+    return core.Ride(r.id, r.owner, r.serial, r.flag, r.date, r.name, allies, r.last)
+
+
+def with_mount_bond(f: core.SaveFile, identity: tuple[int, int],
+                    serial: int, points: int) -> bytearray:
+    """Update bond points for `(ride.id, ride.serial)` in its pool and carrying unit."""
+    import unit_entries
+
+    if not (0 <= points <= 255 and 0 < serial <= 255):
+        raise core.SaveError("好感度点数必须在 0 到 255 之间。")
+    pools = _ride_edit_pools(f)
+    matches = [(pool_at, slots, slot_index, ride)
+               for pool_at, slots in pools.items()
+               for slot_index, (_, _, ride) in enumerate(slots)
+               if ride is not None and (ride.id, ride.serial) == identity]
+    if len(matches) != 1:
+        raise core.SaveError("无法在资源池中唯一识别要修改的坐骑。")
+    pool_at, slots, slot_index, old = matches[0]
+    new = _with_bond(old, serial, points)
+    if new == old:
+        return f.payload
+    out = core.SaveFile(core._replace_ride_slot(f, pool_at, slots, slot_index, new))
+    holders = [(unit, gear) for _, _, _, rows in unit_entries.pool_groups(out)
+               for unit, gear in rows if gear is not None and gear.ride == old]
+    for unit, gear in sorted(holders, key=lambda item: item[0].start, reverse=True):
+        out = core.SaveFile(core.with_unit_ride(out, unit, gear, new.bytes()))
+    return out.payload
+
+
+def set_mount_bond(payload: bytearray, identity: tuple[int, int] | int,
+                   serial: int, points: int) -> bool:
+    f = core.SaveFile(bytes(payload))
+    if isinstance(identity, int):
+        pool = mounts(payload)
+        if not (0 <= identity < len(pool)):
+            return False
+        identity = (pool[identity].id, pool[identity].serial)
+    after = with_mount_bond(f, identity, serial, points)
+    if after == f.payload:
+        return False
+    payload[:] = after
     return True

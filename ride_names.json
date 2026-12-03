@@ -1,0 +1,195 @@
+{
+ "schema": 1,
+ "source": "Job.bin ride sheet (RID_ keys, type) and Msg/Ride.msbt English names",
+ "mounts": {
+  "75cc4e6220bc95d0": {
+   "jp": "RID_デフォルト騎馬",
+   "en": "Horse",
+   "type": "Horse",
+   "growth": false,
+   "unique": 0
+  },
+  "c5076c49c9d20768": {
+   "jp": "RID_デフォルト駝鳥",
+   "en": "Ornius",
+   "type": "Ornius",
+   "growth": false,
+   "unique": 0
+  },
+  "49fbd854fe80cf15": {
+   "jp": "RID_デフォルト天馬",
+   "en": "Pegasus",
+   "type": "Pegasus",
+   "growth": false,
+   "unique": 0
+  },
+  "fdadfe27b802283d": {
+   "jp": "RID_デフォルト飛竜",
+   "en": "Bau",
+   "type": "Bau",
+   "growth": false,
+   "unique": 0
+  },
+  "8202d7a31821c828": {
+   "jp": "RID_デフォルト戦象",
+   "en": "War Elephant",
+   "type": "Elephant",
+   "growth": false,
+   "unique": 0
+  },
+  "48ede9c4fb0d3b60": {
+   "jp": "RID_馬",
+   "en": "Wild Horse",
+   "type": "Horse",
+   "growth": true,
+   "unique": 0
+  },
+  "77e229b962f8a213": {
+   "jp": "RID_汗血馬",
+   "en": "Ferghanan Horse",
+   "type": "Horse",
+   "growth": true,
+   "unique": 0
+  },
+  "d439d43c23b717ec": {
+   "jp": "RID_黒馬",
+   "en": "Black Horse",
+   "type": "Horse",
+   "growth": true,
+   "unique": 0
+  },
+  "c1b8aef5895b3c01": {
+   "jp": "RID_ユニコーン",
+   "en": "Monoceros",
+   "type": "Horse",
+   "growth": true,
+   "unique": 0
+  },
+  "04b8107341682beb": {
+   "jp": "RID_オルニウス",
+   "en": "Wild Ornius",
+   "type": "Ornius",
+   "growth": true,
+   "unique": 0
+  },
+  "9d9cd9d97a002bb0": {
+   "jp": "RID_白羽のオルニウス",
+   "en": "White Ornius",
+   "type": "Ornius",
+   "growth": true,
+   "unique": 0
+  },
+  "96be0b46e653307f": {
+   "jp": "RID_メガニウス",
+   "en": "Meganius",
+   "type": "Ornius",
+   "growth": true,
+   "unique": 0
+  },
+  "d7a3b77c25406b8a": {
+   "jp": "RID_赤羽のメガニウス",
+   "en": "Red Meganius",
+   "type": "Ornius",
+   "growth": true,
+   "unique": 0
+  },
+  "cb0ed5571eb94718": {
+   "jp": "RID_マジニウス",
+   "en": "Magonius",
+   "type": "Ornius",
+   "growth": true,
+   "unique": 0
+  },
+  "f34b632cf3ba2266": {
+   "jp": "RID_黒羽のマジニウス",
+   "en": "Black Magonius",
+   "type": "Ornius",
+   "growth": true,
+   "unique": 0
+  },
+  "9838ccc6ac9bb930": {
+   "jp": "RID_ペガサス",
+   "en": "Wild Pegasus",
+   "type": "Pegasus",
+   "growth": true,
+   "unique": 0
+  },
+  "c4e16f3db880863c": {
+   "jp": "RID_ダークペガサス",
+   "en": "Dark Pegasus",
+   "type": "Pegasus",
+   "growth": true,
+   "unique": 0
+  },
+  "189ad4e4c68018ea": {
+   "jp": "RID_ファルコン",
+   "en": "Falicorn",
+   "type": "Pegasus",
+   "growth": true,
+   "unique": 0
+  },
+  "e077f978dbdb6352": {
+   "jp": "RID_レッドファルコン",
+   "en": "Red Falicorn",
+   "type": "Pegasus",
+   "growth": true,
+   "unique": 0
+  },
+  "0d17b99a444e6084": {
+   "jp": "RID_バウ",
+   "en": "Wild Bau",
+   "type": "Bau",
+   "growth": true,
+   "unique": 0
+  },
+  "6debd590f3c8cc0c": {
+   "jp": "RID_レッドバウ",
+   "en": "Red Bau",
+   "type": "Bau",
+   "growth": true,
+   "unique": 0
+  },
+  "a6c2cf34745ecc26": {
+   "jp": "RID_ブラックバウ",
+   "en": "Black Bau",
+   "type": "Bau",
+   "growth": true,
+   "unique": 0
+  },
+  "c8a1f6cc1418cad0": {
+   "jp": "RID_ダグザンゾウ",
+   "en": "Saramis War Elephant",
+   "type": "Elephant",
+   "growth": true,
+   "unique": 0
+  },
+  "45bc92f95f9948a7": {
+   "jp": "RID_ロシナン",
+   "en": "Rocinan",
+   "type": "Horse",
+   "growth": true,
+   "unique": 1
+  },
+  "49397b32527b02a5": {
+   "jp": "RID_ブーケパラス",
+   "en": "Bucephalus",
+   "type": "Pegasus",
+   "growth": true,
+   "unique": 2
+  },
+  "573da52145543d2c": {
+   "jp": "RID_ロシナンの仔",
+   "en": "Rocinan's Brother",
+   "type": "Horse",
+   "growth": true,
+   "unique": 0
+  },
+  "0062671f8420bd1e": {
+   "jp": "RID_ブーケパラスの仔",
+   "en": "Bucephalus's Foal",
+   "type": "Pegasus",
+   "growth": true,
+   "unique": 0
+  }
+ }
+}

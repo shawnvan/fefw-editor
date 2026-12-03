@@ -42,6 +42,7 @@ import tutorials
 import flag_display
 import flag_labels
 import unit_entries
+import class_mastery
 from ui_util import enable_multi_select
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -115,6 +116,12 @@ def flag_display_name(h: int, meta: dict | None, english: bool, zh: str | None =
 def class_label(cid: int) -> str:
     from fefw_save import job_name
     return job_name(cid & 0xFFFFFFFF)
+
+
+def _master_label(cid: int) -> str:
+    """Class EXP that masters the class (issue #47), or a dash if unknown."""
+    at = class_mastery.master_at(class_jp(cid))
+    return "—" if at is None else str(at)
 
 
 def class_jp(cid: int) -> str:
@@ -221,8 +228,10 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         self.refresh_fast_travel()
         self.refresh_facilities()
         self.refresh_deeds()
+        self.refresh_mounts()
         self.refresh_boons()
         self.refresh_quests()
+        self.refresh_random()
         if self.pages.select() == str(self.mounts_page):
             self.refresh_mounts()
 
@@ -238,6 +247,7 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         self.refresh_deeds()
         self.refresh_boons()
         self.refresh_quests()
+        self.refresh_random()
 
     # -------------------------------------------------------- pick a value
     def _picker(self, title: str, rows, current: int | None = None, *,
@@ -576,19 +586,22 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         bar = ttk.Frame(cbox, style="Card.TFrame")
         bar.pack(fill="x")
         ttk.Label(bar, text='单位拥有的兵种', style="CardH3.TLabel").pack(side="left")
-        for text, cmd in (("设置兵种EXP…", self.set_class_exp), ("添加…", self.add_class),
+        for text, cmd in (("满精通EXP", self.max_class_exp), ("设置兵种EXP…", self.set_class_exp),
+                          ("增减兵种…", self.add_class),
                           ("替换…", self.swap_class), ("移除", self.remove_class),
                           ("设为当前", self.set_current_class)):
             ttk.Button(bar, text=text, style="Small.TButton", command=cmd).pack(side="right",
                                                                                padx=(6, 0))
-        self.cls_tree = ttk.Treeview(cbox, columns=("value", "flags", "now"),
+        self.cls_tree = ttk.Treeview(cbox, columns=("value", "master", "flags", "now"),
                                      show="tree headings", selectmode="extended")
         self.cls_tree.heading("#0", text='兵种', anchor="w")
         self.cls_tree.heading("value", text='兵种EXP', anchor="e")
+        self.cls_tree.heading("master", text='精通所需EXP', anchor="e")
         self.cls_tree.heading("flags", text='标记', anchor="e")
         self.cls_tree.heading("now", text="", anchor="center")
         self.cls_tree.column("#0", width=300)
         self.cls_tree.column("value", width=80, anchor="e", stretch=False)
+        self.cls_tree.column("master", width=80, anchor="e", stretch=False)
         self.cls_tree.column("flags", width=70, anchor="e", stretch=False)
         self.cls_tree.column("now", width=40, anchor="center", stretch=False)
         cls_sb = ttk.Scrollbar(cbox, orient="vertical", command=self.cls_tree.yview)
@@ -606,8 +619,9 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         self.mas_sel_lbl = ttk.Label(bar2, text="", style="CardMuted.TLabel")
         self.mas_sel_lbl.pack(side="left", padx=(10, 0))
         for text, cmd in (("补全战技/特技…", self.complete_class_learnsets),
+                          ("满熟练EXP", self.max_mastery_exp),
                           ("设置技能LV…", self.set_mastery_rank), ("设置技能EXP…", self.set_mastery_exp),
-                          ("添加…", self.add_mastery), ("移除", self.remove_mastery)):
+                          ("增减技能…", self.add_mastery), ("移除", self.remove_mastery)):
             ttk.Button(bar2, text=text, style="Small.TButton", command=cmd).pack(side="right",
                                                                                padx=(6, 0))
         self.mas_tree = ttk.Treeview(mbox, columns=("rank", "exp", "next"),
@@ -721,9 +735,16 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         jp = class_jp(cid)
         self.cur_class_lbl.configure(text=cur)
         self.cur_class_jp.configure(text=jp if jp and jp != cur else "")
+        if cid not in {c[0] for c in u.classes}:
+            # the game can leave a unit's current class out of its learned list
+            # (fresh records such as Guzran's after a part change)
+            self.cls_tree.insert("", "end", iid="current",
+                                 text=f"{cur}  （当前兵种；未在已学习列表中）",
+                                 values=("—", _master_label(cid), "", "●"))
         for i, (klass, value, flags) in enumerate(u.classes):
             self.cls_tree.insert("", "end", text=class_label(klass),
-                                 values=(value, flags, "●" if klass == cid else ""),
+                                 values=(value, _master_label(klass), flags,
+                                         "●" if klass == cid else ""),
                                  iid=str(i))
         keep_uid, keep = getattr(self, "_mas_keep", (None, ()))
         kept = []
@@ -770,7 +791,7 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
 
     def set_current_class(self):
         u = self._cls_unit()
-        sel = self.cls_tree.selection()
+        sel = [i for i in self.cls_tree.selection() if i.isdigit()]
         if u is None or not sel:
             return
         klass = u.classes[int(sel[0])][0]
@@ -832,26 +853,172 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
                 else f"{len(entries)} 个兵种的EXP → {val}")
         self._core_edit(edit, what)
 
+    def _checklist(self, title: str, rows, toggle, internal: bool = False):
+        """Searchable checklist window that stays open.  rows(show_internal)
+        gives [(key, name, secondary, ticked[, group[, extra_search]])]; rows
+        with a group sit under its header, in first-seen order.  Clicking a row
+        calls toggle(key, ticked) at once, then the list is redrawn."""
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title(title)
+        win.transient(self)
+        win.configure(background=self.p["bg"])
+        top = ttk.Frame(win, padding=10)
+        top.pack(fill="x")
+        ent = ttk.Entry(top)
+        ent.pack(side="left", fill="x", expand=True)
+        show_all = tk.BooleanVar(value=False)
+        bar = ttk.Frame(win, padding=(10, 6))
+        bar.pack(side="bottom", fill="x")
+        ttk.Label(bar, text="点击勾选（添加）或取消勾选（移除），Ctrl+Z 可逐步撤销。").pack(side="left")
+        ttk.Button(bar, text="关闭", style="Accent.TButton",
+                   command=win.destroy).pack(side="right")
+        tree = ttk.Treeview(win, columns=("sec",), show="tree headings", selectmode="browse")
+        tree.heading("#0", text="名称", anchor="w")
+        tree.heading("sec", text="原始键名", anchor="w")
+        tree.column("#0", width=300)
+        tree.column("sec", width=210)
+        sb = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        sb.pack(side="left", fill="y", padx=(0, 10))
+        state = {}
+
+        def fill(*_a):
+            q = ent.get().strip().lower()
+            top_row = tree.yview()[0]
+            tree.delete(*tree.get_children())
+            state.clear()
+            heads = {}
+            for key, name, sec, ticked, *rest in rows(show_all.get()):
+                group = rest[0] if rest else None
+                extra = rest[1] if len(rest) > 1 else ""
+                if q and q not in f"{name} {sec} {extra}".lower():
+                    continue
+                parent = ""
+                if group:
+                    if group not in heads:
+                        heads[group] = tree.insert("", "end", text=group, open=True)
+                    parent = heads[group]
+                iid = tree.insert(parent, "end", values=(sec,),
+                                  text=("☑  " if ticked else "☐  ") + str(name))
+                state[iid] = (key, ticked)
+            tree.yview_moveto(top_row)
+
+        def flip(iid):
+            if iid not in state:
+                return
+            key = state[iid][0]
+            toggle(*state[iid])
+            fill()
+            kids = list(state)
+            again = next((i for i in kids if state[i][0] == key), None)
+            if again:
+                tree.selection_set(again)
+                tree.focus(again)
+
+        def click(e):
+            if tree.identify_region(e.x, e.y) in ("tree", "cell"):
+                flip(tree.identify_row(e.y))
+
+        if internal:
+            ttk.Checkbutton(top, text="显示内部兵种", variable=show_all,
+                            command=fill).pack(side="left", padx=(10, 0))
+        ent.bind("<KeyRelease>", fill)
+        tree.bind("<ButtonRelease-1>", click)
+        tree.bind("<space>", lambda e: flip(tree.focus()))
+        tree.bind("<Return>", lambda e: flip(tree.focus()))
+        fill()
+        self.show_dialog(win, 560, 560, focus=ent)
+
+    def _unit_at(self, uid: int):
+        return next((x for x in self._core_units() if x.start == uid), None)
+
     def add_class(self):
+        """Checklist of every class: ticking adds it to the unit at once,
+        unticking removes it (never the current class)."""
         u = self._cls_unit()
         if u is None:
+            self.flash("请先选择一个单位。", "info")
             return
-        have = {c[0] for c in u.classes}
-        cid = self._pick_class("添加兵种", exclude=have)
-        if cid is None:
+        uid = u.start
+        category_zh = {
+            "Starting": "初始兵种",
+            "Beginner": "初级兵种",
+            "Specialty": "中级兵种",
+            "Advanced": "高级兵种",
+            "Master": "最上级兵种",
+            "Divine": "神将兵种",
+            "Other": "其他",
+        }
+        order = class_mastery.CATEGORIES + ["Other"]
+
+        def rows(show_all):
+            v = self._unit_at(uid)
+            have = {c[0] for c in v.classes} if v else set()
+            out = []
+            for cid, meta in jobs().items():
+                if not (show_all or cid in have or meta.get("en")):
+                    continue
+                jp = meta.get("jp", "")
+                cat = class_mastery.category(jp) or "Other"
+                out.append((order.index(cat), class_label(cid), cid, jp,
+                            cid in have, category_zh.get(cat, cat), meta.get("en") or ""))
+            out.sort(key=lambda r: (r[0], str(r[1]).lower()))
+            return [(cid, name, jp, ticked, cat_label, en)
+                    for _ord, name, cid, jp, ticked, cat_label, en in out]
+
+        def toggle(cid, ticked):
+            v = self._unit_at(uid)
+            if v is None:
+                return
+            if ticked and cid == v.klass:
+                self.flash("这是该单位当前的兵种，请先更换当前兵种再移除。", "warn")
+                return
+
+            def edit(g):
+                w = next((x for x in g.units() if x.start == uid), None)
+                if w is None or any(c[0] == cid for c in w.classes) != ticked:
+                    return None
+                classes = ([c for c in w.classes if c[0] != cid] if ticked
+                           else list(w.classes) + [(cid, 0, 4)])
+                return core.with_lists(g, w, w.masteries, classes)
+
+            self._core_edit(edit, f"{'已移除' if ticked else '已添加'}兵种 {class_label(cid)}")
+
+        self._checklist(f"增减兵种 — {unit_name(u.person)}", rows, toggle, internal=True)
+
+    def max_class_exp(self):
+        """Selected classes (every class if none is selected) to their Master at exp."""
+        u = self._cls_unit()
+        if u is None:
+            self.flash("请先选择一个单位。", "info")
             return
+        entries = self._class_entries() or list(range(len(u.classes)))
+        want = {i: class_mastery.master_at(class_jp(u.classes[i][0])) for i in entries}
+        unknown = sum(1 for v in want.values() if v is None)
 
         def edit(g):
             v = next((x for x in g.units() if x.start == u.start), None)
-            if v is None or any(c[0] == cid for c in v.classes):
+            if v is None:
                 return None
-            return core.with_lists(g, v, v.masteries, list(v.classes) + [(cid, 0, 4)])
+            classes = list(v.classes)
+            for i, at in want.items():
+                if at is not None and i < len(classes):
+                    classes[i] = (classes[i][0], min(at, 255), classes[i][2])
+            if classes == list(v.classes):
+                return None
+            return core.with_lists(g, v, v.masteries, classes)
 
-        self._core_edit(edit, f"已添加兵种 {class_label(cid)}")
+        n = len(entries) - unknown
+        what = f"{n} 个兵种 → 精通所需EXP"
+        if unknown:
+            what += f"（另有 {unknown} 个未知精通阈值的兵种未改动）"
+        self._core_edit(edit, what)
 
     def swap_class(self):
         u = self._cls_unit()
-        sel = self.cls_tree.selection()
+        sel = [i for i in self.cls_tree.selection() if i.isdigit()]
         if u is None or not sel:
             return
         entry = int(sel[0])
@@ -1013,28 +1180,61 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         self._core_edit(edit, what)
 
     def add_mastery(self):
+        """Checklist of the 13 weapon masteries: tick adds (exp 0), untick removes."""
         u = self._cls_unit()
         if u is None:
+            self.flash("请先选择一个单位。", "info")
             return
-        have = {m[0] for m in u.masteries}
-        rows = [(i, MASTERIES[i][0], MASTERIES[i][1]) for i in range(len(MASTERIES))
-                if i not in have]
-        if not rows:
-            self.flash("该单位已拥有全部技能。", "info")
+        uid = u.start
+
+        def rows(_show_all):
+            v = self._unit_at(uid)
+            have = {m[0] for m in v.masteries} if v else set()
+            return [(i, MASTERIES[i][0], MASTERIES[i][1], i in have)
+                    for i in range(len(MASTERIES))]
+
+        def toggle(idx, ticked):
+            self._mas_keep = (uid, {idx}) if not ticked else (None, ())
+
+            def edit(g):
+                w = next((x for x in g.units() if x.start == uid), None)
+                if w is None or any(m[0] == idx for m in w.masteries) != ticked:
+                    return None
+                mas = ([m for m in w.masteries if m[0] != idx] if ticked
+                       else sorted(list(w.masteries) + [(idx, 0)]))
+                return core.with_lists(g, w, mas, list(w.classes))
+
+            self._core_edit(edit, f"{'已移除' if ticked else '已添加'}技能 "
+                                  f"{MASTERIES[idx][0]}")
+
+        self._checklist(f"增减技能 — {unit_name(u.person)}", rows, toggle)
+
+    def max_mastery_exp(self):
+        """Selected masteries (every one if none is selected) to the top rank."""
+        u = self._cls_unit()
+        if u is None:
+            self.flash("请先选择一个单位。", "info")
             return
-        idx = self._picker("添加技能", rows)
-        if idx is None:
+        entries = self._mastery_entries() or list(range(len(u.masteries)))
+        if not entries:
+            self.flash("该单位还没有任何技能记录。", "info")
             return
-        self._mas_keep = (u.start, {idx})
+        top = RANK_EXP[-1]
+        self._remember_masteries(u, entries)
 
         def edit(g):
             v = next((x for x in g.units() if x.start == u.start), None)
             if v is None:
                 return None
-            mas = sorted(list(v.masteries) + [(idx, 0)])
+            mas = list(v.masteries)
+            for i in entries:
+                if i < len(mas):
+                    mas[i] = (mas[i][0], max(mas[i][1], top))
+            if mas == list(v.masteries):
+                return None
             return core.with_lists(g, v, mas, list(v.classes))
 
-        self._core_edit(edit, f"已添加技能 {MASTERIES[idx][0]}")
+        self._core_edit(edit, f"{len(entries)} 项技能 → {RANKS[-1]}（{top} EXP）")
 
     def remove_mastery(self):
         u = self._cls_unit()
@@ -2155,13 +2355,13 @@ def _build_mounts(self):
     self.mount_tree.heading("#0", text='单位', anchor="w")
     self.mount_tree.heading("bat", text='军团兵', anchor="w")
     self.mount_tree.heading("mount", text='坐骑', anchor="w")
-    self.mount_tree.column("#0", width=190)
-    self.mount_tree.column("bat", width=230)
+    self.mount_tree.column("#0", width=180)
+    self.mount_tree.column("bat", width=210)
     self.mount_tree.column("mount", width=165)
     self.mount_tree.container.pack(fill="both", expand=True)
 
     right = ttk.Frame(pane, style="Card.TFrame", padding=12)
-    pane.add(right, weight=2)
+    pane.add(right, weight=3)
     header = ttk.Frame(right, style="Card.TFrame")
     header.pack(fill="x")
     ttk.Label(header, text='此存档的资源池', style="CardH3.TLabel").pack(side="left")
@@ -2174,10 +2374,10 @@ def _build_mounts(self):
     with open(os.path.join(HERE, "legion_details.json"), encoding="utf-8") as source:
         self.legion_details = json.load(source)
     self.ride_details = layer.ride_catalogue()
-    self.pool_tree = scrolled_tree(right, columns=("rank", "owner"), show="tree headings",
-                                   selectmode="browse")
-    for column, title, width in (("#0", "军团兵／坐骑", 180), ("rank", "指挥／种类", 94),
-                                 ("owner", "配属单位", 110)):
+    self.pool_tree = scrolled_tree(right, columns=("rank", "owner", "bonds"),
+                                   show="tree headings", selectmode="browse")
+    for column, title, width in (("#0", "军团兵／坐骑", 170), ("rank", "指挥／种类", 88),
+                                 ("owner", "配属单位", 100), ("bonds", "好感度", 150)):
         self.pool_tree.heading(column, text=title, anchor="w")
         self.pool_tree.column(column, width=width)
     self.mount_detail = tk.StringVar(master=right)
@@ -2208,6 +2408,8 @@ def _build_mounts(self):
                command=self.assign_ride).pack(side="left")
     ttk.Button(ride_actions, text="卸下坐骑", style="Small.TButton",
                command=lambda: self.assign_ride(clear=True)).pack(side="left", padx=(6, 0))
+    ttk.Button(ride_actions, text="设置好感度…", style="Small.TButton",
+               command=self.set_mount_bond_ui).pack(side="left", padx=(6, 0))
 
     def refresh_on_open(_event):
         if self.pages.select() == str(self.mounts_page):
@@ -2307,9 +2509,14 @@ def show_legion_catalog(self):
     self._core_edit(edit, f"已添加 {name}（未配属）", current_only=True)
 
 
+def _serial_names(self) -> dict[int, str]:
+    return {row["person_serial"]: unit_name(p) for p, row in unit_entries.catalog().items()}
+
+
 def refresh_mounts(self):
     if not hasattr(self, "mount_tree"):
         return
+    keep_uid, keep_pool = _mount_unit(self), self.pool_tree.selection()
     self.mount_tree.delete(*self.mount_tree.get_children())
     self.pool_tree.delete(*self.pool_tree.get_children())
     self._mount_rows, self._pool_rows = {}, {}
@@ -2318,6 +2525,7 @@ def refresh_mounts(self):
     f = self.core_of()
     if f is None:
         return
+    serials = _serial_names(self)
 
     def describe(legion):
         key = f"{legion.id:016x}"
@@ -2333,7 +2541,13 @@ def refresh_mounts(self):
         species = details["type"] if details else "—"
         identity = f"个体序号 {ride.serial}　·　类型 ID 0x{key}"
         info = f"{ride_profile(details)}\n{identity}" if details else identity
-        return name, species, info
+        bonds_txt = "、".join(
+            f"{serials.get(s, f'#{s}')} {pts} (Lv {layer.bond_level(pts):.1f})"
+            for s, pts in layer.ride_bonds(ride)
+        )
+        if bonds_txt:
+            info += f"\n好感度　{bonds_txt}"
+        return name, species, info, bonds_txt
 
     store = core.party_store(f)
     pool = core.legions(f, store[2]) if store else []
@@ -2367,7 +2581,7 @@ def refresh_mounts(self):
                 bat_txt += "（归属待核对）"
             sections.append(f"{bat_txt}　·　{u.name}\n{info}")
         if g and g.ride:
-            ride_txt, species, info = describe_ride(g.ride)
+            ride_txt, species, info, _ = describe_ride(g.ride)
             if g.ride.owner and g.ride.owner == g.unit_number and g.ride in known_rides:
                 equipped_rides[g.ride.bytes()] = u.name
             else:
@@ -2402,32 +2616,54 @@ def refresh_mounts(self):
                                      values=(bat_txt, ride_txt))
         self._mount_rows[iid] = u.uid
         self._mount_details[self.mount_tree, iid] = "\n\n".join(sections)
+        if u.uid == keep_uid:
+            self.mount_tree.selection_set(iid)
+            self.mount_tree.see(iid)
     for i, legion in enumerate(pool):
         name, rank, info = describe(legion)
         owner = (equipped.get((legion.id, legion.owner), f"归属待核对（{legion.owner}）")
                  if legion.owner else "未配属")
-        iid = self.pool_tree.insert("", "end", text=name, values=(rank, owner), iid=f"b{i}")
+        iid = self.pool_tree.insert("", "end", text=name, values=(rank, owner, ""), iid=f"b{i}")
         self._mount_details[self.pool_tree, iid] = f"{name}　·　{owner}\n{info}"
         self._pool_rows[iid] = ("battalion", i)
-    for source, rides in ride_pools.values():
-        for ride in rides:
-            name, species, info = describe_ride(ride)
+    for p_idx, (source, rides) in enumerate(ride_pools.values()):
+        for r_idx, ride in enumerate(rides):
+            name, species, info, bonds_txt = describe_ride(ride)
             owner = (equipped_rides.get(ride.bytes(), f"归属待核对（{ride.owner}）")
                      if ride.owner else "未配属")
-            iid = self.pool_tree.insert("", "end", text=name, values=(species, owner))
+            iid = self.pool_tree.insert("", "end", text=name,
+                                        values=(species, owner, bonds_txt or "—"),
+                                        iid=f"r{p_idx}_{r_idx}")
             self._mount_details[self.pool_tree, iid] = f"{name}　·　{source}　·　{owner}\n{info}"
             self._pool_rows[iid] = ("ride", (ride.id, ride.serial))
     for source in unreadable:
         self.pool_tree.insert("", "end", text=f"{source}的坐骑记录无法读取")
+    self.pool_tree.selection_set([i for i in keep_pool if self.pool_tree.exists(i)])
+    selected_mount = self.mount_tree.selection()
+    selected_pool = self.pool_tree.selection()
+    if selected_pool and (self.pool_tree, selected_pool[0]) in self._mount_details:
+        self.mount_detail.set(self._mount_details[self.pool_tree, selected_pool[0]])
+    elif selected_mount and (self.mount_tree, selected_mount[0]) in self._mount_details:
+        self.mount_detail.set(self._mount_details[self.mount_tree, selected_mount[0]])
+
+
+def _mount_unit(self):
+    sel = self.mount_tree.selection() if hasattr(self, "mount_tree") else ()
+    return getattr(self, "_mount_rows", {}).get(sel[0] if sel else None)
+
+
+def _pool_pick(self):
+    psel = self.pool_tree.selection() if hasattr(self, "pool_tree") else ()
+    return self._pool_rows.get(psel[0], (None, None)) if psel else (None, None)
 
 
 def assign_battalion(self, clear: bool = False):
     sel = self.mount_tree.selection() if hasattr(self, "mount_tree") else ()
-    uid = getattr(self, "_mount_rows", {}).get(sel[0] if sel else None)
-    if uid is None or not self.sv:
+    uid = _mount_unit(self)
+    if uid is None or not self.sv or not sel:
         self.flash("请先在坐骑页选择一个单位。", "info")
         return
-    name = self.mount_tree.item(sel[0], "text")
+    name = self.mount_tree.item(sel[0], "text").strip()
     index = None
     required_rank = None
     message = f"已卸下 {name} 的军团"
@@ -2440,7 +2676,7 @@ def assign_battalion(self, clear: bool = False):
         if kind != "battalion":
             self.flash("这里只能分配军团兵。", "warn")
             return
-        required_rank, _ = self.pool_tree.item(psel[0], "values")
+        required_rank = self.pool_tree.item(psel[0], "values")[0]
         message = f"已将 {self.pool_tree.item(psel[0], 'text')} 配属给 {name}"
 
     self._core_edit(lambda f: layer.with_battalion_assignment(f, uid, index,
@@ -2454,9 +2690,9 @@ def assign_ride(self, clear: bool = False):
     if uid is None or self.sv is None:
         self.flash("请先在坐骑页选择一个单位。", "info")
         return
-    unit_name = self.mount_tree.item(selected[0], "text")
+    unit_label = self.mount_tree.item(selected[0], "text").strip()
     identity = None
-    message = f"已卸下 {unit_name} 的坐骑"
+    message = f"已卸下 {unit_label} 的坐骑"
     if clear:
         f = self.core_of()
         if f is not None and not layer.has_assigned_ride(f, uid):
@@ -2472,9 +2708,55 @@ def assign_ride(self, clear: bool = False):
             self.flash("当前选中的是军团或提示行，请选中坐骑。", "warn")
             return
         name = self.pool_tree.item(pool_selection[0], "text")
-        message = f"已将 {name} 配属给 {unit_name}"
+        message = f"已将 {name} 配属给 {unit_label}"
     self._core_edit(lambda f: layer.with_ride_assignment(f, uid, identity),
                     message, current_only=True)
+
+
+def set_mount_bond_ui(self):
+    kind, identity = _pool_pick(self)
+    if kind != "ride" or not self.sv:
+        self.flash("请先在右侧资源池中选择一个坐骑。", "info")
+        return
+    f = self.core_of()
+    try:
+        pools = layer._ride_pools(f)
+    except core.SaveError as exc:
+        self.flash(str(exc), "error")
+        return
+    r = next((ride for slots in pools.values() for _, _, ride in slots
+              if ride is not None and (ride.id, ride.serial) == identity), None)
+    if r is None:
+        self.flash("选中的坐骑已不在当前资源池中。", "warn")
+        return
+    have = dict(layer.ride_bonds(r))
+    serials = _serial_names(self)
+    catalog = unit_entries.catalog()
+    riders = {}
+    for u in layer.find_units(self.sv.payload):
+        person = unit_entries.canonical(u.uid)
+        row = catalog.get(person)
+        if row and row.get("person_serial"):
+            riders[row["person_serial"]] = u.name
+    for s in have:
+        riders.setdefault(s, serials.get(s, f"#{s}"))
+    rows = [(s, n, f"{have[s]} 点，Lv {layer.bond_level(have[s]):.1f}" if s in have else "尚无好感度")
+            for s, n in sorted(riders.items(), key=lambda kv: kv[1])]
+    serial = self._picker(f"好感度 — {layer.ride_label(r)}：选择骑手", rows,
+                          secondary_title="当前好感度")
+    if serial is None:
+        return
+    pts = _ask_number(self, "好感度点数",
+                      f"{riders[serial]} 与 {layer.ride_label(r)} 的好感度点数（0 – 255）。\n"
+                      f"每 {layer.BOND_PER_LEVEL} 点升 1 级："
+                      f"{layer.BOND_PER_LEVEL} = Lv 2，{4 * layer.BOND_PER_LEVEL} = Lv 5（上限）。",
+                      have.get(serial, 0), 255)
+    if pts is None:
+        return
+    self._core_edit(lambda g: (layer.set_mount_bond(g.payload, identity, serial, pts) and g.payload)
+                    or None,
+                    f"{riders[serial]} ↔ {layer.ride_label(r)} 好感度 → {pts}",
+                    current_only=True)
 
 
 def remove_pool_entry(self):
@@ -2534,6 +2816,31 @@ def copy_unit_in(self):
         self.show_unit()
 
 
+def revive_current_unit(self):
+    if not self.sv or self.uid is None:
+        return
+    u = self._current()
+    if u is None:
+        return
+    import unit_entries
+    try:
+        if not unit_entries.is_withdrawn(self.core_of(), self.uid):
+            self.flash(f"{u.name} 不在退场／阵亡列表中。", "info")
+            return
+    except core.SaveError as exc:
+        self.flash(str(exc), 'error')
+        return
+    if not messagebox.askyesno(
+            APP_NAME, f"将 {u.name} 恢复至队伍？\n\n"
+                      "此操作会将现有记录从退场／阵亡列表移回队伍，"
+                      "并保留其等级、属性、兵种与持有物品。", parent=self):
+        return
+    if self._core_edit(lambda f: unit_entries.revive(f, self.uid),
+                       f"已将 {u.name} 恢复至队伍"):
+        self.uid = u.uid
+        self.show_unit()
+
+
 def remove_current_unit(self):
     if not self.sv or self.uid is None:
         return
@@ -2552,22 +2859,26 @@ def remove_current_unit(self):
 
 
 # ------------------------------------------------------------ convoy extras
-def add_convoy_item_ui(self):
+def add_convoy_item_ui(self, iid=None):
+    """Add to the convoy; a dragged-in item skips the pickers and uses the Quantity box."""
     if not self.sv:
         return
-    rows, internal_rows = [], []
-    search_terms = {}
-    show_internal = self.show_internal.get()
-    for iid, _, label, jp, _, _, internal, blob in self.item_rows:
-        if internal and not show_internal:
-            continue
-        (internal_rows if internal else rows).append((iid, label, jp))
-        search_terms[iid] = blob
-    iid = self._picker("添加到道具袋", rows + internal_rows, search_terms=search_terms,
-                       secondary_title="日文／内部键名", preview_text=item_preview_text)
     if iid is None:
-        return
-    qty = _ask_number(self, "数量", "要添加多少个？", 1, 999)
+        rows, internal_rows = [], []
+        search_terms = {}
+        show_internal = self.show_internal.get()
+        for row_iid, _, label, jp, _, _, internal, blob in self.item_rows:
+            if internal and not show_internal:
+                continue
+            (internal_rows if internal else rows).append((row_iid, label, jp))
+            search_terms[row_iid] = blob
+        iid = self._picker("添加到道具袋", rows + internal_rows, search_terms=search_terms,
+                           secondary_title="日文／内部键名", preview_text=item_preview_text)
+        if iid is None:
+            return
+        qty = _ask_number(self, "数量", "要添加多少个？", 1, 999)
+    else:
+        qty = self._qty()
     if not qty:
         return
     conv = layer.live_convoy(bytes(self.sv.payload))
@@ -2597,39 +2908,114 @@ def add_convoy_item_ui(self):
     self.refresh_convoy()
 
 
-def fill_materials_ui(self):
-    """Put every forging/cooking material in the convoy at one quantity."""
+MATERIALS = "Materials"
+
+_BULK_KIND_ZH = {
+    "Sword": "剑", "Lance": "枪", "Axe": "斧", "Bow": "弓", "Tome": "魔道书",
+    "Staff": "杖", "Fist": "手甲", "Shield": "盾", "Accessory": "装备",
+    "Consumable": "消耗品", "Spell Tome": "魔法指南书", "Gift": "礼物",
+    MATERIALS: "全部材料",
+}
+
+
+def _bulk_vars(self) -> dict:
+    if not hasattr(self, "bulk_vars"):
+        kinds = [k for k in layer.ITEM_KINDS if k not in ("Weapon", "Item")] + [MATERIALS]
+        self.bulk_vars = {k: tk.BooleanVar(value=False) for k in kinds}
+    return self.bulk_vars
+
+
+def _bulk_label(self):
+    n = sum(v.get() for v in _bulk_vars(self).values())
+    self.bulk_btn.configure(text=f"类型 ({n}) ▾" if n else "类型 ▾")
+
+
+def bulk_types_popup(self):
+    """Drop-down checklist of types for Add ticked…; stays open while ticking,
+    closes on Escape or a click outside it."""
+    btn = self.bulk_btn
+    pop = tk.Toplevel(self)
+    pop.overrideredirect(True)
+    pop.configure(background=self.p["border"])
+    inner = ttk.Frame(pop, style="Card.TFrame", padding=(10, 8))
+    inner.pack(padx=1, pady=1)
+    vars_ = _bulk_vars(self)
+    for k, v in vars_.items():
+        ttk.Checkbutton(inner, text=_BULK_KIND_ZH.get(k, k), variable=v,
+                        style="Card.TCheckbutton",
+                        command=lambda: _bulk_label(self)).pack(anchor="w", pady=1)
+
+    def every(on):
+        for v in vars_.values():
+            v.set(on)
+        _bulk_label(self)
+
+    row = ttk.Frame(inner, style="Card.TFrame")
+    row.pack(fill="x", pady=(8, 0))
+    ttk.Button(row, text="全选", style="Small.TButton",
+               command=lambda: every(True)).pack(side="left")
+    ttk.Button(row, text="清空", style="Small.TButton",
+               command=lambda: every(False)).pack(side="left", padx=(6, 0))
+    pop.update_idletasks()
+    y = btn.winfo_rooty() + btn.winfo_height()
+    if y + pop.winfo_reqheight() > self.winfo_screenheight():
+        y = btn.winfo_rooty() - pop.winfo_reqheight()
+    pop.geometry(f"+{btn.winfo_rootx()}+{y}")
+
+    def click(e):
+        x, y = e.x_root - pop.winfo_rootx(), e.y_root - pop.winfo_rooty()
+        if not (0 <= x < pop.winfo_width() and 0 <= y < pop.winfo_height()):
+            pop.destroy()
+
+    pop.bind("<ButtonPress-1>", click, add="+")
+    pop.bind("<Escape>", lambda e: pop.destroy())
+    pop.grab_set()
+    pop.focus_set()
+
+
+def add_convoy_bulk_ui(self):
+    """Every item of the ticked types (and/or every material) in one edit."""
     if not self.sv:
         return
-    mats = layer.material_ids()
-    if not mats:
-        self.flash("道具列表中未找到材料。", "error")
+    chosen = [k for k, v in _bulk_vars(self).items() if v.get()]
+    if not chosen:
+        self.flash("请先在「类型 ▾」中勾选一个或多个分类。", "warn")
         return
     try:
         start = int(self.qty_var.get())
     except (AttributeError, ValueError):
-        start = 99
-    qty = _ask_number(self, "所有材料",
-                      f"每种材料的数量（共 {len(mats)} 种：矿石、肉、鱼、\n"
-                      "植物、叶、粪）。每种材料放入自己的道具袋槽位；\n"
-                      "已有的堆叠会被设为该数量。", max(1, start), 999)
+        start = 1
+    label = "、".join(_BULK_KIND_ZH.get(k, k) for k in chosen)
+    qty = _ask_number(self, "批量添加所选",
+                      f"以下分类中每种道具的数量：{label}。\n"
+                      "每种道具均按最高锻造阶加入；\n"
+                      "不可堆叠的装备每件占用一个槽位。", max(1, start), 999)
     if not qty:
         return
-    got = {}
+    ids = [i for k in chosen if k != MATERIALS for i in layer.strongest_of_kind(k)]
+    gear = sum(qty for i in ids if not layer.stacks(i))
+    room = layer.convoy_free_gear_slots(bytes(self.sv.payload))
+    if gear > room:
+        self.flash(f"共需 {gear} 个装备槽位，但道具袋只剩 {room} 个。"
+                   "请调小数量、减少勾选分类或先移除部分道具。", "warn")
+        return
+    res = {}
 
     def run(f):
-        res = layer.fill_materials(f.payload, qty)
-        got.setdefault("r", res)
-        return f.payload if any(res[:3]) else None
+        n = sum(1 for i in ids if layer.add_convoy_slot(f.payload, i, qty))
+        mats = layer.fill_materials(f.payload, qty) if MATERIALS in chosen else (0, 0, 0, 0)
+        res.setdefault("r", (n, mats))
+        return f.payload if n or any(mats[:3]) else None
 
-    if self._core_edit(run, f"Convoy: all materials ×{qty}"):
-        kept, added, moved, blocked = got.get("r", (0, 0, 0, 0))
-        msg = f"材料 ×{qty}：新增 {added} 种，设定 {kept} 种"
-        if moved:
-            msg += f"，{moved} 种已移入自己的槽位"
-        if blocked:
-            msg += f"——{blocked} 种跳过（其槽位放着其他道具）"
-        self.flash(msg + "——按 Ctrl+S 写入。", "warn" if blocked else "ok")
+    if self._core_edit(run, f"道具袋：批量添加 {label} ×{qty}"):
+        n, (kept, added, _moved, blocked) = res.get("r", (0, (0, 0, 0, 0)))
+        skipped = len(ids) - n + blocked
+        msg = f"已添加 {n + added} 项 ×{qty}（{label}）"
+        if kept:
+            msg += f"，设定 {kept} 种材料堆叠"
+        if skipped:
+            msg += f"——{skipped} 项跳过（其槽位放着其他道具）"
+        self.flash(msg + "——按 Ctrl+S 写入。", "warn" if skipped else "ok")
     self.refresh_convoy()
 
 
@@ -2651,7 +3037,8 @@ for _name in ("push_undo", "undo", "redo", "snapshot_root", "take_snapshot",
               "add_skill", "open_learnset_completion", "remove_skill",
               "_build_mounts", "show_legion_catalog",
               "show_ride_catalog", "refresh_mounts",
-              "assign_battalion", "remove_pool_entry", "assign_ride", "copy_unit_in",
-              "remove_current_unit", "add_convoy_item_ui", "remove_convoy_item_ui",
-              "fill_materials_ui"):
+              "assign_battalion", "remove_pool_entry", "assign_ride", "set_mount_bond_ui",
+              "copy_unit_in", "remove_current_unit", "revive_current_unit",
+              "add_convoy_item_ui", "remove_convoy_item_ui",
+              "add_convoy_bulk_ui", "bulk_types_popup"):
     setattr(AdvancedMixin, _name, globals()[_name])

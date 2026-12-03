@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source": "Mapped Reward table identities and thresholds; Leda Chapter 9 restoration and before/after claim comparison. See docs/notable-deeds.md.",
+  "source": "Reward.bin (GameData) identities, thresholds and rewards; Leda Chapter 9 restoration and before/after claim comparison. See docs/notable-deeds.md.",
   "entries": {
     "ac891429": {
       "name": "実績_外伝クリア数",
@@ -66,7 +66,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "6e05ea11": {
       "name": "実績_支援会話C再生数",
@@ -138,7 +139,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "cc4a3b3a": {
       "name": "実績_支援会話B再生数",
@@ -210,7 +212,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "01aca43b": {
       "name": "実績_支援会話A再生数",
@@ -282,7 +285,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "eb92a0f6": {
       "name": "実績_プレイ時間",
@@ -396,7 +400,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "05413e55": {
       "name": "実績_技能レベルB成長数",
@@ -414,7 +419,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "69c3bd94": {
       "name": "実績_技能レベルA成長数",
@@ -432,7 +438,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "0c174336": {
       "name": "実績_技能レベルS成長数",
@@ -450,7 +457,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "0cd50d11": {
       "name": "実績_技能レベル最大成長数",
@@ -468,7 +476,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "da109aa3": {
       "name": "実績_加護レベル2達成数",
@@ -498,7 +507,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "b8892bfd": {
       "name": "実績_加護レベル最大達成数",
@@ -528,7 +538,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "2adbdfbf": {
       "name": "実績_訓練回数",
@@ -1358,7 +1369,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "9bd7c8ca": {
       "name": "実績_野生敵撃破数",
@@ -1488,7 +1500,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "e203feff": {
       "name": "実績_特別敵撃破数",
@@ -1554,7 +1567,8 @@
         }
       ],
       "inferred": true,
-      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading."
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
     },
     "6614ae03": {
       "name": "実績_回避回数",
@@ -2601,6 +2615,770 @@
           "reward": 10
         }
       ]
+    },
+    "762e8e64": {
+      "name": "実績_テルマエ回数",
+      "label": "Baths at the thermae",
+      "category": "Base activities",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_テルマエを実行",
+          "hash": "a4373d66",
+          "target": 10,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_テルマエを実行_1",
+          "hash": "c315d226",
+          "target": 20,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_テルマエを実行_2",
+          "hash": "c315d225",
+          "target": 30,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_テルマエを実行_3",
+          "hash": "c315d224",
+          "target": 40,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_テルマエを実行_4",
+          "hash": "c315d223",
+          "target": 50,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_テルマエを実行_5",
+          "hash": "c315d222",
+          "target": 75,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_テルマエを実行_6",
+          "hash": "c315d221",
+          "target": 100,
+          "reward": 10
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh": "在公共浴场入浴",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
+    },
+    "4231769a": {
+      "name": "実績_演劇回数",
+      "label": "Plays acted at the theatre",
+      "category": "Base activities",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_演劇を実行",
+          "hash": "cf73f59c",
+          "target": 10,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_演劇を実行_1",
+          "hash": "f7940740",
+          "target": 20,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_演劇を実行_2",
+          "hash": "f7940743",
+          "target": 30,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_演劇を実行_3",
+          "hash": "f7940742",
+          "target": 40,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_演劇を実行_4",
+          "hash": "f7940745",
+          "target": 50,
+          "reward": 10
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh": "在剧场出演",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
+    },
+    "d8be1232": {
+      "name": "実績_友好レベル2達成数",
+      "label": "Bonds raised to level 2",
+      "category": "Growth",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_友好レベル2を達成",
+          "hash": "aaa8f14b",
+          "target": 3,
+          "reward": 20
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not raise any bond.",
+      "zh": "达到友好LV2",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际提升友好等级。"
+    },
+    "5f94bef5": {
+      "name": "実績_友好レベル3達成数",
+      "label": "Bonds raised to level 3",
+      "category": "Growth",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_友好レベル3を達成",
+          "hash": "5fbbd1cc",
+          "target": 3,
+          "reward": 30
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not raise any bond.",
+      "zh": "达到友好LV3",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际提升友好等级。"
+    },
+    "7a1d2674": {
+      "name": "実績_友好レベル4達成数",
+      "label": "Bonds raised to level 4",
+      "category": "Growth",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_友好レベル4を達成",
+          "hash": "835ccb35",
+          "target": 3,
+          "reward": 40
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not raise any bond.",
+      "zh": "达到友好LV4",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际提升友好等级。"
+    },
+    "250a7866": {
+      "name": "実績_友好レベル最大達成数",
+      "label": "Bonds raised to maximum",
+      "category": "Growth",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_友好レベル最大を達成",
+          "hash": "ad3f6a95",
+          "target": 3,
+          "reward": 50
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not raise any bond.",
+      "zh": "达到友好LV上限",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际提升友好等级。"
+    },
+    "b55e8749": {
+      "name": "実績_3部ダンジョン宝箱全開封数",
+      "label": "Part III dungeons with every chest opened",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_3部ダンジョンで宝箱全開封",
+          "hash": "2cfbd766",
+          "target": 5,
+          "reward": 250
+        },
+        {
+          "name": "実績状態_3部ダンジョンで宝箱全開封_1",
+          "hash": "33207c26",
+          "target": 10,
+          "reward": 250
+        },
+        {
+          "name": "実績状態_3部ダンジョンで宝箱全開封_2",
+          "hash": "33207c25",
+          "target": 20,
+          "reward": 500
+        },
+        {
+          "name": "実績状態_3部ダンジョンで宝箱全開封_3",
+          "hash": "33207c24",
+          "target": 30,
+          "reward": 500
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not open any chest.",
+      "zh": "第3部迷宫宝箱全部开启",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际开启宝箱。"
+    },
+    "8bd11679": {
+      "name": "実績_天冠の神殿の扉開いた数",
+      "label": "Temple of the Diadem doors opened",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_天冠の神殿の扉開く",
+          "hash": "8b35ccc5",
+          "target": 1,
+          "reward": 250
+        },
+        {
+          "name": "実績状態_天冠の神殿の扉開く_1",
+          "hash": "99bab291",
+          "target": 2,
+          "reward": 250
+        },
+        {
+          "name": "実績状態_天冠の神殿の扉開く_2",
+          "hash": "99bab292",
+          "target": 3,
+          "reward": 250
+        },
+        {
+          "name": "実績状態_天冠の神殿の扉開く_3",
+          "hash": "99bab293",
+          "target": 4,
+          "reward": 250
+        },
+        {
+          "name": "実績状態_天冠の神殿の扉開く_4",
+          "hash": "99bab294",
+          "target": 5,
+          "reward": 250
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not open any door.",
+      "zh": "打开天冠神殿内的门",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际打开神殿之门。"
+    },
+    "8cd8e5ac": {
+      "name": "実績_飲み物回数",
+      "label": "Drinks bought",
+      "category": "Base activities",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_飲み物を実行",
+          "hash": "aa1b7328",
+          "target": 10,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_飲み物を実行_1",
+          "hash": "7bd15ff4",
+          "target": 20,
+          "reward": 20
+        },
+        {
+          "name": "実績状態_飲み物を実行_2",
+          "hash": "7bd15ff7",
+          "target": 30,
+          "reward": 30
+        },
+        {
+          "name": "実績状態_飲み物を実行_3",
+          "hash": "7bd15ff6",
+          "target": 40,
+          "reward": 40
+        },
+        {
+          "name": "実績状態_飲み物を実行_4",
+          "hash": "7bd15ff1",
+          "target": 50,
+          "reward": 50
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh": "交换饮料",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
+    },
+    "1b6f65bf": {
+      "name": "実績_おびき寄せ回数",
+      "label": "Lures used",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_おびき寄せを実行",
+          "hash": "82de5d4d",
+          "target": 10,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_1",
+          "hash": "dcf1b229",
+          "target": 20,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_2",
+          "hash": "dcf1b22a",
+          "target": 30,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_3",
+          "hash": "dcf1b22b",
+          "target": 40,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_4",
+          "hash": "dcf1b22c",
+          "target": 50,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_5",
+          "hash": "dcf1b22d",
+          "target": 75,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_6",
+          "hash": "dcf1b22e",
+          "target": 100,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_7",
+          "hash": "dcf1b22f",
+          "target": 150,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_おびき寄せを実行_8",
+          "hash": "dcf1b220",
+          "target": 200,
+          "reward": 10
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh": "进行诱捕",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
+    },
+    "1f88c074": {
+      "name": "実績_畑作成回数",
+      "label": "Fields farmed",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_畑を作成",
+          "hash": "d5aa44cd",
+          "target": 10,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_畑を作成_1",
+          "hash": "bce045a9",
+          "target": 20,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_畑を作成_2",
+          "hash": "bce045aa",
+          "target": 30,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_畑を作成_3",
+          "hash": "bce045ab",
+          "target": 40,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_畑を作成_4",
+          "hash": "bce045ac",
+          "target": 50,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_畑を作成_5",
+          "hash": "bce045ad",
+          "target": 75,
+          "reward": 10
+        },
+        {
+          "name": "実績状態_畑を作成_6",
+          "hash": "bce045ae",
+          "target": 100,
+          "reward": 10
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading.",
+      "zh": "进行栽种",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。"
+    },
+    "7ca72e45": {
+      "name": "実績_瘴気破壊数",
+      "label": "Miasma dispelled",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_瘴気を破壊",
+          "hash": "dffc2716",
+          "target": 5,
+          "reward": 20
+        },
+        {
+          "name": "実績状態_瘴気を破壊_1",
+          "hash": "c4368596",
+          "target": 10,
+          "reward": 20
+        },
+        {
+          "name": "実績状態_瘴気を破壊_2",
+          "hash": "c4368595",
+          "target": 15,
+          "reward": 20
+        },
+        {
+          "name": "実績状態_瘴気を破壊_3",
+          "hash": "c4368594",
+          "target": 20,
+          "reward": 20
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not clear any miasma.",
+      "zh": "驱散场所的瘴气",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际驱散瘴气。"
+    },
+    "58c434de": {
+      "name": "実績_復興回数_アマルテア",
+      "label": "Locations rebuilt in Amalthea",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_アマルテア",
+          "hash": "4ae773da",
+          "target": 3,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴阿玛尔忒娅州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "c452ba0c": {
+      "name": "実績_復興回数_カスタリア",
+      "label": "Locations rebuilt in Castalia",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_カスタリア",
+          "hash": "0be08450",
+          "target": 4,
+          "reward": 400
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴卡斯塔利亚州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "58f4877f": {
+      "name": "実績_復興回数_エレクトラ",
+      "label": "Locations rebuilt in Elektra",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_エレクトラ",
+          "hash": "bace313b",
+          "target": 3,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴艾雷克特拉州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "198d15a5": {
+      "name": "実績_復興回数_メリアス",
+      "label": "Locations rebuilt in Melias",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_メリアス",
+          "hash": "d7a8f639",
+          "target": 4,
+          "reward": 400
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴梅利亚斯州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "2fda91cd": {
+      "name": "実績_復興回数_タレイア",
+      "label": "Locations rebuilt in Thaleia",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_タレイア",
+          "hash": "2bbb10c9",
+          "target": 5,
+          "reward": 500
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴塔雷亚州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "72176b4f": {
+      "name": "実績_復興回数_ソリダス",
+      "label": "Locations rebuilt in Solidus",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_ソリダス",
+          "hash": "b50c867b",
+          "target": 6,
+          "reward": 600
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴索利达斯州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "e111d5c7": {
+      "name": "実績_復興回数_ニュシアデス",
+      "label": "Locations rebuilt in Nysiades",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_ニュシアデス",
+          "hash": "7310a7e3",
+          "target": 1,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴纽西亚德斯州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "a6cf52bf": {
+      "name": "実績_復興回数_ランバス",
+      "label": "Locations rebuilt in Lambath",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_ランバス",
+          "hash": "91050113",
+          "target": 4,
+          "reward": 400
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴兰巴斯州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "920322ce": {
+      "name": "実績_復興回数_バシテア",
+      "label": "Locations rebuilt in Pasithea",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_バシテア",
+          "hash": "5725be22",
+          "target": 4,
+          "reward": 400
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴巴希泰雅州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "f69a3c85": {
+      "name": "実績_復興回数_ブラクシテア",
+      "label": "Locations rebuilt in Braxithea",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_ブラクシテア",
+          "hash": "5e15a5c9",
+          "target": 3,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴布拉克辛泰雅州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "08f4fec3": {
+      "name": "実績_復興回数_サヴェロン",
+      "label": "Locations rebuilt in Saveilon",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_サヴェロン",
+          "hash": "53c4d05f",
+          "target": 5,
+          "reward": 500
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴萨维隆州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "7abd16ba": {
+      "name": "実績_復興回数_イデュイア",
+      "label": "Locations rebuilt in Idyia",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_イデュイア",
+          "hash": "3b0a5846",
+          "target": 3,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴伊德伊亚州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "505f1c4a": {
+      "name": "実績_復興回数_オーマ",
+      "label": "Locations rebuilt in Ogmios",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_オーマ",
+          "hash": "1db14746",
+          "target": 1,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴奥玛州",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    },
+    "8686b65a": {
+      "name": "実績_復興回数_ソロモン古王国",
+      "label": "Locations rebuilt in Solomon",
+      "category": "Exploration",
+      "editable": true,
+      "read_only_reason": "",
+      "milestones": [
+        {
+          "name": "実績状態_復興済_ソロモン古王国",
+          "hash": "8b12e37e",
+          "target": 1,
+          "reward": 300
+        }
+      ],
+      "inferred": true,
+      "editing_note": "Inferred: this counter has not been tested in game. Only its Deed total changes; check progress after loading. It does not rebuild any location.",
+      "zh": "复兴索罗门之地",
+      "zh_editing_note": "推断：此计数项尚未经游戏验证。仅修改伟业录累计值，请在游戏内读档后确认进度。此项不会实际复兴任何地点。"
+    }
+  },
+  "claims": {
+    "ebeff8a6": {
+      "name": "実績状態_カイ篇を初めてクリア",
+      "label": "Completed Cai's Path in Part I",
+      "category": "Story",
+      "target": 1,
+      "reward": 5000,
+      "editing_note": "Read-only. The game stores this when that path's Part I is first cleared and deletes it otherwise: a save edited to 2 lost the record on the game's next save. The clear itself is outside this save slot.",
+      "zh": "完成第1部凯伊篇",
+      "zh_editing_note": "只读。游戏会在首次通关该篇第 1 部时写入此状态，否则会自动删除：此前测试将存档改为 2 后，游戏下次存档时即被清除。首次通关记录不保存在当前槽位内。"
+    },
+    "d2fb6968": {
+      "name": "実績状態_ディートリヒ篇を初めてクリア",
+      "label": "Completed Dietrich's Path in Part I",
+      "category": "Story",
+      "target": 1,
+      "reward": 5000,
+      "editing_note": "Read-only. The game stores this when that path's Part I is first cleared and deletes it otherwise: a save edited to 2 lost the record on the game's next save. The clear itself is outside this save slot.",
+      "zh": "完成第1部迪托利希篇",
+      "zh_editing_note": "只读。游戏会在首次通关该篇第 1 部时写入此状态，否则会自动删除：此前测试将存档改为 2 后，游戏下次存档时即被清除。首次通关记录不保存在当前槽位内。"
+    },
+    "dd6e13ca": {
+      "name": "実績状態_セオドラ篇を初めてクリア",
+      "label": "Completed Theodora's Path in Part I",
+      "category": "Story",
+      "target": 1,
+      "reward": 5000,
+      "editing_note": "Read-only. The game stores this when that path's Part I is first cleared and deletes it otherwise: a save edited to 2 lost the record on the game's next save. The clear itself is outside this save slot.",
+      "zh": "完成第1部赛奥朵拉篇",
+      "zh_editing_note": "只读。游戏会在首次通关该篇第 1 部时写入此状态，否则会自动删除：此前测试将存档改为 2 后，游戏下次存档时即被清除。首次通关记录不保存在当前槽位内。"
+    },
+    "04993a11": {
+      "name": "実績状態_レダ篇を初めてクリア",
+      "label": "Completed Leda's Path in Part I",
+      "category": "Story",
+      "target": 1,
+      "reward": 5000,
+      "editing_note": "Read-only. The game stores this when that path's Part I is first cleared and deletes it otherwise: a save edited to 2 lost the record on the game's next save. The clear itself is outside this save slot.",
+      "zh": "完成第1部蕾达篇",
+      "zh_editing_note": "只读。游戏会在首次通关该篇第 1 部时写入此状态，否则会自动删除：此前测试将存档改为 2 后，游戏下次存档时即被清除。首次通关记录不保存在当前槽位内。"
     }
   }
 }

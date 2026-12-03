@@ -102,6 +102,13 @@ def main() -> int:
                     or (row.get("種類") == 13 and row.get("用途") == 26)):
                 single.add(fnv1_64_low32(key))
     out = {"single": sorted("%08x" % h for h in single)}
+    try:  # keep the hand-kept list of reported one-per-slot consumables
+        with open(os.path.join(HERE, "item_stack.json"), encoding="utf8") as fh:
+            reported = json.load(fh).get("reported_single")
+        if reported:
+            out["reported_single"] = reported
+    except (OSError, ValueError):
+        pass
     with open(os.path.join(HERE, "item_stack.json"), "w", encoding="utf8") as fh:
         json.dump(out, fh, indent=0)
     print(f"{len(single)} items take a slot of their own -> item_stack.json")

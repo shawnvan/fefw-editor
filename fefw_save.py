@@ -209,6 +209,9 @@ WEAPON_TAIL = ("剣", "槍", "斧", "弓", "刀", "棍", "爪", "杖", "書", "�
                "拳", "牙", "薙刀", "大剣", "魔弾", "魔輪")
 ACCESSORY_WORDS = ("守り", "腕輪", "指輪", "首飾り", "飾り", "宝石", "珠", "護符", "鍔",
                    "amulat", "amulet", "ring", "bracelet", "charm")
+# item_ids.json may carry a checked "kind" that overrides the name guesses
+KIND_CATEGORY = {"Accessory": "accessory", "Consumable": "consumable", "Gift": "misc",
+                 "Spell Tome": "consumable", "Item": "misc"}
 CONSUMABLE_TAIL = ("薬", "草", "実", "果", "肉", "魚", "茶", "パン", "卵", "茸")
 
 
@@ -216,12 +219,15 @@ def item_category(meta: dict) -> str:
     """Best-effort type.  Deliberately conservative: an item is only a weapon
     when its name ENDS in a weapon noun, so accessories such as 妖刀の鍔
     ("demon-sword guard") are not offered for weapon slots."""
+    if meta.get("kind"):
+        return KIND_CATEGORY.get(meta["kind"], "weapon")
     jp = (meta.get("jp") or "")
     base = re.sub(r"＋[０-９0-9]+$", "", jp)
     en = (meta.get("en") or "").lower()
     en = re.sub(r"\s*\+\d+$", "", en)
-    if any(w in jp.lower() for w in ACCESSORY_WORDS) or any(
-            w in en for w in ("amulet", "ring", "bracelet", "charm")):
+    # whole words only: "ring" must not match Smoldering, Wandering or Herring
+    words = {w.lower() for w in re.findall(r"[A-Z]?[a-z]+", jp)} | set(re.findall(r"[a-z]+", en))
+    if any(w in jp for w in ACCESSORY_WORDS if not w.isascii()) or words & set(ACCESSORY_WORDS):
         return "accessory"
     if base.endswith(WEAPON_TAIL) or en.endswith(
             ("sword", "lance", "spear", "axe", "bow", "blade", "staff", "tome", "shield",
@@ -887,6 +893,7 @@ SLOT_PREFIXES = ("Auto", "Chapter_", "Route_", "Part_")
 
 
 _BAK_N = re.compile(r"\.bak(\d+)$")
+MAX_BACKUPS = 10        # per slot: the original .bak plus the newest numbered ones
 
 
 def numbered_backups(path: str) -> list[tuple[int, str]]:
@@ -912,9 +919,10 @@ def write_backup(path: str) -> str | None:
     ``<slot>.bak`` is the untouched original: written by the first save and
     never replaced.  Every later save keeps what was on disk just before it as
     ``<slot>.bak1``, ``.bak2``... (highest = newest), so a game auto-save that
-    landed between two editor saves is never lost.  Nothing is renamed or
-    deleted, and the next number is one past the highest present, so deleting
-    old backups by hand never makes a new one overwrite another.  A copy that
+    landed between two editor saves is never lost.  Only the newest
+    MAX_BACKUPS - 1 numbered copies are kept; older ones are deleted.  Nothing
+    is renamed, and the next number is one past the highest present, so a new
+    backup never overwrites another.  A copy that
     is byte-for-byte the newest backup already kept is skipped.  A ``.bak``
     left by an older version is kept as the original.  Returns the path
     written, or None when nothing needed keeping.
@@ -940,6 +948,11 @@ def write_backup(path: str) -> str | None:
     with open(tmp, "wb") as fh:
         fh.write(data)
     os.replace(tmp, target)
+    for _n, old in numbered_backups(path)[:-(MAX_BACKUPS - 1)]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
     return target
 
 
@@ -1173,14 +1186,14 @@ def default_save_dir() -> str | None:
 # display helpers
 # --------------------------------------------------------------------------
 ITEM_KINDS = ["Sword", "Lance", "Axe", "Bow", "Tome", "Staff", "Fist", "Shield",
-              "Weapon", "Accessory", "Consumable", "Item"]
+              "Weapon", "Accessory", "Consumable", "Spell Tome", "Gift", "Item"]
 
 _KIND_WORDS = [
     ("Staff", ("staff", "rod", "wand"), ("杖",)),
     ("Sword", ("sword", "blade", "katana", "rapier", "sabre", "saber", "zanbato", "gladius",
                "edge"),
      ("剣", "刀")),
-    ("Lance", ("lance", "spear", "javelin", "pike", "halberd", "trident"), ("槍", "鉾", "薙刀")),
+    ("Lance", ("lance", "spear", "javelin", "halberd", "trident"), ("槍", "鉾", "薙刀")),
     ("Axe", ("axe", "hatchet", "tomahawk", "poleax"), ("斧",)),
     ("Bow", ("bow", "longbow", "shortbow"), ("弓",)),
     ("Tome", ("tome", "magic book", "grimoire"), ("魔導書", "魔弾", "魔輪")),
@@ -1195,6 +1208,8 @@ def item_kind(meta: dict) -> str:
     Built on top of item_category(), which stays the conservative check used to
     decide what may go into a slot; this one only picks a label and a colour.
     """
+    if (meta or {}).get("kind"):
+        return meta["kind"]
     cat = item_category(meta or {})
     if cat == "accessory":
         return "Accessory"

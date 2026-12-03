@@ -131,6 +131,21 @@ class SaveFile:
     def block_names(self) -> list[str]:
         return [b.name for b in self.blocks]
 
+    def map_random_state(self) -> tuple[int, int, int, int] | None:
+        """Read the four xorshift128 words from the active save's Random block."""
+        block = self.block("Random")
+        if block is None or block.end - block.start != 32:
+            return None
+        # The version-0 block wraps a version-0 RandomSeed leaf. Both end
+        # pointers target the same boundary; the words follow the leaf version.
+        start = block.start
+        end_pointer = self.u32(start)
+        if end_pointer >> 24 or self.u32(start + 8) != end_pointer:
+            return None
+        if self.payload[start + 4] != 0 or self.payload[start + 12] != 0:
+            return None
+        return struct.unpack_from("<4I", self.payload, start + 13)
+
     # -- units -----------------------------------------------------------
     def units(self) -> list["SaveUnit"]:
         blk = self.block("UnitPool")
@@ -1074,6 +1089,46 @@ def with_removed_legion(f: SaveFile, at: int, slot_index: int) -> bytearray:
     expected[slot_index] = None
     if [record for _, record in _legion_slots(SaveFile(out), at)] != expected:
         raise SaveError("移除军团未通过读回校验。")
+    return out
+
+
+def with_legion_removed(f: SaveFile, at: int, index: int) -> bytearray:
+    """Empty the ``index``-th battalion of the list in place.
+
+    Only that record becomes an empty (one-byte) slot; every other record keeps
+    its position, unlike rebuilding the list with ``with_legions``.
+    """
+    p = f.payload
+    end = f.ptr(at)
+    if end - at <= 8:
+        raise SaveError("the battalion list is empty")
+    n = struct.unpack_from("<H", p, at + 5)[0]
+    body = bytearray(p[at + 4:at + 7])
+    i, seen, hit = at + 7, 0, False
+    for _ in range(n):
+        if i >= end:
+            raise SaveError("the battalion list at 0x%X ends early" % at)
+        if p[i] == 0:
+            body.append(0)
+            i += 1
+            continue
+        if p[i] != 1 or i + 17 > end:
+            raise SaveError("unknown battalion record at 0x%X" % i)
+        if seen == index:
+            body.append(0)
+            hit = True
+        else:
+            body += p[i:i + 17]
+        seen += 1
+        i += 17
+    if not hit:
+        raise SaveError("that battalion is no longer in the pool")
+    if any(p[i:end]):
+        raise SaveError("unexpected data after the battalion list at 0x%X" % at)
+    before = legions(f, at)
+    out = _replace_list(f, at, body)
+    if legions(SaveFile(bytes(out)), at) != before[:index] + before[index + 1:]:
+        raise SaveError("removing the battalion did not read back; nothing changed")
     return out
 
 

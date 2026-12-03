@@ -25,10 +25,11 @@ class BlessingPageMixin:
         frame = ttk.Frame(page, style="Card.TFrame")
         frame.pack(fill="both", expand=True, pady=(8, 0))
         tree = self.blessing_tree = ttk.Treeview(
-            frame, columns=("exp", "level", "selected", "audience", "key"),
+            frame, columns=("exp", "level", "next", "selected", "audience", "key"),
             show="tree headings", selectmode="browse", height=7)
         for col, title, width in (("#0", "神明", 125), ("exp", "保存的经验", 90),
                                   ("level", "等级预览", 140),
+                                  ("next", "下级所需经验", 115),
                                   ("selected", "所选加护（保存值）", 125),
                                   ("audience", "初次谒见", 175),
                                   ("key", "游戏内名称", 235)):
@@ -73,8 +74,9 @@ class BlessingPageMixin:
             audience_row, style="CardMuted.TLabel", wraplength=950, justify="left")
         self.blessing_audience_detail.pack(anchor="w", pady=(5, 0))
         ttk.Label(page, style="CardFaint.TLabel", wraplength=980, justify="left", text=(
-            "一次编辑一位神明。等级预览使用游戏数据的阈值；芙托娜是特例。谒见开关只改动"
-            "初次对话标记；其他进入条件可能仍然生效。谒见编辑不会改动经验、所选加护、"
+            "一次编辑一位神明。等级预览使用游戏数据的阈值；芙托娜是特例。"
+            "“下级所需经验”显示升至下一级所需的累计经验，而非差值。"
+            "谒见开关只改动初次对话标记；其他进入条件可能仍然生效。谒见编辑不会改动经验、所选加护、"
             "神圣之沙和传送地点。\n使用同路线镜像选择。应用经验和开关只改动内存中的数据；"
             "Ctrl+S 保存，Ctrl+Z 撤销，Ctrl+Y 重做。"
         )).pack(anchor="w", pady=(8, 0))
@@ -103,10 +105,14 @@ class BlessingPageMixin:
             for god in blessings.GODS:
                 record = self._blessing_records[god.hash]
                 level = blessings.level_preview(god.hash, record.exp)
+                next_exp = blessings.next_level_at(god.hash, record.exp)
+                next_label = ("未知" if god.thresholds is None else
+                              "已满级" if next_exp is None else next_exp)
                 selected = {0: "否 (0)", 1: "是 (1)"}.get(
                     record.selected, f"未知（{record.selected}）")
                 tree.insert("", "end", iid=f"{god.hash:016x}", text=_god_name(god),
                             values=(record.exp, "特殊 / 未知" if level is None else level,
+                                    next_label,
                                     selected,
                                     audiences.state_label(god.hash, self._audience_values or {})
                                     if self._audience_values is not None or god.hash not in audiences.KEYS

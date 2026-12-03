@@ -1,7 +1,7 @@
 # Fortune's Weave Save Editor
 
 本项目是 [Antiadvocate/fefw-editor](https://github.com/Antiadvocate/fefw-editor)
-的简体中文增强版，基于上游 **1.4.0**，用于编辑 Eden 模拟器中的
+的简体中文增强版（已同步上游最新更新），用于编辑 Eden 模拟器中的
 **Fire Emblem: Fortune's Weave** 存档。上游提供存档读写和编辑功能，
 这个 Fork 补充了中文界面、游戏术语和道具详情。
 
@@ -67,8 +67,9 @@
 > your own backup. The first save next to each slot also keeps the untouched
 > original as `<slot>.bak`, and every save after that keeps the copy it replaced
 > as `<slot>.bak1`, `.bak2` and so on (highest number = newest), so a game
-> auto-save that landed between two editor saves is never lost. Backups are
-> never deleted or renamed; clear out old ones yourself when you like.
+> auto-save that landed between two editor saves is never lost. Each slot keeps
+> at most 10 backups: the original `.bak` and the 9 newest numbered ones; older
+> numbered backups are deleted when a new one is made.
 
 ![Units page](docs/units.png)
 
@@ -76,21 +77,22 @@
 
 | Page | What |
 |---|---|
-| **Units (单位)** | Level, EXP, and movement floor (including one-click LV 1 / EXP 99 / Move ≥ 8 reset for a single unit or the whole player roster, raising movement below 8 without lowering units already above 8), movement (direct editing up to 16, converted to permanent movement bonus with live base/bonus/vision preview), HP and stat gains (with live total stat, growth, cap previews, plus one-click fill to personal caps for party units); carried items; classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, or change its **Unit #**, with duplicate checks. |
-| **Convoy (道具袋)** | Add, swap or remove items and materials (including Building Materials), change quantities, stock all materials, and repair damaged storage lists. |
+| **Units (单位)** | Level, EXP, and movement floor (including one-click LV 1 / EXP 99 / Move ≥ 8 reset for a single unit or the whole player roster, raising movement below 8 without lowering units already above 8), movement (direct editing up to 16, converted to permanent movement bonus with live base/bonus/vision preview), HP and stat gains (with live total stat, growth, cap previews, plus one-click fill to personal caps or +1 per level match for party units), growth seed display; carried items (click or drag from the catalogue); classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, restore a withdrawn unit, or change its **Unit #**, with duplicate checks. |
+| **Convoy (道具袋)** | Add (click or drag), swap or remove items and materials (including Building Materials), bulk-add ticked item types at highest forge level or stock all materials, change quantities, and repair damaged storage lists. |
 | **Gold (金币)** | View and set the amount held in the selected save. |
-| **Player** | Gold, renown EXP and Karma Shards; difficulty, mode and playthrough number; Part 1/2 and Eshmel Part 3 chapter selection, optional chapter-start files, and **Troubleshoot Progress**. |
-| **Classes (兵种)** | Current and learned classes, class EXP, skill levels and skill EXP, with batch editing. |
+| **Player (玩家)** | Gold, renown EXP and Karma Shards; difficulty, mode and playthrough number; Part 1/2 and Eshmel Part 3 chapter selection, optional chapter-start files, and **Troubleshoot Progress**. |
+| **Classes (兵种)** | Current and learned classes (searchable checklist & batch max to Master at), class EXP and the EXP that masters each class, skill levels and skill EXP (searchable checklist & batch max), with batch editing. |
 | **Supports (支援情报)** | Support points, current level and next-level requirements, unlock conditions with live archive evaluation, and direct C/B/A/S conversation toggles. |
-| **Mounts** | Browse equipment and add or assign battalions and mounts. Mount editing is experimental. |
-| **World map** | Show or hide places and roads, and mark places visited. |
-| **Tutorials** | Make tutorial records available or remove them, with category, state and name-evidence filters. |
-| **Blessings** | Stored EXP for all seven gods and available first-audience controls. |
-| **Fast travel** | Add or remove identified Dagsion destinations. |
-| **Functions** | Facility and feature availability, area access, and city movement restrictions. |
-| **Notable Deeds (伟业录)** | Progress counters and milestone information, with claim states and rewards shown separately. |
+| **Mounts (坐骑)** | Browse equipment and add or assign battalions and mounts (with class/character default mount display, bond points per rider at 20 points per level, and safe pool removal). Mount editing is experimental. |
+| **World map (世界地图)** | Show or hide places and roads, and mark places visited. |
+| **Tutorials (教程)** | Make tutorial records available or remove them, with category, state and name-evidence filters. |
+| **Blessings (加护)** | Stored EXP, level previews and **Next level at** thresholds for the gods, plus available first-audience controls. Fortuna's progression remains unknown. |
+| **Fast travel (快速传送)** | Add or remove identified Dagsion destinations. |
+| **Functions (功能)** | Facility and feature availability, area access, and city movement restrictions. |
+| **Notable Deeds (伟业录)** | All 418 milestones: progress counters, claim states and rewards, plus editable Karma Shards in the header. Part I path deeds are shown read-only. |
 | **Boons (救世的祝福)** | Set tiers, remove ownership, switch owned Boons On/Off, or set all to maximum. |
 | **Quests (任务)** | Read-only view of sidestories, subquests and character recruitment prerequisites, including chapter/date expiration windows, renown level and playthrough checks, status sorting, and quick jump to prerequisite quests. |
+| **Random (地图随机数)** | View and copy the selected slot's map RNG state as four hexadecimal words in save order (X, Y, Z, W). |
 | **Flags (标记)** | Search and edit named save variables, including recruitment, conversations and unlocks. Chinese names are shown by default. Enable **英文名与原始键名** to see English names beside the exact original identifiers. Search accepts either language, the original key or the hash. |
 
 Edits support **Undo/Redo** (Ctrl+Z / Ctrl+Y). **Snapshot** / **Restore…** keep
@@ -143,6 +145,12 @@ re-enables the relevant flags for an existing eligible record while retaining
 its stats and inventory; it is not a general revival feature. Manual number
 changes also reject collisions.
 
+Units the game has withdrawn (in Classic mode, fallen units) appear in the
+Units list marked **(withdrawn)**. **Restore withdrawn unit** moves the selected
+record back into the party unchanged, keeping its level, stats, class and
+inventory. *Inferred:* the restored record reads back correctly, but play after
+a restore has not been tested.
+
 The catalogue has **67 enabled characters**, including special characters with
 individual notes. Add Unit and recruitment restoration support the four Part
 1/2 routes and Eshmel Part 3 in recognized **free-time, normal pre-battle and
@@ -168,6 +176,10 @@ items), growth rates, personal caps, and class movement/vision, and offers
 **按个人上限补满** to fill level-up gains to each stat's personal cap. Max HP is
 stored separately and always equals a fixed base plus the HP gained, so changing
 HP gained moves max HP with it (when supported by the record's storage width).
+
+**Growth seed** shows the selected unit's currently stored growth seed as eight
+hexadecimal digits. It is read-only and follows the selected save slot. A dash
+means the value is unavailable or the unit's record format is not yet supported.
 
 ### World map
 
@@ -285,6 +297,9 @@ Otherwise use **Open folder…** and pick any slot file inside it.
   returns to. `Part_<lord>_<part>` are part checkpoints. `Global` is maintained separately by the game; its progression and carryover
   data are not fully mapped by this editor. The slot list shows the lord, part and chapter each slot was saved in
   (e.g. `★ Auto · Theodora P1 Ch12`), read from the save itself; ★ marks `Auto`.
+* **Keep `Route_Ism`.** Returning to the Obelisk Chamber has been observed to
+  fail when this file is missing. Preserve it when backing up or moving the
+  save folder; editing `Auto` or creating chapter checkpoints does not replace it.
 * **Edit `Auto`.** It's the save the game continues from, so editing it alone is
   enough.
 * **Only the live data is changed.** `Auto` also carries its own copies of
@@ -332,6 +347,9 @@ The convoy is a fixed row of 1329 slots, one per item: each item has its own
 slot, and a stack sitting in another item's slot is ignored by the game.
 **Add item…** puts a stack in the item's own slot (adding to what is there) and
 **Remove** empties a slot, so the list always keeps its 1329 slots.
+Weapons, tomes, staves, shields and other items with uses take one slot per
+copy instead, as do Elixirs, Linking Rocks and Linking Balls, and the six class
+manuals (Tactics, Riding, Heavy-Armor, Flying, Black-Magic and White-Magic).
 
 **All materials…** asks for one quantity and stocks all 128 forging and cooking
 materials (ores, meat, fish, plants, leaves, manure) at it, each in its own
@@ -404,6 +422,8 @@ custom PNGs into `icons/items/` and `icons/units/` to add or override them; see
   read-only; other gods have known level previews.
 * Deed counter changes preserve reward claim records and currency. Lowering
   progress below a claimed milestone can make the game clear that claim.
+  Part I path deeds can't be completed here: the game deletes them unless that
+  path's Part I is really cleared.
 * Inferred mappings remain labelled in the editor; they are not guarantees of
   in-game behavior.
 
