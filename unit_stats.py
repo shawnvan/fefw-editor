@@ -162,6 +162,35 @@ def max_gained_for_cap(pid: str | int | None, job_hash: int | str | None, stat_i
     return max(0, row.cap - row.base)
 
 
+def assess_target_move_gain(
+    pid: str | int | None,
+    job_hash: int | str | None,
+    current_gain: int,
+    target_move: int = QUICK_RESET_MOVE,
+    *,
+    raise_only: bool = True,
+) -> tuple[str, int | None]:
+    """Assess permanent move gain adjustment toward `target_move` (0..MOVE_MAX).
+
+    When ``raise_only`` is True, returns ``("ok", None)`` if current movement
+    already meets ``target_move``. When False, adjusts toward ``target_move``
+    while keeping the permanent bonus non-negative (so base movement is the
+    lower bound). Returns ``("unknown", None)`` when job movement data is
+    missing from the catalog.
+    """
+    if not 0 <= target_move <= MOVE_MAX:
+        raise ValueError(f"target_move must be within 0..{MOVE_MAX}, got {target_move}")
+    preview = estimate_unit_stats(pid, job_hash, ZERO_VEC, current_gain)
+    if preview.base_move is None or preview.move is None:
+        return "unknown", None
+    if raise_only and preview.move >= target_move:
+        return "ok", None
+    target_gain = max(0, target_move - preview.base_move)
+    if target_gain == preview.move_gain:
+        return "ok", None
+    return "update", target_gain
+
+
 def assess_min_move_gain(
     pid: str | int | None,
     job_hash: int | str | None,
@@ -177,12 +206,6 @@ def assess_min_move_gain(
     """
     if not 0 <= min_move <= MOVE_MAX:
         raise ValueError(f"min_move must be within 0..{MOVE_MAX}, got {min_move}")
-    preview = estimate_unit_stats(pid, job_hash, ZERO_VEC, current_gain)
-    if preview.base_move is None or preview.move is None:
-        return "unknown", None
-    if preview.move >= min_move:
-        return "ok", None
-    target_gain = max(0, min_move - preview.base_move)
-    if target_gain == preview.move_gain:
-        return "ok", None
-    return "update", target_gain
+    return assess_target_move_gain(
+        pid, job_hash, current_gain, min_move, raise_only=True
+    )

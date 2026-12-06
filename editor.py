@@ -40,6 +40,7 @@ from unit_stats import (  # noqa: E402
     MOVE_MAX,
     QUICK_RESET_MOVE,
     assess_min_move_gain,
+    assess_target_move_gain,
     can_fill_caps,
     estimate_unit_stats,
     max_gained_for_cap,
@@ -51,7 +52,7 @@ from editor_advanced import AdvancedMixin  # noqa: E402  (Player / Classes / Fla
 from ui_util import ScrollableFrame, enable_multi_select, last_tree  # noqa: E402  (Ctrl+A / Shift+drag in tables)
 
 APP_NAME = "Fortune's Weave Save Editor"
-__version__ = "1.4.8"
+__version__ = "1.4.9"
 SETTINGS_PATH = os.path.join(USER_DIR, "editor_settings.json")
 ICON_DIR = os.path.join(USER_DIR, "icons")
 
@@ -1448,6 +1449,10 @@ class App(AdvancedMixin, tk.Tk):
             acts, text=f'全员设为 LV 1 · EXP 99 · 移动≥{QUICK_RESET_MOVE}', style="Small.TButton",
             command=self.set_all_units_lv1_exp99)
         self.all_lv1_exp99_btn.pack(fill="x", pady=(6, 0))
+        self.all_move_btn = ttk.Button(
+            acts, text='全员修改移动力…', style="Small.TButton",
+            command=self.open_bulk_move_dialog)
+        self.all_move_btn.pack(fill="x", pady=(6, 0))
 
         main = ttk.Frame(pane)
         pane.add(main, weight=1)
@@ -1537,6 +1542,10 @@ class App(AdvancedMixin, tk.Tk):
             quick_row, text=f'设为 LV 1 · EXP 99 · 移动≥{QUICK_RESET_MOVE}', style="Small.TButton",
             command=self.set_current_lv1_exp99)
         self.lv1_exp99_btn.pack(side="left")
+        self.quick_move_btn = ttk.Button(
+            quick_row, text=f'仅设移动≥{QUICK_RESET_MOVE}', style="Small.TButton",
+            command=self.set_current_min_move)
+        self.quick_move_btn.pack(side="left", padx=(8, 0))
 
         seedrow = ttk.Frame(tab, style="Card.TFrame")
         seedrow.pack(fill="x", pady=(12, 0))
@@ -2822,6 +2831,7 @@ class App(AdvancedMixin, tk.Tk):
         self.move_vision_lbl.configure(text="—")
         self.fill_caps_btn.configure(state="disabled")
         self.lv1_exp99_btn.configure(state="disabled")
+        self.quick_move_btn.configure(state="disabled")
         for lbl in self.stat_total_lbls:
             lbl.configure(text="", style="CardMuted.TLabel")
         for lbl in self.stat_meta_lbls:
@@ -3058,6 +3068,7 @@ class App(AdvancedMixin, tk.Tk):
         for sp in self._stat_spins:
             sp.configure(state="disabled" if enemy else "normal")
         self.lv1_exp99_btn.configure(state="disabled" if enemy else "normal")
+        self.quick_move_btn.configure(state="disabled" if enemy else "normal")
         self.match_level_btn.configure(state="disabled" if enemy else "normal")
         if enemy:
             self.copies_chip.configure(text='🔒 敌人 / NPC — 只读', style="ChipWarn.TLabel")
@@ -3181,8 +3192,15 @@ class App(AdvancedMixin, tk.Tk):
         pid = meta.get("pid", "")
         return pid.startswith("PID_EN_") or pid.startswith("EN_")
 
-    def _reset_lv1_exp99_targets(self, uid: int | None = None) -> tuple[int, int, int, int] | None:
-        """Reset LV to 1, EXP to 99, and movement to >= QUICK_RESET_MOVE across target rosters."""
+    def _apply_roster_quick_edits(
+        self,
+        uid: int | None = None,
+        *,
+        reset_lv_exp: bool = False,
+        target_move: int = QUICK_RESET_MOVE,
+        raise_only_move: bool = True,
+    ) -> tuple[int, int, int, int] | None:
+        """Apply optional LV 1 / EXP 99 reset and movement adjustment across target rosters."""
         import unit_entries
         want_uid = None if uid is None else (uid & 0xFFFFFFFF)
         plan: list[tuple[SaveFile, list[tuple[object, bool, int | None]]]] = []
@@ -3200,13 +3218,17 @@ class App(AdvancedMixin, tk.Tk):
                     continue
                 if self._is_enemy_person(person):
                     continue
-                need_lv_exp = (
+                need_lv_exp = reset_lv_exp and (
                     sv.payload[su.level_off] != 1
                     or struct.unpack_from("<H", sv.payload, su.exp_off)[0] != 99
                 )
                 cur_gain = struct.unpack_from("<h", sv.payload, su.move_off)[0]
-                mv_status, target_gain = assess_min_move_gain(
-                    person, su.klass & 0xFFFFFFFF, cur_gain, QUICK_RESET_MOVE
+                mv_status, target_gain = assess_target_move_gain(
+                    person,
+                    su.klass & 0xFFFFFFFF,
+                    cur_gain,
+                    target_move,
+                    raise_only=raise_only_move,
                 )
                 if mv_status == "unknown":
                     move_unknown += 1
@@ -3235,6 +3257,30 @@ class App(AdvancedMixin, tk.Tk):
             sv.scan()
         self._touch(touched)
         return copies, len(touched), move_changed, move_unknown
+
+    def _reset_lv1_exp99_targets(self, uid: int | None = None) -> tuple[int, int, int, int] | None:
+        """Reset LV to 1, EXP to 99, and movement to >= QUICK_RESET_MOVE across target rosters."""
+        return self._apply_roster_quick_edits(
+            uid,
+            reset_lv_exp=True,
+            target_move=QUICK_RESET_MOVE,
+            raise_only_move=True,
+        )
+
+    def _set_move_targets(
+        self,
+        target_move: int = QUICK_RESET_MOVE,
+        *,
+        uid: int | None = None,
+        raise_only: bool = True,
+    ) -> tuple[int, int, int, int] | None:
+        """Adjust movement across target rosters without modifying level, EXP, or stats."""
+        return self._apply_roster_quick_edits(
+            uid,
+            reset_lv_exp=False,
+            target_move=target_move,
+            raise_only_move=raise_only,
+        )
 
     def _sync_unit_lv_exp_ui(self, u):
         """Sync the unit list row, header subtitle, and LV/EXP/move widgets to `u`."""
@@ -3359,6 +3405,188 @@ class App(AdvancedMixin, tk.Tk):
             f"已将全员设为 LV 1 · EXP 99（{mv_note}{self._where(n, s)}，未改动属性与技能）",
             kind,
         )
+
+    def set_current_min_move(self):
+        """Raise the currently selected party unit's movement to >= QUICK_RESET_MOVE without touching LV/EXP."""
+        u = self._current()
+        if not u or self._read_only():
+            return
+        res = self._set_move_targets(QUICK_RESET_MOVE, uid=u.uid, raise_only=True)
+        if res is None:
+            return
+        n, s, mv_n, mv_unknown = res
+        u = self._current()
+        if u is not None:
+            preview = self._sync_unit_lv_exp_ui(u)
+            self._update_copies_chip(u)
+            cur_mv = preview.move
+        else:
+            cur_mv = None
+        name = u.name if u is not None else "该单位"
+        if mv_n and mv_unknown:
+            self.flash(
+                f"{name}：不足 {QUICK_RESET_MOVE} 的移动力 → {QUICK_RESET_MOVE}"
+                f"（另有 {mv_unknown} 处记录因缺少兵种数据跳过；{self._where(n, s)}，未改动等级与属性）",
+                "warn",
+            )
+        elif mv_n:
+            mv_note = (
+                f"移动力 → {QUICK_RESET_MOVE}"
+                if cur_mv == QUICK_RESET_MOVE
+                else f"不足 {QUICK_RESET_MOVE} 的移动力 → {QUICK_RESET_MOVE}"
+            )
+            self.flash(f"{name}：{mv_note}（{self._where(n, s)}，未改动等级与属性）", "ok")
+        elif mv_unknown:
+            self.flash(
+                f"{name}：因缺少兵种数据，已跳过 {mv_unknown} 处记录的移动力调整。",
+                "warn",
+            )
+        elif cur_mv is not None and cur_mv >= QUICK_RESET_MOVE:
+            self.flash(f"{name}：移动力已为 {cur_mv}（≥ {QUICK_RESET_MOVE}，无需调整）。", "info")
+        else:
+            self.flash(f"{name}：移动力无需调整。", "info")
+
+    def apply_bulk_move(
+        self, target_move: int = QUICK_RESET_MOVE, *, raise_only: bool = True
+    ) -> tuple[int, int, int, int] | None:
+        """Adjust movement for all player units across target slots without touching LV/EXP."""
+        if not self.sv:
+            self.flash("请先打开存档文件夹。", "info")
+            return None
+        res = self._set_move_targets(target_move, raise_only=raise_only)
+        if res is None:
+            return None
+        n, s, mv_n, mv_unknown = res
+        if not n:
+            if mv_unknown:
+                self.flash(
+                    f"所有己方单位移动力均无需调整，但有 {mv_unknown} 处记录因缺少兵种数据被跳过。",
+                    "warn",
+                )
+            elif raise_only:
+                self.flash(f"所有己方单位移动力均已 ≥ {target_move}。", "info")
+            else:
+                self.flash(f"所有己方单位移动力均已为目标状态（目标 {target_move}）。", "info")
+            return res
+        u = self._current()
+        if u is not None and not is_enemy(u):
+            self._sync_unit_lv_exp_ui(u)
+            self._update_copies_chip(u)
+        if raise_only:
+            action = f"已将移动力不足 {target_move} 的 {mv_n} 处记录补至 {target_move}"
+        else:
+            action = f"已将 {mv_n} 处记录的移动力按目标 {target_move} 调整"
+        if mv_unknown:
+            self.flash(
+                f"{action}（另有 {mv_unknown} 处记录因缺少兵种数据跳过；{self._where(n, s)}，未改动等级与属性）",
+                "warn",
+            )
+        else:
+            self.flash(f"{action}（{self._where(n, s)}，未改动等级与属性）", "ok")
+        return res
+
+    def open_bulk_move_dialog(self):
+        """Open dialog to batch-modify player units' movement without touching LV/EXP."""
+        if not self.sv:
+            self.flash("请先打开存档文件夹。", "info")
+            return
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title("全员修改移动力")
+        win.transient(self)
+        win.resizable(False, False)
+        win.configure(background=self.p["bg"])
+        win.columnconfigure(0, weight=1)
+
+        body = ttk.Frame(win, style="Card.TFrame", padding=16)
+        body.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+        body.columnconfigure(0, weight=1)
+
+        ttk.Label(body, text="全员修改移动力", style="CardH3.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            body,
+            text="仅通过永久移动力加成调整己方单位（含后备）的移动力，不改动等级、经验与属性。",
+            style="CardMuted.TLabel",
+            wraplength=420,
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(4, 12))
+
+        mv_row = ttk.Frame(body, style="Card.TFrame")
+        mv_row.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(mv_row, text=f"目标移动力（0–{MOVE_MAX}）：", style="CardBold.TLabel").pack(
+            side="left"
+        )
+        mv_var = tk.StringVar(
+            master=win, value=str(getattr(self, "_last_bulk_move", QUICK_RESET_MOVE))
+        )
+        mv_spin = ttk.Spinbox(
+            mv_row,
+            from_=0,
+            to=MOVE_MAX,
+            width=5,
+            textvariable=mv_var,
+            validate="key",
+            validatecommand=self._num_vcmd(),
+            style="Stat.TSpinbox",
+        )
+        mv_spin.pack(side="left", padx=(8, 8))
+        for preset in (8, 10, 12, MOVE_MAX):
+            ttk.Button(
+                mv_row,
+                text=str(preset),
+                width=3,
+                style="Small.TButton",
+                command=lambda v=preset: mv_var.set(str(v)),
+            ).pack(side="left", padx=(0, 4))
+
+        mode_var = tk.StringVar(
+            master=win, value=getattr(self, "_last_bulk_move_mode", "floor")
+        )
+        opts = ttk.Frame(body, style="Card.TFrame")
+        opts.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        for val, label in (
+            ("floor", "仅补足低于目标值的单位（移动 ≥ 目标值，不降低已达标单位）"),
+            ("exact", "统一设为目标移动力（加成最低为 0，不低于角色/兵种基础值）"),
+        ):
+            ttk.Radiobutton(opts, text=label, value=val, variable=mode_var).pack(
+                anchor="w", pady=2
+            )
+
+        scope_text = (
+            "生效范围：当前路线的所有存档槽位（已开启同步编辑）。"
+            if self.mirror.get()
+            else "生效范围：仅当前选中的存档槽位。"
+        )
+        ttk.Label(body, text=scope_text, style="CardFaint.TLabel").grid(
+            row=4, column=0, sticky="w", pady=(0, 6)
+        )
+        err_lbl = ttk.Label(body, text="", style="CardWarn.TLabel")
+        err_lbl.grid(row=5, column=0, sticky="w", pady=(0, 8))
+
+        bar = ttk.Frame(body, style="Card.TFrame")
+        bar.grid(row=6, column=0, sticky="ew")
+
+        def apply(*_args):
+            target = self._num(mv_var, 0, MOVE_MAX)
+            if target is None:
+                err_lbl.configure(text=f"目标移动力必须是 0 到 {MOVE_MAX} 之间的整数。")
+                mv_spin.focus_set()
+                mv_spin.selection_range(0, "end")
+                return
+            mode = mode_var.get()
+            self._last_bulk_move = target
+            self._last_bulk_move_mode = mode
+            win.destroy()
+            self.apply_bulk_move(target, raise_only=(mode == "floor"))
+
+        ttk.Button(bar, text="应用", style="Accent.TButton", command=apply).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=(0, 8))
+        win.bind("<Return>", apply)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        self.show_dialog(win, focus=mv_spin)
+        mv_spin.selection_range(0, "end")
 
     def commit_stat(self, i: int):
         u = self._current()
