@@ -835,6 +835,31 @@ def convoy_write(f: SaveFile, at: int, slots) -> bytearray:
 # --------------------------------------------------------------------------
 # mounts (rides) and battalions (legions)
 # --------------------------------------------------------------------------
+# Ride binary layout (verified against Dit/Seo/Ism/Kai saves, 2026-12):
+#   +0x00 (1B)   : 0x06 record tag (0x00 marks an empty slot in RidePool)
+#   +0x01 (8B)   : u64 id = fnv1_64("RID_...")
+#   +0x09 (1B)   : u8 owner = carrying unit_number (0 if unassigned)
+#   +0x0A (1B)   : u8 serial = instance id (0 for unique story mounts;
+#                  sequential 1..254 for game-captured mounts)
+#   +0x0B (2B)   : 0x0000 (observed zero across all saves)
+#   +0x0D (1B)   : u8 flag
+#                  - 0x01: native game-generated wild mounts (all Kai captures)
+#                  - 0x12: RID_ロシナン (Job.bin 固有=1 -> high nibble 1)
+#                  - 0x22: RID_ブーケパラス (Job.bin 固有=2 -> high nibble 2)
+#                  - 0x00: editor-added starter record before native update
+#   +0x0E (4B)   : u32 date = decimal YYYYMMDD (e.g. 14490421), 0 if untouched
+#   +0x12 (2B+N) : u16 name_len (0 if unnamed; else 0x07 + utf-8 + 0x00)
+#   +...  (1B)   : u8 allies_count
+#   +...  (3B*N) : per-rider bond entry (person_serial: u8, bond_points: u8, state: u8)
+#                  - Growth.bin EID_乗り物レベル exp steps: [0, 20, 30, 40, 50] -> cap 140 (0x8c)
+#                  - state byte observed as 0x00 or 0x10 (seen on multi-rider mount)
+#   tail  (2B)   : u16 last (high byte observed 0x00 across all saves)
+#                  - bits [0..1] (last & 0x03) select the active mount skill index
+#                    into Job.bin 騎乗スキル1段階 / 2段階 (% len(skills)), confirmed
+#                    6/6 on Kai route saves (0xb0->0, 0x21->1, 0x66->2, 0x20->0,
+#                    0xa5->1, 0x00->0).
+#                  - bits [2..7] (last & 0xFC) vary per instance (e.g. 0x20..0xe7,
+#                    and 0x2e on Bucephalus); preserve them when editing skills.
 @dataclass
 class Ride:
     id: int

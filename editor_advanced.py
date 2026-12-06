@@ -2396,10 +2396,17 @@ def _build_mounts(self):
                command=lambda: self.assign_ride(clear=True)).pack(side="left", padx=(6, 0))
     ttk.Button(ride_actions, text="设置好感度…", style="Small.TButton",
                command=self.set_mount_bond_ui).pack(side="left", padx=(6, 0))
+    ttk.Button(ride_actions, text="设置特技…", style="Small.TButton",
+               command=self.set_mount_skill_ui).pack(side="left", padx=(6, 0))
 
 
-def ride_profile(details, *, all_levels=False):
-    """Describe the species' bonuses and possible skills from the game tables."""
+def _format_skill_stages(skill: dict) -> list[str]:
+    return [f"  阶段 {stage}　{effect}"
+            for stage, effect in enumerate(skill["effects"], 1)]
+
+
+def ride_profile(details, *, all_levels=False, active_skill_index=None):
+    """Describe the species' bonuses and skills from the game tables."""
     def bonuses(values, suffix=""):
         return "、".join(f"{stat} {value:+d}{suffix}" for stat, value in values.items()) or "—"
 
@@ -2409,8 +2416,7 @@ def ride_profile(details, *, all_levels=False):
         lines.extend(("", "骑乘特技候选"))
         for skill in skills:
             lines.append(f"「{skill['name']}」")
-            lines.extend(f"  阶段 {stage}　{effect}"
-                         for stage, effect in enumerate(skill["effects"], 1))
+            lines.extend(_format_skill_stages(skill))
         lines.append("")
     if any(details["stats"]) or any(details["growth"]):
         levels = range(1, 6) if all_levels else (5,)
@@ -2420,7 +2426,15 @@ def ride_profile(details, *, all_levels=False):
             level_label = f"等级 {level}" if all_levels else f"等级 {level} 参考"
             lines.append(f"{level_label}　属性 {stats}　｜　成长率 {growth}")
     if skills and not all_levels:
-        lines.append("骑乘特技候选　" + "、".join(skill["name"] for skill in skills))
+        if active_skill_index is not None and 0 <= active_skill_index < len(skills):
+            active = skills[active_skill_index]
+            lines.append(f"当前骑乘特技　{active['name']}")
+            lines.extend(_format_skill_stages(active))
+            others = [s["name"] for i, s in enumerate(skills) if i != active_skill_index]
+            if others:
+                lines.append("可切换候选　" + "、".join(others))
+        else:
+            lines.append("骑乘特技候选　" + "、".join(skill["name"] for skill in skills))
     return "\n".join(lines)
 
 
@@ -2439,7 +2453,7 @@ def show_ride_catalog(self):
             f"{details['key']}　·　0x{key}",
         ))
     selected = self._picker(
-        "添加坐骑到资源池（实验）" if slot else "坐骑资料", rows,
+        "添加坐骑到资源池" if slot else "坐骑资料", rows,
         search_terms={key: preview.lower() for key, preview in previews.items()},
         browse_only=slot is None, secondary_title="种类", preview_lines=12, can_confirm=can_add,
         preview_text=lambda key: previews.get(key, ""), confirm_text="加入资源池")
@@ -2448,9 +2462,30 @@ def show_ride_catalog(self):
     if self.sv is not slot:
         self.flash("当前存档已切换，请重新选择要添加的坐骑。", "warn")
         return
-    name = self.ride_details[selected]["name"]
-    self._core_edit(lambda f: layer.with_added_ride(f, int(selected, 16)),
-                    f"已添加 {name}（未配属，实验）", current_only=True)
+    details = self.ride_details[selected]
+    name = details["name"]
+    skills = details.get("skills") or ()
+    skill_idx = 0
+    if len(skills) > 1:
+        skill_rows = [(i, s["name"], f"候选 {i + 1}") for i, s in enumerate(skills)]
+        skill_previews = {
+            i: "\n".join((f"「{s['name']}」", *_format_skill_stages(s)))
+            for i, s in enumerate(skills)
+        }
+        picked = self._picker(
+            f"选择初始骑乘特技 — {name}", skill_rows, current=0,
+            secondary_title="候选顺序", preview_lines=4,
+            preview_text=lambda i: skill_previews.get(i, ""),
+            confirm_text="确认添加")
+        if picked is None:
+            return
+        if self.sv is not slot:
+            self.flash("当前存档已切换，请重新选择要添加的坐骑。", "warn")
+            return
+        skill_idx = picked
+    note = f"（{skills[skill_idx]['name']}，未配属）" if skills else "（未配属）"
+    self._core_edit(lambda f: layer.with_added_ride(f, int(selected, 16), skill_index=skill_idx),
+                    f"已添加 {name}{note}", current_only=True)
 
 
 def show_legion_catalog(self):
@@ -2519,8 +2554,10 @@ def refresh_mounts(self):
         if ride.name and ride.name != name:
             name = f"{ride.name}（{name}）" if details else ride.name
         species = details["type"] if details else "—"
+        skill_idx = layer.ride_skill_index(ride, details) if details else None
         identity = f"个体序号 {ride.serial}　·　类型 ID 0x{key}"
-        info = f"{ride_profile(details)}\n{identity}" if details else identity
+        info = (f"{ride_profile(details, active_skill_index=skill_idx)}\n{identity}"
+                if details else identity)
         bonds_txt = "、".join(
             f"{serials.get(s, f'#{s}')} {pts} (Lv {layer.bond_level(pts):.1f})"
             for s, pts in layer.ride_bonds(ride)
@@ -2737,6 +2774,64 @@ def set_mount_bond_ui(self):
                     or None,
                     f"{riders[serial]} ↔ {layer.ride_label(r)} 好感度 → {pts}",
                     current_only=True)
+
+
+def set_mount_skill_ui(self):
+    if not self.sv:
+        return
+    f = self.core_of()
+    if f is None:
+        return
+    kind, identity = _pool_pick(self)
+    if kind is None:
+        # 若左侧选中了已配属坐骑的单位而右侧未选中池条目，自动定位到该单位配属的坐骑
+        uid = _mount_unit(self)
+        if uid is not None:
+            unit = layer.unit_in(f, uid)
+            g = unit_entries.unit_gear(f, unit) if unit else None
+            if g and g.ride:
+                kind, identity = "ride", (g.ride.id, g.ride.serial)
+    if kind != "ride":
+        self.flash("请先在右侧资源池选择一个坐骑（或在左侧选择已配属坐骑的单位）。", "info")
+        return
+    try:
+        pools = layer._ride_pools(f)
+    except core.SaveError as exc:
+        self.flash(str(exc), "error")
+        return
+    r = next((ride for slots in pools.values() for _, _, ride in slots
+              if ride is not None and (ride.id, ride.serial) == identity), None)
+    if r is None:
+        self.flash("选中的坐骑已不在当前资源池中。", "warn")
+        return
+    details = self.ride_details.get(f"{r.id:016x}")
+    skills = (details or {}).get("skills") or ()
+    if not skills:
+        self.flash(f"{layer.ride_label(r)} 没有可配置的骑乘特技。", "info")
+        return
+    if len(skills) == 1:
+        self.flash(f"{layer.ride_label(r)} 仅有唯一骑乘特技「{skills[0]['name']}」，无需切换。", "info")
+        return
+    cur_idx = layer.ride_skill_index(r, details)
+    rows = [
+        (i, s["name"], f"下标 {i}" + ("（当前）" if i == cur_idx else ""))
+        for i, s in enumerate(skills)
+    ]
+    previews = {
+        i: "\n".join((f"「{s['name']}」", *_format_skill_stages(s)))
+        for i, s in enumerate(skills)
+    }
+    picked = self._picker(
+        f"骑乘特技 — {layer.ride_label(r)}", rows, current=cur_idx,
+        secondary_title="状态", preview_lines=4,
+        preview_text=lambda i: previews.get(i, ""),
+        confirm_text="应用特技")
+    if picked is None:
+        return
+    self._core_edit(
+        lambda g: (layer.set_mount_skill(g.payload, identity, picked) and g.payload) or None,
+        f"{layer.ride_label(r)} 骑乘特技 → {skills[picked]['name']}",
+        current_only=True)
 
 
 def remove_pool_entry(self):
@@ -3017,7 +3112,8 @@ for _name in ("push_undo", "undo", "redo", "snapshot_root", "take_snapshot",
               "add_skill", "open_learnset_completion", "remove_skill",
               "_build_mounts", "show_legion_catalog",
               "show_ride_catalog", "refresh_mounts",
-              "assign_battalion", "remove_pool_entry", "assign_ride", "set_mount_bond_ui",
+              "assign_battalion", "remove_pool_entry", "assign_ride",
+              "set_mount_bond_ui", "set_mount_skill_ui",
               "copy_unit_in", "remove_current_unit", "revive_current_unit",
               "add_convoy_item_ui", "remove_convoy_item_ui",
               "add_convoy_bulk_ui", "bulk_types_popup"):
