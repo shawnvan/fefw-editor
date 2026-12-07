@@ -239,7 +239,7 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
     def _picker(self, title: str, rows, current: int | None = None, *,
                 search_terms=None, secondary_title="内部编号", preview_text=None,
                 browse_only=False, confirm_text="使用此项", preview_lines=0,
-                can_confirm=None):
+                can_confirm=None, grab: bool = False):
         """Searchable list of (key, primary, secondary) rows with an optional preview."""
         win = tk.Toplevel(self)
         win.withdraw()
@@ -351,7 +351,7 @@ class AdvancedMixin(MapPageMixin, TutorialPageMixin, BlessingPageMixin, FastTrav
         tree.pack(side="left", fill="both", expand=True, padx=(10, 0))
         sb.pack(side="left", fill="y", padx=(0, 10))
         fill()
-        self.show_dialog(win, width, height, grab=False, focus=ent)
+        self.show_dialog(win, width, height, grab=grab, focus=ent)
         self.wait_window(win)
         return result["key"]
 
@@ -1655,7 +1655,7 @@ def settings_offsets(f: core.SaveFile) -> list[int]:
     return sorted(set(out))
 
 
-def _ask_number(parent, title: str, prompt: str, current: int, limit: int):
+def _ask_number(parent, title: str, prompt: str, current: int, limit: int, *, grab: bool = False):
     win = tk.Toplevel(parent)
     win.withdraw()
     win.title(title)
@@ -1680,7 +1680,7 @@ def _ask_number(parent, title: str, prompt: str, current: int, limit: int):
     ttk.Button(bar, text='取消', command=win.destroy).pack(side="right", padx=(0, 8))
     ent.bind("<Return>", ok)
     if hasattr(parent, "show_dialog"):
-        parent.show_dialog(win, grab=False, focus=ent)
+        parent.show_dialog(win, grab=grab, focus=ent)
     else:
         if hasattr(parent, "place_dialog"):
             parent.place_dialog(win)
@@ -2360,13 +2360,17 @@ def _build_mounts(self):
     with open(os.path.join(HERE, "legion_details.json"), encoding="utf-8") as source:
         self.legion_details = json.load(source)
     self.ride_details = layer.ride_catalogue()
-    self.pool_tree = scrolled_tree(right, columns=("rank", "owner", "bonds"),
+    self.pool_tree = scrolled_tree(right, columns=("rank", "skill", "owner", "bonds"),
                                    show="tree headings", selectmode="browse")
-    for column, title, width in (("#0", "军团兵／坐骑", 170), ("rank", "指挥／种类", 88),
-                                 ("owner", "配属单位", 100), ("bonds", "好感度", 150)):
+    for column, title, width in (("#0", "军团兵／坐骑", 160), ("rank", "指挥／种类", 74),
+                                 ("skill", "特技", 110), ("owner", "配属单位", 96),
+                                 ("bonds", "好感度", 135)):
         self.pool_tree.heading(column, text=title, anchor="w")
         self.pool_tree.column(column, width=width)
     self.mount_detail = tk.StringVar(master=right)
+    self._mount_last_tree = None
+    self._mount_restored_sel = {}
+    self._mount_restore_gen = 0
     detail = ttk.Label(right, textvariable=self.mount_detail, style="CardMuted.TLabel",
                        justify="left", wraplength=350)
     detail.pack(side="bottom", fill="x", pady=(8, 0))
@@ -2374,11 +2378,28 @@ def _build_mounts(self):
 
     def show_detail(event):
         selected = event.widget.selection()
+        restored = self._mount_restored_sel.get(event.widget)
+        if restored is not None and selected == restored:
+            return
+        self._mount_restored_sel.pop(event.widget, None)
+        self._mount_last_tree = event.widget
         if selected:
+            self.mount_detail.set(self._mount_details.get((event.widget, selected[0]), ""))
+        else:
+            self.mount_detail.set("")
+
+    def on_user_pick(event):
+        if not event.widget.identify_row(event.y):
+            return
+        self._mount_restored_sel.pop(event.widget, None)
+        selected = event.widget.selection()
+        if selected:
+            self._mount_last_tree = event.widget
             self.mount_detail.set(self._mount_details.get((event.widget, selected[0]), ""))
 
     for tree in (self.pool_tree, self.mount_tree):
         tree.bind("<<TreeviewSelect>>", show_detail)
+        tree.bind("<ButtonRelease-1>", on_user_pick, add=True)
     self.pool_tree.container.pack(fill="both", expand=True, pady=(6, 6))
     row = ttk.Frame(right, style="Card.TFrame")
     row.pack(fill="x")
@@ -2405,7 +2426,8 @@ def _format_skill_stages(skill: dict) -> list[str]:
             for stage, effect in enumerate(skill["effects"], 1)]
 
 
-def ride_profile(details, *, all_levels=False, active_skill_index=None):
+def ride_profile(details, *, all_levels=False, active_skill_index=None,
+                 raw_skill_bits=None):
     """Describe the species' bonuses and skills from the game tables."""
     def bonuses(values, suffix=""):
         return "、".join(f"{stat} {value:+d}{suffix}" for stat, value in values.items()) or "—"
@@ -2428,7 +2450,11 @@ def ride_profile(details, *, all_levels=False, active_skill_index=None):
     if skills and not all_levels:
         if active_skill_index is not None and 0 <= active_skill_index < len(skills):
             active = skills[active_skill_index]
-            lines.append(f"当前骑乘特技　{active['name']}")
+            if raw_skill_bits is not None and raw_skill_bits >= len(skills):
+                label = f"骑乘特技（取模推断，原始低2位 {raw_skill_bits}）"
+            else:
+                label = "骑乘特技（按低2位推断）"
+            lines.append(f"{label}　{active['name']}")
             lines.extend(_format_skill_stages(active))
             others = [s["name"] for i, s in enumerate(skills) if i != active_skill_index]
             if others:
@@ -2453,7 +2479,7 @@ def show_ride_catalog(self):
             f"{details['key']}　·　0x{key}",
         ))
     selected = self._picker(
-        "添加坐骑到资源池" if slot else "坐骑资料", rows,
+        "添加坐骑到资源池（实验）" if slot else "坐骑资料", rows,
         search_terms={key: preview.lower() for key, preview in previews.items()},
         browse_only=slot is None, secondary_title="种类", preview_lines=12, can_confirm=can_add,
         preview_text=lambda key: previews.get(key, ""), confirm_text="加入资源池")
@@ -2467,6 +2493,7 @@ def show_ride_catalog(self):
     skills = details.get("skills") or ()
     skill_idx = 0
     if len(skills) > 1:
+        snapshot = bytes(slot.payload)
         skill_rows = [(i, s["name"], f"候选 {i + 1}") for i, s in enumerate(skills)]
         skill_previews = {
             i: "\n".join((f"「{s['name']}」", *_format_skill_stages(s)))
@@ -2476,11 +2503,11 @@ def show_ride_catalog(self):
             f"选择初始骑乘特技 — {name}", skill_rows, current=0,
             secondary_title="候选顺序", preview_lines=4,
             preview_text=lambda i: skill_previews.get(i, ""),
-            confirm_text="确认添加")
+            confirm_text="确认添加", grab=True)
         if picked is None:
             return
-        if self.sv is not slot:
-            self.flash("当前存档已切换，请重新选择要添加的坐骑。", "warn")
+        if self.sv is not slot or bytes(slot.payload) != snapshot:
+            self.flash("当前存档已变化，请重新选择要添加的坐骑。", "warn")
             return
         skill_idx = picked
     note = f"（{skills[skill_idx]['name']}，未配属）" if skills else "（未配属）"
@@ -2531,14 +2558,30 @@ def _serial_names(self) -> dict[int, str]:
 def refresh_mounts(self):
     if not hasattr(self, "mount_tree"):
         return
-    keep_uid, keep_pool = _mount_unit(self), self.pool_tree.selection()
+    keep_sv = getattr(self, "_mount_last_sv", None)
+    same_slot = keep_sv is self.sv
+    self._mount_last_sv = self.sv
+    keep_uid = _mount_unit(self) if same_slot else None
+    keep_last_tree = getattr(self, "_mount_last_tree", None) if same_slot else None
+    keep_pool_keys = (
+        {
+            self._pool_identities[iid]
+            for iid in self.pool_tree.selection()
+            if iid in getattr(self, "_pool_identities", {})
+        }
+        if same_slot else set()
+    )
+    self._mount_restore_gen = getattr(self, "_mount_restore_gen", 0) + 1
+    restore_gen = self._mount_restore_gen
+    self._mount_restored_sel = {self.mount_tree: (), self.pool_tree: ()}
     self.mount_tree.delete(*self.mount_tree.get_children())
     self.pool_tree.delete(*self.pool_tree.get_children())
-    self._mount_rows, self._pool_rows = {}, {}
+    self._mount_rows, self._pool_rows, self._pool_identities = {}, {}, {}
     self._mount_details = {}
     self.mount_detail.set("")
     f = self.core_of()
     if f is None:
+        self._mount_last_tree = None
         return
     serials = _serial_names(self)
 
@@ -2554,9 +2597,18 @@ def refresh_mounts(self):
         if ride.name and ride.name != name:
             name = f"{ride.name}（{name}）" if details else ride.name
         species = details["type"] if details else "—"
+        skills = (details or {}).get("skills") or ()
         skill_idx = layer.ride_skill_index(ride, details) if details else None
+        active_skill = layer.ride_active_skill(ride, details) if details else None
+        raw_bits = (ride.last & 0x03) if skills else None
+        if active_skill is not None:
+            skill_txt = (f"{active_skill['name']}（取模推断）"
+                         if raw_bits is not None and raw_bits >= len(skills)
+                         else active_skill["name"])
+        else:
+            skill_txt = "—"
         identity = f"个体序号 {ride.serial}　·　类型 ID 0x{key}"
-        info = (f"{ride_profile(details, active_skill_index=skill_idx)}\n{identity}"
+        info = (f"{ride_profile(details, active_skill_index=skill_idx, raw_skill_bits=raw_bits)}\n{identity}"
                 if details else identity)
         bonds_txt = "、".join(
             f"{serials.get(s, f'#{s}')} {pts} (Lv {layer.bond_level(pts):.1f})"
@@ -2564,10 +2616,16 @@ def refresh_mounts(self):
         )
         if bonds_txt:
             info += f"\n好感度　{bonds_txt}"
-        return name, species, info, bonds_txt
+        return name, species, info, bonds_txt, skill_txt
 
     store = core.party_store(f)
-    pool = core.legions(f, store[2]) if store else []
+    pool_entries = (
+        [(slot_idx, record)
+         for slot_idx, (_, record) in enumerate(core._legion_slots(f, store[2]))
+         if record is not None]
+        if store else []
+    )
+    pool = [record for _, record in pool_entries]
     secondary = core.reliquary_store(f)
     known = pool + (core.legions(f, secondary[2]) if secondary else [])
     ride_pools, unreadable = {}, []
@@ -2598,12 +2656,13 @@ def refresh_mounts(self):
                 bat_txt += "（归属待核对）"
             sections.append(f"{bat_txt}　·　{u.name}\n{info}")
         if g and g.ride:
-            ride_txt, species, info, _ = describe_ride(g.ride)
+            ride_base, species, info, _, skill_txt = describe_ride(g.ride)
+            ride_txt = f"{ride_base} · {skill_txt}" if skill_txt != "—" else ride_base
             if g.ride.owner and g.ride.owner == g.unit_number and g.ride in known_rides:
                 equipped_rides[g.ride.bytes()] = u.name
             else:
                 ride_txt += "（归属待核对）"
-            sections.append(f"{ride_txt}　·　{species}　·　{u.name}\n{info}")
+            sections.append(f"{ride_base}　·　{species}　·　{u.name}\n{info}")
         elif g is not None:
             auto_ride = layer.auto_ride_for_unit(u.uid, u.klass)
             auto_id = int(auto_ride[0], 16) if auto_ride is not None else None
@@ -2636,29 +2695,53 @@ def refresh_mounts(self):
         if u.uid == keep_uid:
             self.mount_tree.selection_set(iid)
             self.mount_tree.see(iid)
-    for i, legion in enumerate(pool):
+    restored_pool = []
+    for i, (slot_idx, legion) in enumerate(pool_entries):
         name, rank, info = describe(legion)
         owner = (equipped.get((legion.id, legion.owner), f"归属待核对（{legion.owner}）")
                  if legion.owner else "未配属")
-        iid = self.pool_tree.insert("", "end", text=name, values=(rank, owner, ""), iid=f"b{i}")
+        iid = self.pool_tree.insert("", "end", text=name, values=(rank, "—", owner, ""), iid=f"b{i}")
         self._mount_details[self.pool_tree, iid] = f"{name}　·　{owner}\n{info}"
         self._pool_rows[iid] = ("battalion", i)
+        sem_key = ("battalion", slot_idx, legion.id)
+        self._pool_identities[iid] = sem_key
+        if sem_key in keep_pool_keys:
+            restored_pool.append(iid)
     for p_idx, (source, rides) in enumerate(ride_pools.values()):
         for r_idx, ride in enumerate(rides):
-            name, species, info, bonds_txt = describe_ride(ride)
+            name, species, info, bonds_txt, skill_txt = describe_ride(ride)
             owner = (equipped_rides.get(ride.bytes(), f"归属待核对（{ride.owner}）")
                      if ride.owner else "未配属")
             iid = self.pool_tree.insert("", "end", text=name,
-                                        values=(species, owner, bonds_txt or "—"),
+                                        values=(species, skill_txt, owner, bonds_txt or "—"),
                                         iid=f"r{p_idx}_{r_idx}")
             self._mount_details[self.pool_tree, iid] = f"{name}　·　{source}　·　{owner}\n{info}"
-            self._pool_rows[iid] = ("ride", (ride.id, ride.serial))
+            sem_key = ("ride", (ride.id, ride.serial))
+            self._pool_rows[iid] = sem_key
+            self._pool_identities[iid] = sem_key
+            if sem_key in keep_pool_keys:
+                restored_pool.append(iid)
     for source in unreadable:
         self.pool_tree.insert("", "end", text=f"{source}的坐骑记录无法读取")
-    self.pool_tree.selection_set([i for i in keep_pool if self.pool_tree.exists(i)])
+    self.pool_tree.selection_set(restored_pool)
     selected_mount = self.mount_tree.selection()
     selected_pool = self.pool_tree.selection()
-    if selected_pool and (self.pool_tree, selected_pool[0]) in self._mount_details:
+    self._mount_restored_sel = {
+        self.mount_tree: selected_mount,
+        self.pool_tree: selected_pool,
+    }
+    self.after_idle(lambda g=restore_gen: (
+        self._mount_restored_sel.clear()
+        if getattr(self, "_mount_restore_gen", 0) == g else None
+    ))
+    self._mount_last_tree = keep_last_tree
+    if self._mount_last_tree is self.mount_tree:
+        if selected_mount and (self.mount_tree, selected_mount[0]) in self._mount_details:
+            self.mount_detail.set(self._mount_details[self.mount_tree, selected_mount[0]])
+    elif self._mount_last_tree is self.pool_tree:
+        if selected_pool and (self.pool_tree, selected_pool[0]) in self._mount_details:
+            self.mount_detail.set(self._mount_details[self.pool_tree, selected_pool[0]])
+    elif selected_pool and (self.pool_tree, selected_pool[0]) in self._mount_details:
         self.mount_detail.set(self._mount_details[self.pool_tree, selected_pool[0]])
     elif selected_mount and (self.mount_tree, selected_mount[0]) in self._mount_details:
         self.mount_detail.set(self._mount_details[self.mount_tree, selected_mount[0]])
@@ -2730,27 +2813,60 @@ def assign_ride(self, clear: bool = False):
                     message, current_only=True)
 
 
-def set_mount_bond_ui(self):
-    kind, identity = _pool_pick(self)
-    if kind != "ride" or not self.sv:
-        self.flash("请先在右侧资源池中选择一个坐骑。", "info")
-        return
-    f = self.core_of()
+def _selected_ride_identity(self, f):
+    """Resolve the focused mount strictly from the active/last-focused mount list."""
+    kind, pool_identity = _pool_pick(self)
+    unit_identity = None
+    uid = _mount_unit(self)
+    if uid is not None:
+        unit = layer.unit_in(f, uid)
+        g = unit_entries.unit_gear(f, unit) if unit else None
+        if g and g.ride:
+            unit_identity = (g.ride.id, g.ride.serial)
+
+    last_tree = getattr(self, "_mount_last_tree", None)
+    if last_tree is self.mount_tree:
+        return unit_identity if self.mount_tree.selection() else None
+    if last_tree is self.pool_tree:
+        return pool_identity if (self.pool_tree.selection() and kind == "ride") else None
+    if self.pool_tree.selection():
+        return pool_identity if kind == "ride" else None
+    if self.mount_tree.selection():
+        return unit_identity
+    return None
+
+
+def _pick_editable_ride(self, f, empty_hint: str):
+    """Return `(identity, Ride)` for the focused ride inside an editable save."""
+    identity = _selected_ride_identity(self, f)
+    if identity is None:
+        self.flash(empty_hint, "info")
+        return None, None
     try:
-        pools = layer._ride_pools(f)
+        _, _, _, _, _, _, r, _ = layer._locate_editable_ride(f, identity)
     except core.SaveError as exc:
         self.flash(str(exc), "error")
+        return None, None
+    return identity, r
+
+
+def set_mount_bond_ui(self):
+    if not self.sv:
         return
-    r = next((ride for slots in pools.values() for _, _, ride in slots
-              if ride is not None and (ride.id, ride.serial) == identity), None)
+    slot = self.sv
+    f = self.core_of()
+    if f is None:
+        return
+    identity, r = _pick_editable_ride(
+        self, f, "请先选择要设置的坐骑（在右侧资源池选中坐骑，或在左侧选中已配属坐骑的单位）。")
     if r is None:
-        self.flash("选中的坐骑已不在当前资源池中。", "warn")
         return
+    snapshot = bytes(slot.payload)
     have = dict(layer.ride_bonds(r))
     serials = _serial_names(self)
     catalog = unit_entries.catalog()
     riders = {}
-    for u in layer.find_units(self.sv.payload):
+    for u in layer.find_units(slot.payload):
         person = unit_entries.canonical(u.uid)
         row = catalog.get(person)
         if row and row.get("person_serial"):
@@ -2760,15 +2876,21 @@ def set_mount_bond_ui(self):
     rows = [(s, n, f"{have[s]} 点，Lv {layer.bond_level(have[s]):.1f}" if s in have else "尚无好感度")
             for s, n in sorted(riders.items(), key=lambda kv: kv[1])]
     serial = self._picker(f"好感度 — {layer.ride_label(r)}：选择骑手", rows,
-                          secondary_title="当前好感度")
+                          secondary_title="当前好感度", grab=True)
     if serial is None:
+        return
+    if self.sv is not slot or bytes(slot.payload) != snapshot:
+        self.flash("当前存档已变化，请重新选择要设置好感度的坐骑。", "warn")
         return
     pts = _ask_number(self, "好感度点数",
                       f"{riders[serial]} 与 {layer.ride_label(r)} 的好感度点数（0 – 255）。\n"
                       f"每 {layer.BOND_PER_LEVEL} 点升 1 级："
                       f"{layer.BOND_PER_LEVEL} = Lv 2，{4 * layer.BOND_PER_LEVEL} = Lv 5（上限）。",
-                      have.get(serial, 0), 255)
+                      have.get(serial, 0), 255, grab=True)
     if pts is None:
+        return
+    if self.sv is not slot or bytes(slot.payload) != snapshot:
+        self.flash("当前存档已变化，请重新选择要设置好感度的坐骑。", "warn")
         return
     self._core_edit(lambda g: (layer.set_mount_bond(g.payload, identity, serial, pts) and g.payload)
                     or None,
@@ -2779,30 +2901,13 @@ def set_mount_bond_ui(self):
 def set_mount_skill_ui(self):
     if not self.sv:
         return
+    slot = self.sv
     f = self.core_of()
     if f is None:
         return
-    kind, identity = _pool_pick(self)
-    if kind is None:
-        # 若左侧选中了已配属坐骑的单位而右侧未选中池条目，自动定位到该单位配属的坐骑
-        uid = _mount_unit(self)
-        if uid is not None:
-            unit = layer.unit_in(f, uid)
-            g = unit_entries.unit_gear(f, unit) if unit else None
-            if g and g.ride:
-                kind, identity = "ride", (g.ride.id, g.ride.serial)
-    if kind != "ride":
-        self.flash("请先在右侧资源池选择一个坐骑（或在左侧选择已配属坐骑的单位）。", "info")
-        return
-    try:
-        pools = layer._ride_pools(f)
-    except core.SaveError as exc:
-        self.flash(str(exc), "error")
-        return
-    r = next((ride for slots in pools.values() for _, _, ride in slots
-              if ride is not None and (ride.id, ride.serial) == identity), None)
+    identity, r = _pick_editable_ride(
+        self, f, "请先选择要设置的坐骑（在右侧资源池选中坐骑，或在左侧选中已配属坐骑的单位）。")
     if r is None:
-        self.flash("选中的坐骑已不在当前资源池中。", "warn")
         return
     details = self.ride_details.get(f"{r.id:016x}")
     skills = (details or {}).get("skills") or ()
@@ -2812,9 +2917,13 @@ def set_mount_skill_ui(self):
     if len(skills) == 1:
         self.flash(f"{layer.ride_label(r)} 仅有唯一骑乘特技「{skills[0]['name']}」，无需切换。", "info")
         return
+    snapshot = bytes(slot.payload)
+    raw_bits = r.last & 0x03
     cur_idx = layer.ride_skill_index(r, details)
     rows = [
-        (i, s["name"], f"下标 {i}" + ("（当前）" if i == cur_idx else ""))
+        (i, s["name"],
+         f"候选 {i + 1}" + ("（当前）" if raw_bits == i
+                          else "（取模推断）" if i == cur_idx else ""))
         for i, s in enumerate(skills)
     ]
     previews = {
@@ -2825,8 +2934,11 @@ def set_mount_skill_ui(self):
         f"骑乘特技 — {layer.ride_label(r)}", rows, current=cur_idx,
         secondary_title="状态", preview_lines=4,
         preview_text=lambda i: previews.get(i, ""),
-        confirm_text="应用特技")
+        confirm_text="应用特技", grab=True)
     if picked is None:
+        return
+    if self.sv is not slot or bytes(slot.payload) != snapshot:
+        self.flash("当前存档已变化，请重新选择要设置特技的坐骑。", "warn")
         return
     self._core_edit(
         lambda g: (layer.set_mount_skill(g.payload, identity, picked) and g.payload) or None,

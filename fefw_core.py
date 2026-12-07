@@ -854,10 +854,11 @@ def convoy_write(f: SaveFile, at: int, slots) -> bytearray:
 #                  - Growth.bin EID_乗り物レベル exp steps: [0, 20, 30, 40, 50] -> cap 140 (0x8c)
 #                  - state byte observed as 0x00 or 0x10 (seen on multi-rider mount)
 #   tail  (2B)   : u16 last (high byte observed 0x00 across all saves)
-#                  - bits [0..1] (last & 0x03) select the active mount skill index
-#                    into Job.bin 騎乗スキル1段階 / 2段階 (% len(skills)), confirmed
-#                    6/6 on Kai route saves (0xb0->0, 0x21->1, 0x66->2, 0x20->0,
-#                    0xa5->1, 0x00->0).
+#                  - bits [0..1] (last & 0x03) are inferred to select the mount
+#                    skill index into Job.bin 騎乗スキル1段階 / 2段階;
+#                    out-of-range low bits (e.g. 0xe7 on 2-skill Meganius,
+#                    0x2e on 1-skill Bucephalus) are folded with % len(skills)
+#                    as an inferred fallback. In-game switching unverified.
 #                  - bits [2..7] (last & 0xFC) vary per instance (e.g. 0x20..0xe7,
 #                    and 0x2e on Bucephalus); preserve them when editing skills.
 @dataclass

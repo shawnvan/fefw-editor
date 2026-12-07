@@ -938,6 +938,8 @@ def with_added_ride(f: core.SaveFile, ride_id: int, skill_index: int = 0) -> byt
         raise core.SaveError("此坐骑类型无法从目录添加。")
     skills = details.get("skills") or ()
     if skills:
+        if len(skills) > 4:
+            raise core.SaveError("该坐骑候选特技数量超出编码范围。")
         if not 0 <= skill_index < len(skills):
             raise core.SaveError("所选骑乘特技下标超出该坐骑的候选范围。")
     else:
@@ -952,8 +954,8 @@ def with_added_ride(f: core.SaveFile, ride_id: int, skill_index: int = 0) -> byt
     serial = next((number for number in range(1, 255) if number not in used), None)
     if serial is None:
         raise core.SaveError("没有可用的坐骑个体序号。")
-    # 凯伊线实测：游戏原生捕获的野生坐骑 flag 统一为 0x01，未互动时 date=0、allies=b""，
-    # 末尾 u16 last 的低 2 位 (last & 0x03) 决定从 Job.bin 騎乗スキル1段階/2段階中启用的特技下标。
+    # 凯伊线原生捕获野生坐骑实测 flag=0x01；未互动时 date=0、allies=b""。
+    # 末尾 u16 last 的低 2 位 (last & 0x03) 按推断对应 Job.bin 騎乗スキル候选下标（待游戏内实测）。
     return core.with_added_ride(
         f, at, core.Ride(ride_id, 0, serial, 1, 0, "", b"", skill_index & 0x03)
     )
@@ -1278,18 +1280,16 @@ def _with_bond(r, serial: int, points: int):
 
 
 def ride_skill_index(r, details: dict | None = None) -> int | None:
-    """Return the active candidate skill index for `Ride`, or None if it has none.
+    """Infer the active candidate skill index for `Ride`, or None if it has none.
 
-    Verified on 6 Kai-route wild mounts in 000/Auto:
-      - #4 Wild Horse (0x00b0 -> 0): Paired Run / +
-      - #6 Ferghanan Horse (0x0021 -> 1): Paired Combat Focus / +
-      - #8 Ferghanan Horse (0x0066 -> 2): Canto / +
-      - #7 Magonius (0x0020 -> 0): Paired Run / +
-      - #9 Magonius (0x00a5 -> 1): Paired Magic Focus / +
-      - #1 Wild Ornius (0x0000 -> 0): Paired Run / +
-    Bits [2..7] vary independently (including 0x2e on 1-skill Bucephalus and
-    0xe7 on 2-skill Meganius), so modulo `(last & 0x03) % len(skills)` maps
-    all observed values cleanly into the Job.bin candidate list.
+    Cross-sectional wild-mount observations (000/Auto, 000/Chapter_Kai_1_6):
+      - #1 Wild Ornius (0x0000 -> 0), #3 Wild Ornius (0x00a5 -> 1)
+      - #4 Wild Horse (0x00b0 -> 0), #6 Ferghanan Horse (0x0021 -> 1)
+      - #7 Magonius (0x0020 -> 0)
+    Out-of-range low-2-bit values also appear on native mounts (0x00e7 -> 3 on
+    2-skill Meganius, 0x002e -> 2 on 1-skill Bucephalus), so `(last & 0x03) %
+    len(skills)` is used as an inferred mapping. In-game switching remains
+    unverified.
     """
     if details is None:
         details = ride_catalogue().get(f"{r.id:016x}")
@@ -1309,28 +1309,59 @@ def ride_active_skill(r, details: dict | None = None) -> dict | None:
     return details["skills"][idx]
 
 
+def _locate_editable_ride(f: core.SaveFile, identity: tuple[int, int]):
+    """Locate a unique editable pool ride and verify its carrying unit copy."""
+    import unit_entries
+
+    pools = _ride_edit_pools(f)
+    matches = [(pool_index, pool_at, slots, slot_index, start, stop, ride)
+               for pool_index, (pool_at, slots) in enumerate(pools.items())
+               for slot_index, (start, stop, ride) in enumerate(slots)
+               if ride is not None and (ride.id, ride.serial) == identity]
+    if len(matches) != 1:
+        raise core.SaveError("无法在资源池中唯一识别要修改的坐骑。")
+    pool_index, pool_at, slots, slot_index, start, stop, old = matches[0]
+    holders = [(unit, gear) for _, _, _, rows in unit_entries.pool_groups(f)
+               for unit, gear in rows
+               if gear is not None and gear.ride is not None
+               and (gear.ride.id, gear.ride.serial) == identity]
+    if old.owner:
+        if len(holders) != 1 or holders[0][1].ride != old or holders[0][1].unit_number != old.owner:
+            raise core.SaveError("坐骑归属与单位装备不一致，无法修改。")
+    elif holders:
+        raise core.SaveError("所选坐骑仍被单位引用，无法修改。")
+    return pool_index, pool_at, slots, slot_index, start, stop, old, holders
+
+
 def _with_updated_ride(f: core.SaveFile, identity: tuple[int, int],
                        transform) -> bytearray:
     """Apply `transform(old_ride) -> new_ride` to both pool and unit-tail copies."""
     import unit_entries
 
-    pools = _ride_edit_pools(f)
-    matches = [(pool_at, slots, slot_index, ride)
-               for pool_at, slots in pools.items()
-               for slot_index, (_, _, ride) in enumerate(slots)
-               if ride is not None and (ride.id, ride.serial) == identity]
-    if len(matches) != 1:
-        raise core.SaveError("无法在资源池中唯一识别要修改的坐骑。")
-    pool_at, slots, slot_index, old = matches[0]
+    pool_index, pool_at, slots, slot_index, _, _, old, _ = _locate_editable_ride(f, identity)
     new = transform(old)
     if new == old:
         return f.payload
     out = core.SaveFile(core._replace_ride_slot(f, pool_at, slots, slot_index, new))
     # 坐骑已配属单位时，单位记录尾部 Gear 段内有一份镜像字节，必须同步更新以维持读写一致校验。
-    holders = [(unit, gear) for _, _, _, rows in unit_entries.pool_groups(out)
-               for unit, gear in rows if gear is not None and gear.ride == old]
-    for unit, gear in sorted(holders, key=lambda item: item[0].start, reverse=True):
-        out = core.SaveFile(core.with_unit_ride(out, unit, gear, new.bytes()))
+    if old.owner:
+        out_holders = [(unit, gear) for _, _, _, rows in unit_entries.pool_groups(out)
+                       for unit, gear in rows if gear is not None and gear.ride == old]
+        if len(out_holders) != 1:
+            raise core.SaveError("更新资源池后无法定位对应的配属单位坐骑记录。")
+        for unit, gear in sorted(out_holders, key=lambda item: item[0].start, reverse=True):
+            out = core.SaveFile(core.with_unit_ride(out, unit, gear, new.bytes()))
+        # 单位 Gear 扩容可能移动其后的资源池位置，读回校验须按池顺序重新定位。
+        after_pools = list(_ride_pools(out).values())
+        after_holders = [(unit, gear) for _, _, _, rows in unit_entries.pool_groups(out)
+                         for unit, gear in rows
+                         if gear is not None and gear.ride is not None
+                         and (gear.ride.id, gear.ride.serial) == identity]
+        if (pool_index >= len(after_pools)
+                or after_pools[pool_index][slot_index][2] != new
+                or len(after_holders) != 1
+                or after_holders[0][1].ride != new):
+            raise core.SaveError("坐骑记录或单位装备未通过读回校验。")
     return out.payload
 
 
@@ -1368,21 +1399,53 @@ def with_mount_skill(f: core.SaveFile, identity: tuple[int, int],
                      skill_index: int) -> bytearray:
     """Select candidate skill `skill_index` via bits [0..1] of `Ride.last`.
 
-    Preserves `last & ~0x03` (bits [2..7] and high byte) so only the skill
-    selector bits change, and syncs both the pool slot and the carrying unit.
+    Patches only the low 2 bits of the trailing `u16 last` in both the pool
+    record and carrying unit record so all other original bytes are preserved.
     """
-    def update(old: core.Ride) -> core.Ride:
-        details = ride_catalogue().get(f"{old.id:016x}")
-        skills = (details or {}).get("skills") or ()
-        if not skills:
-            raise core.SaveError("此坐骑没有可切换的骑乘特技。")
-        if not 0 <= skill_index < len(skills):
-            raise core.SaveError("所选骑乘特技下标超出该坐骑的候选范围。")
-        new_last = (old.last & ~0x03) | (skill_index & 0x03)
-        return core.Ride(old.id, old.owner, old.serial, old.flag, old.date,
-                         old.name, old.allies, new_last)
+    import unit_entries
 
-    return _with_updated_ride(f, identity, update)
+    pool_index, _, _, slot_index, start, stop, old, holders = _locate_editable_ride(f, identity)
+    details = ride_catalogue().get(f"{old.id:016x}")
+    skills = (details or {}).get("skills") or ()
+    if not skills:
+        raise core.SaveError("此坐骑没有可切换的骑乘特技。")
+    if len(skills) > 4:
+        raise core.SaveError("该坐骑候选特技数量超出编码范围。")
+    if not 0 <= skill_index < len(skills):
+        raise core.SaveError("所选骑乘特技下标超出该坐骑的候选范围。")
+    if (old.last & 0x03) == skill_index:
+        return f.payload
+
+    new_last = (old.last & ~0x03) | (skill_index & 0x03)
+    expected_ride = replace(old, last=new_last)
+    out = bytearray(f.payload)
+    expected_pool_bytes = bytearray(out[start:stop])
+    struct.pack_into("<H", expected_pool_bytes, len(expected_pool_bytes) - 2, new_last)
+    out[start:stop] = expected_pool_bytes
+    if holders:
+        _, gear = holders[0]
+        unit_start = gear.ride_at
+        unit_stop = gear.ride_at + gear.ride_len
+        expected_unit_bytes = bytearray(out[unit_start:unit_stop])
+        struct.pack_into("<H", expected_unit_bytes, len(expected_unit_bytes) - 2, new_last)
+        out[unit_start:unit_stop] = expected_unit_bytes
+
+    out_f = core.SaveFile(bytes(out))
+    after_pools = list(_ride_pools(out_f).values())
+    if (pool_index >= len(after_pools)
+            or after_pools[pool_index][slot_index][2] != expected_ride
+            or out_f.payload[start:stop] != bytes(expected_pool_bytes)):
+        raise core.SaveError("坐骑资源池技能更新未通过读回校验。")
+    if holders:
+        after_holders = [(unit, gear) for _, _, _, rows in unit_entries.pool_groups(out_f)
+                         for unit, gear in rows
+                         if gear is not None and gear.ride is not None
+                         and (gear.ride.id, gear.ride.serial) == identity]
+        if (len(after_holders) != 1
+                or after_holders[0][1].ride != expected_ride
+                or out_f.payload[unit_start:unit_stop] != bytes(expected_unit_bytes)):
+            raise core.SaveError("单位坐骑技能更新未通过读回校验。")
+    return out_f.payload
 
 
 def set_mount_skill(payload: bytearray, identity: tuple[int, int] | int,

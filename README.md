@@ -18,7 +18,7 @@
   在「单位 → 持有物品」「道具袋」「道具目录」或「添加道具」中选中一项即可查看详情。
 - **浏览军团和坐骑**。在「坐骑 → 添加军团」可查看指挥等级、编制、价格、计策、属性和装备。
   在「坐骑 → 添加坐骑」可查看种类、各等级加成、骑乘特技及其分阶段效果。无需打开存档即可浏览。
-- **添加和配属坐骑（实验）**。在自由行动或章节开始存档中，「添加坐骑」可将野生坐骑加入已初始化的主资源池，并在多候选物种中指定初始骑乘特技；选中坐骑后点击「设置特技…」可切换其候选骑乘特技。
+- **添加和配属坐骑（实验）**。在自由行动或章节开始存档中，「添加坐骑」可将野生坐骑加入已初始化的主资源池，并在多候选物种中指定初始骑乘特技；选中坐骑后点击「设置特技…」可切换其候选骑乘特技（按存档末尾低 2 位推断，游戏内效果尚待实测）。
   「分配坐骑」支持主资源池和备用装备库，按当前兵种匹配种类。「卸下坐骑」会将坐骑归还原装备库。
   未配属特殊坐骑时，骑乘/飞行兵种会显示兵种默认坐骑（如「巴乌（兵种默认）」），
   伊欧／亚历珊德拉在主资源池未持有专属坐骑且兵种兼容时按推断显示角色默认坐骑，其余单位显示 `—`。
@@ -83,7 +83,7 @@
 | **Player (玩家)** | Gold, renown EXP and Karma Shards; difficulty, mode and playthrough number; Part 1/2 and Eshmel Part 3 chapter selection, optional chapter-start files, and **Troubleshoot Progress**. |
 | **Classes (兵种)** | Current and learned classes (searchable checklist & batch max to Master at), class EXP and the EXP that masters each class, skill levels and skill EXP (searchable checklist & batch max), with batch editing. |
 | **Supports (支援情报)** | Support points, current level and next-level requirements, unlock conditions with live archive evaluation, and direct C/B/A/S conversation toggles. |
-| **Mounts (坐骑)** | Browse equipment and add or assign battalions and mounts (with class/character default mount display, bond points per rider at 20 points per level, and safe pool removal). Mount editing is experimental. |
+| **Mounts (坐骑)** | Browse equipment and add or assign battalions and mounts (with class/character default mount display, bond points per rider at 20 points per level, initial and editable mount skills (inferred), and safe pool removal). Mount editing is experimental. |
 | **World map (世界地图)** | Show or hide places and roads, and mark places visited. |
 | **Tutorials (教程)** | Make tutorial records available or remove them, with category, state and name-evidence filters. |
 | **Blessings (加护)** | Stored EXP, level previews and **Next level at** thresholds for the gods, plus available first-audience controls. Fortuna's progression remains unknown. |
