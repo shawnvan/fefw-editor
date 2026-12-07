@@ -56,6 +56,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = bool(getattr(sys, "frozen", False))
 DATA_DIR = getattr(sys, "_MEIPASS", HERE)
 USER_DIR = os.path.dirname(os.path.abspath(sys.executable)) if FROZEN else HERE
+
+
+def user_config_dir() -> str:
+    """Per-user config folder for settings when USER_DIR is read-only or moved."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "FEFW Save Editor")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~/Library/Application Support"),
+                            "FEFW Save Editor")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "fefw-save-editor")
 ID_MAP_PATH = os.path.join(DATA_DIR, "unit_ids.json")
 ITEM_MAP_PATH = os.path.join(DATA_DIR, "item_ids.json")
 
@@ -1140,7 +1152,7 @@ def save_money_sig(sig: dict) -> None:
 # helpers
 # --------------------------------------------------------------------------
 def save_roots() -> list[str]:
-    """Places the Eden emulator keeps its NAND saves (Windows and Linux)."""
+    """Places the Eden emulator keeps its NAND saves (Windows, macOS, and Linux)."""
     roots = []
     for var in ("APPDATA",):
         base = os.environ.get(var)
@@ -1148,13 +1160,26 @@ def save_roots() -> list[str]:
             roots += [os.path.join(base, "eden", "nand", "user", "save"),
                       os.path.join(base, "Eden", "nand", "user", "save")]
     home = os.path.expanduser("~")
-    roots += [os.path.join(home, ".local", "share", "eden", "nand", "user", "save"),
-              os.path.join(home, "AppData", "Roaming", "eden", "nand", "user", "save")]
-    seen, out = set(), []
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    roots += [os.path.join(xdg_data, "eden", "nand", "user", "save"),
+              os.path.join(home, ".local", "share", "eden", "nand", "user", "save"),
+              os.path.join(home, "AppData", "Roaming", "eden", "nand", "user", "save"),
+              os.path.join(home, "Library", "Application Support", "eden", "nand", "user", "save"),
+              os.path.join(home, "Library", "Application Support", "Eden", "nand", "user", "save")]
+    seen, seen_ids, out = set(), set(), []
     for r in roots:
+        if not os.path.isdir(r):
+            continue
         key = os.path.normcase(os.path.abspath(r))
-        if key not in seen and os.path.isdir(r):
+        try:
+            st = os.stat(r)
+            dir_id = (st.st_dev, st.st_ino)
+        except OSError:
+            dir_id = None
+        if key not in seen and (dir_id is None or dir_id not in seen_ids):
             seen.add(key)
+            if dir_id is not None:
+                seen_ids.add(dir_id)
             out.append(r)
     return out
 
@@ -1170,8 +1195,11 @@ def find_save_dirs() -> list[str]:
             for d in dirnames:
                 cand = os.path.join(dirpath, d)
                 auto = os.path.join(cand, "Auto")
-                if os.path.exists(auto):
-                    found.append((os.path.getmtime(auto), cand))
+                try:
+                    if os.path.isfile(auto):
+                        found.append((os.path.getmtime(auto), cand))
+                except OSError:
+                    continue
             dirnames[:] = []
     found.sort(reverse=True)
     return [p for _t, p in found]

@@ -10,12 +10,16 @@ Chapter_* slot rather than Auto.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 from fractions import Fraction
 import json
 import os
 import re
 import struct
 import sys
+import tempfile
+import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
@@ -31,9 +35,10 @@ from fefw_layer import DATA_DIR, USER_DIR, current_gold  # noqa: E402
 from fefw_layer import set_gold as write_gold  # noqa: E402
 from fefw_layer import (GRADES, ITEM_KINDS, SKILL_NAMES, SKILL_THRESHOLDS,  # noqa: E402
                         STAT_NAMES, SaveError, SaveFile, live_convoy, set_convoy_item,
-                        set_convoy_qty, default_save_dir, grade_label, grade_of,
-                        is_enemy, is_shadow, is_slot_name, item_category, item_ids,
-                        item_kind, item_label, job_ids, job_name, next_threshold, pick_live)
+                        set_convoy_qty, default_save_dir, find_save_dirs, grade_label,
+                        grade_of, is_enemy, is_shadow, is_slot_name, item_category,
+                        item_ids, item_kind, item_label, job_ids, job_name,
+                        next_threshold, pick_live, user_config_dir)
 import fefw_layer as layer  # noqa: E402
 import supports  # noqa: E402  (support pair chart + conversation flags)
 from unit_stats import (  # noqa: E402
@@ -54,7 +59,161 @@ from ui_util import ScrollableFrame, enable_multi_select, last_tree  # noqa: E40
 APP_NAME = "Fortune's Weave Save Editor"
 __version__ = "1.4.9"
 SETTINGS_PATH = os.path.join(USER_DIR, "editor_settings.json")
+CONFIG_SETTINGS_PATH = os.path.join(user_config_dir(), "editor_settings.json")
 ICON_DIR = os.path.join(USER_DIR, "icons")
+_SETTINGS_THREAD_LOCK = threading.RLock()
+_LAST_OP_NS = 0
+
+
+def _next_op_ts() -> int:
+    global _LAST_OP_NS
+    with _SETTINGS_THREAD_LOCK:
+        now = time.time_ns()
+        if now <= _LAST_OP_NS:
+            now = _LAST_OP_NS + 1
+        _LAST_OP_NS = now
+        return now
+
+
+_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (errno.ENOSYS, errno.EINVAL,
+                getattr(errno, "ENOTSUP", None),
+                getattr(errno, "EOPNOTSUPP", None))
+    if e is not None
+)
+
+
+@contextlib.contextmanager
+def _settings_lock(timeout: float = 1.5):
+    """Serialize settings read-merge-write across threads and processes.
+
+    Uses a single canonical lock file next to CONFIG_SETTINGS_PATH so all
+    instances coordinate on the exact same lock.  Yields True when acquired,
+    False if the lock file cannot be opened/locked or timed out.
+    """
+    with _SETTINGS_THREAD_LOCK:
+        lock_fh = None
+        locked_kind = None
+        poll = 0.02
+        max_attempts = max(1, int(timeout / poll))
+        deadline = time.monotonic() + max(0.0, timeout)
+        cand = CONFIG_SETTINGS_PATH + ".lock"
+        fh = None
+        try:
+            parent = os.path.dirname(cand)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fh = open(cand, "a+b")
+        except OSError:
+            fh = None
+
+        if fh is not None:
+            if sys.platform == "win32":
+                import msvcrt
+                attempts = 0
+                while True:
+                    attempts += 1
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked_kind = "win32"
+                        break
+                    except OSError as exc:
+                        if exc.errno in _UNSUPPORTED_ERRNOS:
+                            break
+                        if attempts >= max_attempts or time.monotonic() >= deadline:
+                            break
+                        time.sleep(poll)
+            else:
+                import fcntl
+                attempts = 0
+                while True:
+                    attempts += 1
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked_kind = "posix"
+                        break
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                            if attempts >= max_attempts or time.monotonic() >= deadline:
+                                break
+                            time.sleep(poll)
+                        else:
+                            break
+            if locked_kind is not None:
+                lock_fh = fh
+            else:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        try:
+            yield locked_kind is not None
+        finally:
+            if lock_fh is not None:
+                try:
+                    if locked_kind == "win32":
+                        import msvcrt
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    elif locked_kind == "posix":
+                        import fcntl
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(f"Read-only settings file: {path}")
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".editor_settings.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as fh:
+            json.dump(payload, fh, indent=1)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_saved_dir(path: str | os.PathLike[str] | None) -> str | None:
+    """Normalize a remembered directory path; preserve legal trailing spaces."""
+    if not path:
+        return None
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if not isinstance(path, str) or not path.strip():
+        return None
+    expanded = os.path.expanduser(path)
+    if os.path.isabs(expanded):
+        return os.path.abspath(expanded)
+    beside_app = os.path.abspath(os.path.join(USER_DIR, expanded))
+    if os.path.isdir(beside_app):
+        return beside_app
+    return os.path.abspath(expanded)
+
+
+def _existing_dir_or_parent(path: str | None) -> str | None:
+    """Return path if it is an existing directory, else its nearest existing ancestor."""
+    cur = _resolve_saved_dir(path)
+    while cur:
+        if os.path.isdir(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
 
 STAT_MAX = 255          # the record parser rejects stat blocks with values >= 300
 SKILL_MAX = 9999        # find_skills() stops recognising a table above this
@@ -628,6 +787,9 @@ class App(AdvancedMixin, tk.Tk):
 
         # state
         self.folder: str | None = None
+        self._remember_folder: bool = False
+        self._pending_settings: dict = {}
+        self._pending_auto_folder: str | None = None
         self.slot_paths: list[str] = []
         self.files: dict[str, SaveFile] = {}
         self.mtimes: dict[str, float] = {}
@@ -659,31 +821,200 @@ class App(AdvancedMixin, tk.Tk):
         self._bind_keys()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        start = folder or self.settings.get("last_folder")
-        if not (start and os.path.isdir(start)):
-            start = default_save_dir()
-        if start and os.path.isdir(start):
-            self.after(50, lambda: self.open_folder(start))
-        else:
-            self.after(50, self._show_welcome)
+        cli_folder = os.path.abspath(os.path.expanduser(folder)) if folder else None
+        remembered = _resolve_saved_dir(self.settings.get("last_folder"))
+        self.after(50, lambda c=cli_folder, r=remembered: self._startup_open(c, r))
 
-    # ------------------------------------------------------------ settings
-    def _load_settings(self) -> dict:
+    def _fallback_save_dirs(self) -> list[str]:
+        dirs: list[str] = []
         try:
-            with open(SETTINGS_PATH, encoding="utf8") as fh:
-                return json.load(fh)
-        except Exception:
-            return {}
-
-    def _save_settings(self):
-        self.settings.update(theme=self.theme_name(), mirror_route=bool(self.mirror.get()),
-                             show_enemies=bool(self.show_enemies.get()),
-                             last_folder=self.folder)
-        try:
-            with open(SETTINGS_PATH, "w", encoding="utf8") as fh:
-                json.dump(self.settings, fh, indent=1)
+            dirs.extend(find_save_dirs())
         except OSError:
             pass
+        if not dirs:
+            try:
+                d = default_save_dir()
+                if d:
+                    dirs.append(d)
+            except OSError:
+                pass
+        return dirs
+
+    def _startup_open(self, cli_folder: str | None, remembered: str | None):
+        if cli_folder:
+            if self.open_folder(cli_folder, interactive=False, remember=True):
+                return
+        if remembered and self.open_folder(remembered, interactive=False,
+                                             remember=True, persist_folder=False):
+            if cli_folder:
+                self.flash(f"命令行指定目录不可用：{cli_folder}，已打开记忆目录。", "warn")
+            return
+        seen = {os.path.normcase(os.path.abspath(p)) for p in (cli_folder, remembered) if p}
+        for cand in self._fallback_save_dirs():
+            resolved = _resolve_saved_dir(cand)
+            if not resolved:
+                continue
+            key = os.path.normcase(resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            if self.open_folder(resolved, interactive=False,
+                                remember=not bool(remembered),
+                                persist_if_unset=not bool(remembered)):
+                if cli_folder:
+                    self.flash(f"命令行指定目录不可用：{cli_folder}，已临时打开自动发现目录。", "warn")
+                elif remembered:
+                    self.flash("上次记忆目录暂无可用存档，已临时打开自动发现目录（原记忆位置已保留）。", "warn")
+                return
+        self._show_welcome(remembered=cli_folder or remembered)
+
+    # ------------------------------------------------------------ settings
+    @staticmethod
+    def _settings_rev(data: dict) -> int:
+        val = data.get("settings_rev")
+        return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+    @staticmethod
+    def _field_ts_map(data: dict) -> dict[str, int]:
+        raw = data.get("field_ts")
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: v for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0
+        }
+
+    def _stage_pending_settings(self, *, only_if_no_last_folder: bool, changes: dict) -> None:
+        pending = self.__dict__.get("_pending_settings")
+        if pending is None:
+            pending = {}
+            self._pending_settings = pending
+        op_ts = _next_op_ts()
+        if only_if_no_last_folder:
+            folder = _resolve_saved_dir(changes.get("last_folder"))
+            if folder and "last_folder" not in pending:
+                self._pending_auto_folder = (folder, op_ts)
+            return
+        for k, v in changes.items():
+            if k in ("last_folder", "last_dialog_dir"):
+                resolved = _resolve_saved_dir(v)
+                if resolved:
+                    pending[k] = (resolved, op_ts)
+                    if k == "last_folder":
+                        self._pending_auto_folder = None
+            else:
+                pending[k] = (v, op_ts)
+
+    def _load_settings_unlocked(self) -> dict:
+        candidates: list[tuple[int, float, dict]] = []
+        for path in dict.fromkeys((SETTINGS_PATH, CONFIG_SETTINGS_PATH)):
+            try:
+                with open(path, encoding="utf8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    candidates.append((self._settings_rev(loaded), os.path.getmtime(path), loaded))
+            except Exception:
+                pass
+        data: dict = {}
+        merged_fts: dict[str, int] = {}
+        # Apply older first so the newer settings file wins (using monotonic
+        # settings_rev first, falling back to mtime for legacy/equal revisions).
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _, _, loaded in candidates:
+            for k, v in loaded.items():
+                if k == "field_ts":
+                    continue
+                if v is not None or k not in data:
+                    data[k] = v
+            for fk, fts in self._field_ts_map(loaded).items():
+                merged_fts[fk] = max(merged_fts.get(fk, 0), fts)
+        if merged_fts:
+            data["field_ts"] = merged_fts
+        for key in ("last_folder", "last_dialog_dir"):
+            resolved = _resolve_saved_dir(data.get(key))
+            if resolved:
+                data[key] = resolved
+            else:
+                data.pop(key, None)
+        return data
+
+    def _load_settings(self) -> dict:
+        with _settings_lock(timeout=0.5):
+            return self._load_settings_unlocked()
+
+    def _save_settings(self, *, only_if_no_last_folder: bool = False,
+                       timeout: float = 1.5, closing: bool = False, **changes) -> bool:
+        self._stage_pending_settings(only_if_no_last_folder=only_if_no_last_folder,
+                                     changes=changes)
+        pending = self.__dict__.get("_pending_settings") or {}
+        pending_auto = self.__dict__.get("_pending_auto_folder")
+        wrote = False
+        with _settings_lock(timeout=timeout) as locked:
+            if not locked:
+                if not closing:
+                    self.flash("无法取得配置锁，已暂存配置变更，将在锁释放后补写。", "warn")
+                return False
+            disk = self._load_settings_unlocked()
+            if only_if_no_last_folder and not pending and disk.get("last_folder"):
+                self.settings = {**self.settings, **disk}
+                self._pending_auto_folder = None
+                self._remember_folder = False
+                return True
+            merged = dict(self.settings)
+            merged.update(disk)
+            field_ts = self._field_ts_map(merged)
+            defaults = {
+                "theme": self.theme_name(),
+                "mirror_route": bool(self.mirror.get()),
+                "show_enemies": bool(self.show_enemies.get()),
+            }
+            for k, v in defaults.items():
+                merged.setdefault(k, v)
+            auto_applied = False
+            if pending_auto and "last_folder" not in pending:
+                auto_folder, auto_ts = pending_auto
+                if not disk.get("last_folder"):
+                    merged["last_folder"] = auto_folder
+                    field_ts["last_folder"] = auto_ts
+                    if "last_dialog_dir" not in merged:
+                        merged["last_dialog_dir"] = auto_folder
+                        field_ts["last_dialog_dir"] = auto_ts
+                    auto_applied = True
+                else:
+                    self._remember_folder = False
+            applied_any = False
+            for k, (new_val, op_ts) in list(pending.items()):
+                if op_ts > field_ts.get(k, 0):
+                    merged[k] = new_val
+                    field_ts[k] = op_ts
+                    applied_any = True
+                else:
+                    pending.pop(k, None)
+            missing_files = not all(
+                os.path.exists(p) for p in dict.fromkeys((SETTINGS_PATH, CONFIG_SETTINGS_PATH))
+            )
+            if not applied_any and not auto_applied and not missing_files:
+                self.settings = {**self.settings, **disk}
+                pending.clear()
+                self._pending_auto_folder = None
+                return True
+            if field_ts:
+                merged["field_ts"] = field_ts
+            prev_rev = max(self._settings_rev(disk), self._settings_rev(self.settings))
+            merged["settings_rev"] = prev_rev + 1
+            for path in dict.fromkeys((SETTINGS_PATH, CONFIG_SETTINGS_PATH)):
+                try:
+                    _write_json_atomic(path, merged)
+                    wrote = True
+                except OSError:
+                    pass
+            if wrote:
+                self.settings = merged
+                pending.clear()
+                self._pending_auto_folder = None
+        if not wrote and not closing:
+            self.flash("无法写入设置文件，目录记忆可能无法持久化。", "warn")
+        return wrote
 
     def theme_name(self) -> str:
         return "light" if self.p is PALETTES["light"] else "dark"
@@ -998,7 +1329,7 @@ class App(AdvancedMixin, tk.Tk):
         self._img_cache = {k: v for k, v in self._img_cache.items() if k[0] != "dot"}
         self.apply_theme()
         self.theme_btn.configure(text="☀" if self.theme_name() == "dark" else "☾")
-        self._save_settings()
+        self._save_settings(theme=self.theme_name())
 
     def register_canvas(self, c):
         self._canvases.append(c)
@@ -1419,7 +1750,8 @@ class App(AdvancedMixin, tk.Tk):
         self.unit_search.bind("<Down>", lambda e: (self.unit_tree.focus_set(), "break")[1])
         ttk.Checkbutton(side, text='显示敌人和 NPC', style="Card.TCheckbutton",
                         variable=self.show_enemies,
-                        command=lambda: (self.refresh_units(), self._save_settings())
+                        command=lambda: (self.refresh_units(),
+                                         self._save_settings(show_enemies=bool(self.show_enemies.get())))
                         ).grid(row=2, column=0, sticky="w", pady=(0, 6))
         self.unit_tree = scrolled_tree(side, columns=("number", "costume", "lv"),
                                        show="tree headings", selectmode="browse")
@@ -2296,20 +2628,32 @@ class App(AdvancedMixin, tk.Tk):
         lbl.configure(text=msg, style=style)
 
     def _mirror_changed(self):
-        self._save_settings()
+        self._save_settings(mirror_route=bool(self.mirror.get()))
         self.flash("编辑现在会同时写入此线路的其他存档（绝不写入章节检查点）。"
                    if self.mirror.get() else "编辑现在只写入当前选中的槽位。")
 
-    def _show_welcome(self):
+    def _show_welcome(self, remembered: str | None = None):
         self.unit_name.configure(text='未打开存档文件夹')
         self.unit_sub.configure(text="请使用“打开…”（Ctrl+O），选择存档文件夹中的"
                                      "任意槽位文件（Auto、Chapter_*、Route_*）。")
-        self.flash("未自动找到 Eden 存档文件夹——请手动打开一个再开始。", "warn")
+        if remembered and os.path.isdir(remembered):
+            if self._slot_files(remembered):
+                self.flash(f"上次记忆的存档文件夹中暂无可读取的槽位：{remembered} ——请检查文件或重新打开。", "warn")
+            else:
+                self.flash(f"上次记忆的存档文件夹中暂无可用槽位：{remembered} ——请手动打开或检查目录。", "warn")
+        elif remembered:
+            self.flash(f"上次记忆的存档文件夹已不存在：{remembered} ——请点击“打开…”重新定位。", "warn")
+        else:
+            self.flash("未自动找到 Eden 存档文件夹——请手动打开一个再开始。", "warn")
 
     # ============================================================== files
     def _slot_files(self, folder: str) -> list[str]:
         out = []
-        for name in os.listdir(folder):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return out
+        for name in names:
             path = os.path.join(folder, name)
             if is_slot_name(name) and os.path.isfile(path):
                 try:
@@ -2324,26 +2668,52 @@ class App(AdvancedMixin, tk.Tk):
         """Cached SaveFile; re-read from disk when the game changed it (and we didn't)."""
         key = os.path.abspath(path)
         sv = self.files.get(key)
+        if sv is None and self.sv is not None and os.path.abspath(self.sv.path) == key:
+            sv = self.sv
+            self.files[key] = sv
+        if sv is not None and key in self.dirty:
+            return sv
         try:
             mtime = os.path.getmtime(key)
         except OSError:
             return sv
-        if sv is not None and (key in self.dirty or self.mtimes.get(key) == mtime):
+        if sv is not None and self.mtimes.get(key) == mtime:
             return sv
         try:
-            sv = SaveFile(key)
-        except Exception as exc:  # noqa: BLE001 — any unreadable slot is just skipped
-            self.files.pop(key, None)
+            fresh = SaveFile(key)
+        except Exception as exc:  # noqa: BLE001 — keep cached copy on read failure
             self.flash(f"无法读取 {os.path.basename(key)}：{exc}", "error")
             return None
-        self.files[key] = sv
+        self.files[key] = fresh
         self.mtimes[key] = mtime
-        return sv
+        return fresh
+
+    def _dialog_initial_dir(self) -> str:
+        cands = (
+            self.folder,
+            self.settings.get("last_folder"),
+            self.settings.get("last_dialog_dir"),
+        )
+        for cand in cands:
+            resolved = _resolve_saved_dir(cand)
+            if resolved and os.path.isdir(resolved):
+                return resolved
+        try:
+            auto_dir = _resolve_saved_dir(default_save_dir())
+            if auto_dir and os.path.isdir(auto_dir):
+                return auto_dir
+        except OSError:
+            pass
+        for cand in cands:
+            ancestor = _existing_dir_or_parent(cand)
+            if ancestor:
+                return ancestor
+        return os.path.expanduser("~")
 
     def open_dialog(self):
         if not self._confirm_discard("open another folder"):
             return
-        start = self.folder or default_save_dir() or os.path.expanduser("~")
+        start = self._dialog_initial_dir()
         # a directory picker, not a file picker: the slot files have no
         # extension, and the glob patterns Tk filetypes accept don't match
         # them in the macOS panel (every slot was greyed out), so there was
@@ -2352,38 +2722,91 @@ class App(AdvancedMixin, tk.Tk):
                                          title="选择存档文件夹")
         if not folder:
             return
+        folder = os.path.abspath(folder)
+        if not self._save_settings(last_dialog_dir=folder):
+            self.settings["last_dialog_dir"] = folder
         self.open_folder(folder)
 
-    def open_folder(self, folder: str, prefer: str | None = None):
-        slots = self._slot_files(folder)
+    def open_folder(self, folder: str, prefer: str | None = None, *,
+                    interactive: bool = True, remember: bool = True,
+                    persist_folder: bool | None = None,
+                    persist_if_unset: bool = False) -> bool:
+        folder = _resolve_saved_dir(folder) or os.path.abspath(folder)
+        slots = self._slot_files(folder) if os.path.isdir(folder) else []
         if not slots and prefer and os.path.isfile(prefer):
             slots = [prefer]
         if not slots:
-            messagebox.showerror(APP_NAME, f"文件夹中没有 Auto / Chapter_* / Route_* 槽位：\n{folder}")
-            return
+            if interactive:
+                messagebox.showerror(APP_NAME, f"文件夹中没有 Auto / Chapter_* / Route_* 槽位：\n{folder}")
+            return False
         self.config(cursor="watch")
         self.update_idletasks()
         try:
+            cand_paths = [os.path.abspath(p) for p in slots]
+            new_files: dict[str, SaveFile] = {}
+            new_mtimes: dict[str, float] = {}
+            errors: list[tuple[str, Exception]] = []
+            for pth in cand_paths:
+                try:
+                    mtime = os.path.getmtime(pth)
+                    new_files[pth] = SaveFile(pth)
+                    new_mtimes[pth] = mtime
+                except Exception as exc:  # noqa: BLE001 — any unreadable slot is skipped
+                    errors.append((os.path.basename(pth), exc))
+            if not new_files:
+                if interactive:
+                    detail = f"\n\n{errors[0][0]}：{errors[0][1]}" if errors else ""
+                    messagebox.showerror(APP_NAME, f"文件夹中没有可读取的存档槽位：\n{folder}{detail}")
+                return False
+            persist = remember if persist_folder is None else persist_folder
+            prev_state = (
+                self.folder,
+                self._remember_folder,
+                self.files,
+                self.mtimes,
+                set(self.dirty),
+                self.slot_paths,
+            )
             self.folder = folder
-            self.files.clear()
-            self.mtimes.clear()
+            self._remember_folder = remember
+            self.files = new_files
+            self.mtimes = new_mtimes
             self.dirty.clear()
-            self.slot_paths = [os.path.abspath(p) for p in slots]
-            for pth in self.slot_paths:
-                self._get(pth)
-            self._save_settings()
+            self.slot_paths = cand_paths
             target = os.path.abspath(prefer) if prefer else self._default_slot()
-            if target not in self.slot_paths:
+            if target not in self.files:
                 target = self._default_slot()
             self._populate_slot_box()
-            self.load(target)
+            if not self.load(target, use_cached=True):
+                (self.folder, self._remember_folder, self.files, self.mtimes,
+                 self.dirty, self.slot_paths) = prev_state
+                self._populate_slot_box()
+                if interactive:
+                    messagebox.showerror(APP_NAME, f"无法加载目标存档槽位：\n{target}")
+                return False
+            saved_ok = True
+            if persist:
+                saved_ok = self._save_settings(only_if_no_last_folder=persist_if_unset,
+                                               last_folder=folder, last_dialog_dir=folder)
+                if not saved_ok and not persist_if_unset:
+                    self.settings["last_dialog_dir"] = folder
+            if errors:
+                name, exc = errors[0]
+                msg = f"无法读取 {name}：{exc}（已打开 {os.path.basename(target)}）"
+                if not saved_ok:
+                    msg += "；配置暂未写入，将在锁释放后补写。"
+                self.flash(msg, "warn")
+            return True
         finally:
             self.config(cursor="")
 
     def _default_slot(self) -> str:
-        """Auto is the live save the game continues from; open it first."""
+        """Auto is the live save the game continues from; open the first readable slot."""
         for pth in self.slot_paths:
-            if os.path.basename(pth) == "Auto":
+            if os.path.basename(pth) == "Auto" and pth in self.files:
+                return pth
+        for pth in self.slot_paths:
+            if pth in self.files:
                 return pth
         return self.slot_paths[0]
 
@@ -2418,11 +2841,14 @@ class App(AdvancedMixin, tk.Tk):
             self._commit_form()
             self.load(self.slot_paths[i])
 
-    def load(self, path: str):
+    def load(self, path: str, *, use_cached: bool = False) -> bool:
         path = os.path.abspath(path)
-        sv = self._get(path)
+        sv = self.files.get(path) if use_cached else self._get(path)
         if sv is None:
-            return
+            if (getattr(self, "slot_box", None) and self.slot_box.winfo_exists()
+                    and self.sv is not None and self.sv.path in self.slot_paths):
+                self.slot_box.current(self.slot_paths.index(self.sv.path))
+            return False
         keep = self.uid
         self.sv = sv
         self.uid = None
@@ -2445,6 +2871,7 @@ class App(AdvancedMixin, tk.Tk):
         self.refresh_core_pages()
         self._update_dirty()
         self.flash(f"已打开 {os.path.basename(path)} —— {self._visible_units()} 个单位。")
+        return True
 
     def _flush_stale_page(self, page_key: str | None = None):
         key = page_key or self.pages.select()
@@ -2510,15 +2937,35 @@ class App(AdvancedMixin, tk.Tk):
                 return
             clean = [p for p in changed if p not in self.dirty]
             if clean:
+                reloaded: list[str] = []
+                failed_reload: list[tuple[str, Exception]] = []
                 for p in clean:
-                    self.files.pop(p, None)
-                    self._get(p)
+                    key = os.path.abspath(p)
+                    try:
+                        mtime = os.path.getmtime(key)
+                        fresh = SaveFile(key)
+                    except Exception as exc:  # noqa: BLE001 — keep cached copy if game is still writing
+                        failed_reload.append((os.path.basename(key), exc))
+                        continue
+                    self.files[key] = fresh
+                    self.mtimes[key] = mtime
+                    reloaded.append(key)
                 self._populate_slot_box()
-                if self.sv is not None and self.sv.path in clean:
+                if self.sv is not None and os.path.abspath(self.sv.path) in reloaded:
+                    old_shown, old_skill_rows = self._shown, self._skill_rows
                     self._shown, self._skill_rows = {}, []
-                    self.load(self.sv.path)
-                self.flash("已读取游戏新保存的存档："
-                           + ", ".join(os.path.basename(p) for p in clean), "ok")
+                    if not self.load(self.sv.path, use_cached=True):
+                        self._shown, self._skill_rows = old_shown, old_skill_rows
+                if failed_reload and not reloaded:
+                    name, exc = failed_reload[0]
+                    self.flash(f"暂无法重读 {name}（游戏可能正在写入）：{exc}，已保留当前缓存副本。", "warn")
+                elif failed_reload and reloaded:
+                    names_ok = ", ".join(os.path.basename(p) for p in reloaded)
+                    names_err = ", ".join(name for name, _ in failed_reload)
+                    self.flash(f"已读取 {names_ok}；{names_err} 暂无法重读（已保留当前缓存）。", "warn")
+                elif reloaded:
+                    self.flash("已读取游戏新保存的存档："
+                               + ", ".join(os.path.basename(p) for p in reloaded), "ok")
             if len(clean) < len(changed):
                 self.flash("游戏保存了你有未保存编辑的槽位。现在保存会覆盖游戏的进度；"
                            "请按“重新加载”，从游戏的存档重新开始。", "warn")
@@ -2546,9 +2993,13 @@ class App(AdvancedMixin, tk.Tk):
                 parent=self):
             return
         cur = self.sv.path if self.sv else None
+        old_shown, old_skill_rows = self._shown, self._skill_rows
         self._shown, self._skill_rows = {}, []    # don't write the form into fresh data
-        self.open_folder(self.folder, prefer=cur)
-        self.flash("已从磁盘重新读取全部槽位。", "ok")
+        if self.open_folder(self.folder, prefer=cur, remember=self._remember_folder,
+                            persist_folder=False):
+            self.flash("已从磁盘重新读取全部槽位。", "ok")
+        else:
+            self._shown, self._skill_rows = old_shown, old_skill_rows
 
     def save_all(self) -> bool:
         if not self.sv:
@@ -2595,6 +3046,7 @@ class App(AdvancedMixin, tk.Tk):
         for pth in sorted(self.dirty, key=os.path.basename):
             sv = self.files.get(pth)
             if not sv:
+                failed.append(f"{os.path.basename(pth)}: 内存中缺少该槽位的缓存副本，无法写入磁盘")
                 continue
             try:
                 plan = chapter_writes.get(pth)
@@ -2633,7 +3085,31 @@ class App(AdvancedMixin, tk.Tk):
         self._commit_form()
         if not self._confirm_discard("quit"):
             return
-        self._save_settings()
+        has_pending = bool(self.__dict__.get("_pending_settings")
+                           or self.__dict__.get("_pending_auto_folder"))
+        missing_files = not all(
+            os.path.exists(p) for p in dict.fromkeys((SETTINGS_PATH, CONFIG_SETTINGS_PATH))
+        )
+        if has_pending:
+            while not self._save_settings(timeout=0.5, closing=True):
+                ans = messagebox.askyesnocancel(
+                    APP_NAME,
+                    "当前无法保存配置（配置锁正被其他实例占用或配置目录不可写）。\n\n"
+                    "如果现在退出，本次新打开的存档目录记忆或界面设置将会丢失。\n\n"
+                    "是否重试保存配置？\n\n"
+                    "是 = 重试保存\n否 = 仍然退出（放弃本次目录记忆）\n取消 = 留在编辑器",
+                    icon="warning",
+                    parent=self,
+                )
+                if ans is True:
+                    continue
+                if ans is None:
+                    self.flash("已取消退出；等待配置锁释放后可再次尝试退出或保存设置。", "warn")
+                    return
+                self.flash("配置未能写入，本次退出未保存新的目录记忆。", "warn")
+                break
+        elif missing_files:
+            self._save_settings(timeout=0.5, closing=True)
         self.destroy()
 
     def _update_dirty(self):
@@ -4285,8 +4761,10 @@ def _install_scaling(root) -> float:
 def main():
     _dpi_aware()
     arg = sys.argv[1] if len(sys.argv) > 1 else None
-    if arg and os.path.isfile(arg):
-        arg = os.path.dirname(arg)
+    if arg:
+        arg = os.path.abspath(os.path.expanduser(arg))
+        if os.path.isfile(arg):
+            arg = os.path.dirname(arg)
     App(arg).mainloop()
 
 
