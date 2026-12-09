@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -275,6 +276,2014 @@ class GameDataBinTests(unittest.TestCase):
             self.assertIn("Tr005.txt", sess._dirty_terrains)
         finally:
             root.destroy()
+
+    def test_resolve_mod_layouts_romfs_and_g0_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # 1. Standard RomFS (case-insensitive)
+            rom_mod = t / "RomMod"
+            rom_gd = rom_mod / "RomFS" / "GameData"
+            rom_gd.mkdir(parents=True)
+            self.assertEqual(mp.resolve_mod_data_root(rom_mod), rom_mod / "RomFS")
+            self.assertEqual(mp.resolve_mod_gamedata_dir(rom_mod), rom_gd)
+            self.assertEqual(mp.resolve_mod_data_root(rom_gd), rom_mod / "RomFS")
+            self.assertEqual(mp.resolve_mod_gamedata_dir(rom_gd), rom_gd)
+
+            # 2. DLL mod with g0-data layout and mods/<single_mod> wrapper
+            pack = t / "PackRoot"
+            g0_mod = pack / "mods" / "MainMod"
+            g0_gd = g0_mod / "g0-data" / "GameData"
+            g0_gd.mkdir(parents=True)
+            (g0_mod / "exefs").mkdir()
+            (pack / "mods" / "_DisabledMod" / "romfs" / "GameData").mkdir(parents=True)
+
+            self.assertEqual(mp.resolve_mod_data_root(g0_mod), g0_mod / "g0-data")
+            self.assertEqual(mp.resolve_mod_gamedata_dir(g0_mod), g0_gd)
+            self.assertEqual(mp.resolve_mod_data_root(g0_mod / "g0-data"), g0_mod / "g0-data")
+            self.assertEqual(mp.resolve_mod_gamedata_dir(g0_gd), g0_gd)
+            # Single enabled mod inside mods/ is auto-resolved; disabled _DisabledMod is ignored
+            self.assertEqual(mp.resolve_mod_data_root(pack), g0_mod / "g0-data")
+            self.assertEqual(mp.resolve_mod_gamedata_dir(pack), g0_gd)
+
+            # Adding a second enabled mod makes pack ambiguous -> returns pack itself
+            (pack / "mods" / "SecondMod" / "romfs" / "GameData").mkdir(parents=True)
+            self.assertEqual(mp.resolve_mod_data_root(pack), pack)
+
+            # 3. Flat directory containing .bin files directly
+            flat = t / "FlatBins"
+            flat.mkdir()
+            (flat / "Person.bin").write_bytes(b"")
+            self.assertEqual(mp.resolve_mod_data_root(flat), flat)
+            self.assertEqual(mp.resolve_mod_gamedata_dir(flat), flat)
+
+            # 4. macOS metadata helper
+            self.assertTrue(mp.is_macos_metadata(".DS_Store"))
+            self.assertTrue(mp.is_macos_metadata("._Person.bin"))
+            self.assertFalse(mp.is_macos_metadata("Person.bin"))
+
+    def test_item_config_mymod_edit_clone_export_and_g0_sync(self):
+        import shutil
+        import item_config as ic
+
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Item.bin").is_file():
+            self.skipTest("myMod 我画猪猪-主Mod not present")
+        if not (GAMEDATA / "Item.bin").is_file():
+            self.skipTest("Vanilla GameData/Item.bin not present")
+
+        sess = ic.ItemConfigSession(ROOT, mymod_dir)
+        tbl = sess.items_table()
+        self.assertEqual(len(tbl.rows), 2908)
+        self.assertEqual(sess.item_name("IID_G0_FlameLance"), "炎枪")
+
+        # Verify status detection
+        dora_idx = next(i for i, r in enumerate(tbl.rows) if r.key == "IID_ドーラ△")
+        self.assertEqual(sess.row_status(dora_idx).origin_status, "mod_modified")
+        flame_idx = next(i for i, r in enumerate(tbl.rows) if r.key == "IID_G0_FlameLance")
+        self.assertEqual(sess.row_status(flame_idx).origin_status, "mod_added")
+
+        # Cross-reference check (now localized to CNzh!)
+        refs = sess.find_item_references("IID_G0_FlameLance")
+        self.assertTrue(any("旺达尔商会" in s for s in refs["shops"]))
+        self.assertEqual(sess.shop_group_label("帝都ダグシオン_武器屋"), "帝都鞑古席翁 · 武器店")
+        self.assertEqual(sess.skill_name("SID_騎兵有効"), "对骑兵有效")
+        damina = sess.describe_skill("SID_ダ・ミナの剣効果")
+        self.assertIsNotNone(damina)
+        self.assertIn("+10", damina["help"])
+
+        # Edit stats, skills, flags, and MSBT name
+        sess.update_item_row(
+            flame_idx,
+            {"威力": 18, "値段": 5500, "フラグ": "0x00000003", "装備スキル": "SID_G0_FireBreath"},
+            name_zh="烈焰魔枪",
+        )
+        self.assertEqual(tbl.rows[flame_idx].values["威力"], 18)
+        self.assertEqual(sess.item_name("IID_G0_FlameLance"), "烈焰魔枪")
+        self.assertTrue(sess.row_status(flame_idx).session_edited)
+
+        # Clone a new item
+        clone_idx = sess.clone_item_row(
+            flame_idx, "IID_G0_TestSuperLance",
+            new_name_label="MIID_G0_TestSuperLance", new_name_zh="测试神枪",
+        )
+        self.assertEqual(len(tbl.rows), 2909)
+        self.assertEqual(sess.item_name("IID_G0_TestSuperLance"), "测试神枪")
+
+        # Edit shop & lottery & value
+        shop_idx = sess.add_shop_row("帝都ダグシオン_武器屋", "IID_G0_TestSuperLance", price=7777, stock=3)
+        sess.update_shop_row("帝都ダグシオン_武器屋", shop_idx, {"割引率": 10})
+        lot_idx = sess.add_lottery_row("質素な武具箱", "IID_G0_TestSuperLance", weight=25, cond=["1部"])
+        sess.update_value_row(1, 120, 60)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1. Export standalone romfs + patch project
+            out_romfs = t / "out_romfs"
+            counts = sess.export_romfs(out_romfs)
+            self.assertEqual(counts["gamedata"], 3)
+            self.assertEqual(counts["msg"], 1)
+
+            rebuilt = gb.read_bin(out_romfs / "GameData" / "Item.bin")
+            self.assertEqual(len(rebuilt.table("アイテム").rows), 2909)
+            self.assertEqual(rebuilt.table("アイテム").rows[flame_idx].values["威力"], 18)
+            self.assertEqual(rebuilt.table("アイテム").rows[clone_idx].key, "IID_G0_TestSuperLance")
+            self.assertEqual(rebuilt.table("価値").rows[1].values["必要因果値"], 120)
+            rebuilt_msgs = msbt.read(str(out_romfs / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(rebuilt_msgs["MIID_G0_TestSuperLance"], "测试神枪")
+
+            out_proj = t / "proj"
+            manifest = sess.export_project(out_proj)
+            self.assertEqual(manifest["gamedata_patches"], ["Item.bin", "Legion.bin", "Skill.bin"])
+            self.assertEqual(manifest["msg_patches"], ["CNzh/Item.msbt.zst"])
+
+            # 2. Save back into a temporary copy of myMod g0-data and verify .plan + resources.bin sync
+            copy_mod = t / "我画猪猪-主Mod"
+            for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/Msg/CNzh/Item.msbt.zst", "g0-data/Msg/CNzh/Item.msbt.zst.plan",
+                        "g0-data/resources.bin", "resource-manifest.json"):
+                dst = copy_mod / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+            shutil.copytree(mymod_dir / "src", copy_mod / "src")
+
+            save_res = sess.save_to_mod_dir(copy_mod / "g0-data")
+            self.assertTrue(save_res["g0_synced"])
+            self.assertTrue((copy_mod / "g0-data" / "GameData" / "Item.bin.bak").is_file())
+            saved_sha = ic._sha256_bytes((copy_mod / "g0-data" / "GameData" / "Item.bin").read_bytes()).hex()
+            saved_manifest = json.loads((copy_mod / "resource-manifest.json").read_text(encoding="utf-8"))
+            item_ent = next(f for f in saved_manifest["files"] if f["path"] == "GameData/Item.bin")
+            self.assertEqual(item_ent["source_sha256"], saved_sha)
+            # Ensure Item.bin.plan starts with G0TP and is readable
+            self.assertTrue((copy_mod / "g0-data" / "GameData" / "Item.bin.plan").read_bytes().startswith(b"G0TP\x03\x00\x00\x00"))
+            self.assertEqual(lot_idx >= 0, True)
+
+        # Verify refined classification & cross-file linked entity lookup (Legion / Skill / Person / Lottery)
+        self.assertEqual(ic.classify_item("IID_G0_Legion_LID_ダグザ戦士隊", 14, 25), ("军团契约", "军团契约"))
+        self.assertEqual(ic.classify_item("IID_G0_TH_Book_Sword_Prowess_Lv1", 14, 16), ("特技书/魔导书/档案", "特技书"))
+        self.assertEqual(ic.classify_item("IID_G0_MagicBook_A4B6895F084E35BD", 14, 16), ("特技书/魔导书/档案", "魔导书"))
+        self.assertEqual(ic.classify_item("IID_G0_Mount_Horse", 14, 25), ("坐骑契约", "坐骑契约"))
+        self.assertEqual(ic.classify_item("IID_G0_Recruit_Dag", 14, 25), ("招募/遣散契约", "招募契约"))
+
+        leg_item = sess.find_item_row("IID_G0_Legion_LID_G0_TH_Church_of_Seiros_Soldiers")
+        self.assertIsNotNone(leg_item)
+        leg_info = sess.linked_entity_info(leg_item)
+        self.assertEqual(leg_info["kind"], "legion")
+        self.assertEqual(leg_info["legion"]["gambit"]["sid"], "SID_G0_TH_Gambit_Disturbance")
+        self.assertEqual(leg_info["legion"]["row"].values["守備"], 1)
+
+        # Edit linked Legion.bin row directly
+        sess.update_legion_row("LID_G0_TH_Church_of_Seiros_Soldiers", {"守備": 3, "人数": 8})
+        self.assertTrue(sess._legion_dirty)
+
+        box_info = sess.linked_entity_info(sess.find_item_row("IID_G0_WeaponBox_0"))
+        self.assertGreater(len(box_info["lottery"]), 0)
+
+        # Verify crest-gated weapon analysis & Skill.bin editing (e.g. 天帝之剑)
+        creator = sess.find_item_row("IID_G0_TH_Weapon_Sword_of_the_Creator")
+        self.assertIsNotNone(creator)
+        canalysis = sess.crest_weapon_analysis(creator)
+        self.assertTrue(canalysis["has_resonance"])
+        self.assertEqual(canalysis["gates"], ["SID_G0_TH_WeaponGate_62"])
+        self.assertEqual(canalysis["art_desc"]["crest_info"], ("SID_G0_TH_Crest_Flames", "炎之纹章"))
+        self.assertEqual(canalysis["target_crest_sid"], "SID_G0_TH_Crest_Flames")
+        self.assertIsNotNone(canalysis["creator_range_row"])
+
+        # Unlock art crest condition & CreatorRange in Skill.bin
+        sess.update_skill_row("SID_G0_TH_Art_Ruptured_Heaven", {"引数１": 0, "比較": 0, "物攻": 12})
+        sess.set_creator_range_unlocked(True)
+        self.assertTrue(sess._skill_dirty)
+
+        # Save back into a temporary copy of myMod g0-data and verify .plan + resources.bin sync
+        with tempfile.TemporaryDirectory() as tmp2:
+            t2 = Path(tmp2)
+            copy_mod = t2 / "我画猪猪-主Mod"
+            for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/GameData/Legion.bin", "g0-data/GameData/Legion.bin.plan",
+                        "g0-data/GameData/Skill.bin", "g0-data/GameData/Skill.bin.plan",
+                        "g0-data/Msg/CNzh/Item.msbt.zst", "g0-data/Msg/CNzh/Item.msbt.zst.plan",
+                        "g0-data/resources.bin", "resource-manifest.json"):
+                dst = copy_mod / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+            shutil.copytree(mymod_dir / "src", copy_mod / "src")
+
+            save_res2 = sess.save_to_mod_dir(copy_mod / "g0-data")
+            self.assertTrue(save_res2["g0_synced"])
+            self.assertTrue(any("Legion.bin" in f for f in save_res2["files"]))
+            self.assertTrue(any("Skill.bin" in f for f in save_res2["files"]))
+            rebuilt_legion = gb.read_bin(copy_mod / "g0-data" / "GameData" / "Legion.bin")
+            lrow = next(r for r in rebuilt_legion.table("軍団兵").rows if r.key == "LID_G0_TH_Church_of_Seiros_Soldiers")
+            self.assertEqual(lrow.values["守備"], 3)
+            self.assertEqual(lrow.values["人数"], 8)
+            rebuilt_skill = gb.read_bin(copy_mod / "g0-data" / "GameData" / "Skill.bin")
+            arow = next(r for r in rebuilt_skill.table("スキル").rows if r.key == "SID_G0_TH_Art_Ruptured_Heaven")
+            self.assertEqual(arow.values["引数１"], 0)
+            self.assertEqual(arow.values["物攻"], 12)
+            crow = next(r for r in rebuilt_skill.table("スキル").rows if r.key == "SID_G0_TH_WeaponEffect_CreatorRange")
+            self.assertEqual(crow.values["引数１"], 0)
+
+    def test_item_config_gui_smoke(self):
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Item.bin").is_file():
+            self.skipTest("myMod 我画猪猪-主Mod not present")
+        import tkinter as tk
+        from item_config_ui import ItemConfigEditorFrame
+        from mod_viewer import PALETTE
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+        try:
+            frame = ItemConfigEditorFrame(root, PALETTE, lambda _s: None)
+            frame.pack(fill="both", expand=True)
+            frame.load_session(ROOT, mymod_dir)
+            root.update_idletasks()
+            self.assertIsNotNone(frame.session)
+
+            # Filter for flame lance (with and without hide_derived) and select it
+            frame._item_q.set("IID_G0_FlameLance")
+            root.update_idletasks()
+            self.assertGreaterEqual(len(frame.item_tree.get_children()), 1)
+            frame._hide_derived.set(True)
+            frame._refresh_item_list()
+            children = frame.item_tree.get_children()
+            self.assertEqual(len(children), 1)
+            frame.item_tree.selection_set(children[0])
+            frame._on_item_select()
+            self.assertEqual(frame._name_zh_var.get(), "炎枪")
+
+            # Modify price and commit
+            frame.i_vars["値段"].set("4500")
+            frame._apply_item_edit()
+            self.assertEqual(frame.session.items_table().rows[frame._cur_item_idx].values["値段"], 4500)
+
+            # Select a Legion voucher item and verify linked Legion.bin editor populates & commits
+            frame._item_cat.set("军团契约")
+            frame._item_q.set("LID_G0_TH_Church_of_Seiros_Soldiers")
+            root.update_idletasks()
+            lkids = frame.item_tree.get_children()
+            self.assertEqual(len(lkids), 1)
+            frame.item_tree.selection_set(lkids[0])
+            frame._on_item_select()
+            self.assertEqual(frame._cur_legion_lid, "LID_G0_TH_Church_of_Seiros_Soldiers")
+            self.assertEqual(frame._legion_vars["人数"].get(), "6")
+            frame._legion_vars["守備"].set("4")
+            frame._apply_legion_edit()
+            self.assertEqual(
+                frame.session.find_legion_row("LID_G0_TH_Church_of_Seiros_Soldiers").values["守備"], 4
+            )
+
+            # Select Sword of the Creator and test crest-gate & Skill.bin UI editing
+            frame._item_cat.set("剑")
+            frame._item_q.set("IID_G0_TH_Weapon_Sword_of_the_Creator")
+            root.update_idletasks()
+            ckids = frame.item_tree.get_children()
+            self.assertEqual(len(ckids), 1)
+            frame.item_tree.selection_set(ckids[0])
+            frame._on_item_select()
+            self.assertEqual(frame._cur_art_sid, "SID_G0_TH_Art_Ruptured_Heaven")
+            self.assertIn("2051", frame._art_vars["引数１"].get())
+            frame._unlock_art_crest()
+            self.assertIn("0", frame._art_vars["引数１"].get())
+            frame._toggle_creator_range()
+            self.assertEqual(
+                frame.session.find_editable_skill_row("SID_G0_TH_WeaponEffect_CreatorRange").values["引数１"], 0
+            )
+        finally:
+            root.destroy()
+
+    def test_p1_p2_save_security_atomicity_export_validation_and_msbt_status(self):
+        import shutil
+        import sys
+        from unittest import mock
+        import zstandard
+        import g0_plan
+        import item_config as ic
+
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Item.bin").is_file():
+            self.skipTest("myMod 我画猪猪-主Mod not present")
+        if not (GAMEDATA / "Item.bin").is_file() or not (CNZH / "Item.msbt.zst").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        # P2.3: Baseline Legion.bin / Skill.bin diffs in myMod must export without session dirty flags
+        sess_ro = ic.ItemConfigSession(ROOT, mymod_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            rom_all = t / "rom_all"
+            proj_all = t / "proj_all"
+            cnt_all = sess_ro.export_romfs(rom_all)
+            self.assertEqual(cnt_all["gamedata"], 3)  # Item.bin, Legion.bin, Skill.bin
+            self.assertTrue((rom_all / "GameData" / "Legion.bin").is_file())
+            self.assertTrue((rom_all / "GameData" / "Skill.bin").is_file())
+            man_all = sess_ro.export_project(proj_all)
+            self.assertIn("Legion.bin", man_all["gamedata_patches"])
+            self.assertIn("Skill.bin", man_all["gamedata_patches"])
+
+        # P1.1 & P1.2: G0 save ignores mod/src/ code, generates .plan even without src/, verifies merged result,
+        # and rolls back cleanly on truncated resources.bin without corrupting Item.bin
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            van_copy = t / "van"
+            (van_copy / "GameData").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", van_copy / "GameData" / "Item.bin")
+
+            mod_no_src = t / "mod_no_src"
+            for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/resources.bin", "resource-manifest.json"):
+                dst = mod_no_src / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+
+            # Also test poison src/ module (P1.1) -> must NOT execute or alter sys.path
+            poison_dir = mod_no_src / "src" / "recomp_port" / "native_dll"
+            poison_dir.mkdir(parents=True)
+            sentinel = t / "pwned.txt"
+            (poison_dir / "table_merge.py").write_text(
+                f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned', encoding='utf-8')\n"
+                "raise RuntimeError('should never import mod src')\n",
+                encoding="utf-8",
+            )
+
+            s_g0 = ic.ItemConfigSession(ROOT, mod_no_src)
+            wood_idx = next(i for i, r in enumerate(s_g0.items_table().rows) if r.key == "IID_木製の剣")
+            orig_power = s_g0.items_table().rows[wood_idx].values["威力"]
+            new_power = 3 if orig_power != 3 else 4
+            s_g0.update_item_row(wood_idx, {"威力": new_power})
+            sys_path_before = list(sys.path)
+            save_res = s_g0.save_to_mod_dir()
+            self.assertTrue(save_res["g0_synced"])
+            self.assertFalse(sentinel.exists())
+            self.assertEqual(sys.path, sys_path_before)
+
+            # Verify saved Item.bin.plan actually merges wooden sword power == new_power onto vanilla
+            van_bytes = (GAMEDATA / "Item.bin").read_bytes()
+            saved_bytes = (mod_no_src / "g0-data" / "GameData" / "Item.bin").read_bytes()
+            expected_plan = g0_plan.encode_table_plan(g0_plan.plan_table(van_bytes, saved_bytes))
+            self.assertEqual((mod_no_src / "g0-data" / "GameData" / "Item.bin.plan").read_bytes(), expected_plan)
+            merged_bytes, merge_info = g0_plan.merge_table(
+                van_bytes, saved_bytes, g0_plan.plan_table(van_bytes, saved_bytes)
+            )
+            self.assertEqual(merge_info["conflicts"], [])
+            merged_bf = gb.read_bin(merged_bytes)
+            m_wood = next(r for r in merged_bf.table("アイテム").rows if r.key == "IID_木製の剣")
+            self.assertEqual(m_wood.values["威力"], new_power)
+
+            # Truncated resources.bin must fail BEFORE touching Item.bin
+            mod_bad = t / "mod_bad"
+            for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/resources.bin", "resource-manifest.json"):
+                dst = mod_bad / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+            orig_item_sha = ic._sha256_bytes((mod_bad / "g0-data" / "GameData" / "Item.bin").read_bytes())
+            res_p = mod_bad / "g0-data" / "resources.bin"
+            res_p.write_bytes(res_p.read_bytes()[:40])
+            s_bad = ic.ItemConfigSession(ROOT, mod_bad)
+            s_bad.update_item_row(wood_idx, {"威力": 9})
+            with self.assertRaises(ValueError):
+                s_bad.save_to_mod_dir()
+            self.assertEqual(
+                ic._sha256_bytes((mod_bad / "g0-data" / "GameData" / "Item.bin").read_bytes()),
+                orig_item_sha,
+            )
+            self.assertFalse((mod_bad / "g0-data" / "GameData" / "Item.bin.bak").exists())
+
+            # P1.3: Vanilla target must be rejected for save_to_mod_dir, export_romfs, and export_project
+            (van_copy / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(CNZH / "Item.msbt.zst", van_copy / "Msg" / "CNzh" / "Item.msbt.zst")
+            van_item_sha = ic._sha256_bytes((van_copy / "GameData" / "Item.bin").read_bytes())
+            s_van_target = ic.ItemConfigSession(van_copy, van_copy)
+            s_van_target.update_item_row(0, {"威力": 99})
+            with self.assertRaises(ValueError):
+                s_van_target.save_to_mod_dir()
+            with self.assertRaises(ValueError):
+                s_van_target.save_to_mod_dir(van_copy / "GameData")
+            with self.assertRaises(ValueError):
+                s_van_target.export_romfs(van_copy)
+            with self.assertRaises(ValueError):
+                s_van_target.export_project(van_copy)
+            self.assertEqual(ic._sha256_bytes((van_copy / "GameData" / "Item.bin").read_bytes()), van_item_sha)
+
+            # P2.1 + P2.2 + P2.5 + P2.6 on clean vanilla baseline + synthetic mod
+            synth_van = t / "synth_van"
+            (synth_van / "GameData").mkdir(parents=True)
+            (synth_van / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", synth_van / "GameData" / "Item.bin")
+            shutil.copy2(CNZH / "Item.msbt.zst", synth_van / "Msg" / "CNzh" / "Item.msbt.zst")
+
+            # Prepare MSBT-only modified mod (Iron Sword Chinese name changed) for P2.6
+            msbt_only_mod = t / "msbt_only_mod"
+            (msbt_only_mod / "GameData").mkdir(parents=True)
+            (msbt_only_mod / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", msbt_only_mod / "GameData" / "Item.bin")
+            mdoc = msbt.load_doc(str(CNZH / "Item.msbt.zst"))
+            mdoc.set_text("MIID_IronSword", "精钢测试剑{0}")
+            msbt.save_doc(mdoc, str(msbt_only_mod / "Msg" / "CNzh" / "Item.msbt.zst"))
+
+            s_msbt = ic.ItemConfigSession(synth_van, msbt_only_mod)
+            iron_sword_idx = next(i for i, r in enumerate(s_msbt.items_table().rows) if r.key == "IID_鉄の剣")
+            st_iron = s_msbt.row_status(iron_sword_idx)
+            self.assertEqual(st_iron.origin_status, "mod_modified")
+            self.assertEqual(st_iron.zh_name, "精钢测试剑{0}")
+
+            import contextlib
+            import io
+            cli_buf = io.StringIO()
+            with contextlib.redirect_stdout(cli_buf):
+                rc_cli = mod_tool.main(["item-list", str(synth_van), "--mod", str(msbt_only_mod), "--only-mod"])
+            self.assertEqual(rc_cli, 0)
+            self.assertIn("IID_鉄の剣", cli_buf.getvalue())
+
+            # P2.5: Failed shop validation must not mutate price or item_dirty
+            shop_grp = s_msbt.shops_table().groups[0]
+            orig_shop_vals = copy.deepcopy(shop_grp.rows[0].values)
+            self.assertFalse(s_msbt._item_dirty)
+            with self.assertRaises(ValueError):
+                s_msbt.update_shop_row(
+                    shop_grp.name,
+                    0,
+                    {"値段": 9999, "交換対象": "IID_鉄の剣, IID_鋼の剣", "交換個数": "1"},
+                )
+            self.assertEqual(shop_grp.rows[0].values, orig_shop_vals)
+            self.assertFalse(s_msbt._item_dirty)
+
+            # P2.1: Re-exporting after revert must remove stale Item.bin.patch.json
+            s_reexp = ic.ItemConfigSession(synth_van)
+            w_idx = next(i for i, r in enumerate(s_reexp.items_table().rows) if r.key == "IID_木製の剣")
+            orig_w_pow = s_reexp.items_table().rows[w_idx].values["威力"]
+            s_reexp.update_item_row(w_idx, {"威力": orig_w_pow + 5})
+            reexp_proj = t / "reexp_proj"
+            reexp_rom = t / "reexp_rom"
+            man1 = s_reexp.export_project(reexp_proj)
+            self.assertEqual(man1["gamedata_patches"], ["Item.bin"])
+            self.assertTrue((reexp_proj / "patches" / "gamedata" / "Item.bin.patch.json").is_file())
+            s_reexp.revert_item_row(w_idx)
+            man2 = s_reexp.export_project(reexp_proj)
+            self.assertEqual(man2["gamedata_patches"], [])
+            self.assertFalse((reexp_proj / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+            mp.build_mod(synth_van, reexp_proj, reexp_rom)
+            self.assertFalse((reexp_rom / "GameData" / "Item.bin").exists())
+
+            # P2.2: Help template {0} -> {1} (alone and with trailing text) roundtrips through export_project -> build_mod
+            wood2_idx = next(i for i, r in enumerate(s_reexp.items_table().rows) if r.key == "IID_木製の剣＋６")
+            wood2_h_lbl = str(s_reexp.items_table().rows[wood2_idx].values["ヘルプ"])
+            van_tmpl = s_reexp.msg_text(wood2_h_lbl)
+            self.assertIn("{0}", van_tmpl)
+            only_arg_tmpl = van_tmpl.replace("{0}", "{1}")
+            s_reexp.set_msg_text(wood2_h_lbl, only_arg_tmpl)
+            arg_proj = t / "arg_proj"
+            arg_rom = t / "arg_rom"
+            arg_man = s_reexp.export_project(arg_proj)
+            self.assertIn("CNzh/Item.msbt.zst", arg_man["msg_patches"])
+            mp.build_mod(synth_van, arg_proj, arg_rom)
+            rebuilt_doc = msbt.load_doc(str(arg_rom / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(ic._decode_arg_text(rebuilt_doc, wood2_h_lbl), only_arg_tmpl)
+            self.assertIn(b"\x0e\x01\x00\x01\x00\x00\x00", rebuilt_doc.txt_entries[rebuilt_doc.labels[wood2_h_lbl]])
+
+            # Also verify combined text + argument edit does not truncate at placeholder
+            full_tmpl = van_tmpl.replace("{0}", "{1}") + "（参数保留测试）"
+            s_reexp.set_msg_text(wood2_h_lbl, full_tmpl)
+            s_reexp.export_project(arg_proj)
+            mp.build_mod(synth_van, arg_proj, arg_rom)
+            rebuilt_doc2 = msbt.load_doc(str(arg_rom / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(ic._decode_arg_text(rebuilt_doc2, wood2_h_lbl), full_tmpl)
+
+        # P2.4: Reload / directory-switch prompt preserves unsaved changes if user declines
+        import tkinter as tk
+        from mod_viewer import ModViewerApp
+        try:
+            app = ModViewerApp(vanilla_dir=ROOT, mod_dir=mymod_dir, initial_mode="item_edit")
+        except tk.TclError:
+            # Skip GUI confirmation subcheck only if Tk display is unavailable
+            return
+        app.withdraw()
+        try:
+            ed = app._item_editor
+            self.assertIsNotNone(ed)
+            w_idx = next(i for i, r in enumerate(ed.session.items_table().rows) if r.key == "IID_木製の剣")
+            ed.session.update_item_row(w_idx, {"威力": 77})
+            self.assertTrue(ed.has_unsaved_changes())
+            with mock.patch("mod_viewer.messagebox.askyesno", return_value=False) as ask_mock:
+                app._reload()
+                ask_mock.assert_called_once()
+            self.assertEqual(ed.session.items_table().rows[w_idx].values["威力"], 77)
+            with mock.patch("mod_viewer.messagebox.askyesno", return_value=False) as ask_mock2:
+                self.assertFalse(app.set_mod_dir(mymod_dir))
+                ask_mock2.assert_called_once()
+            self.assertEqual(ed.session.items_table().rows[w_idx].values["威力"], 77)
+            with mock.patch("mod_viewer.messagebox.askyesno", return_value=True) as ask_mock3:
+                app._reload()
+                ask_mock3.assert_called_once()
+            self.assertNotEqual(ed.session.items_table().rows[w_idx].values["威力"], 77)
+        finally:
+            app.destroy()
+
+    def test_round2_p1_p2_case_identity_preserve_existing_base_hash_rollback_and_msbt(self):
+        import os
+        import shutil
+        from unittest import mock
+        import item_config as ic
+
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Item.bin").is_file():
+            self.skipTest("myMod 我画猪猪-主Mod not present")
+        if not (GAMEDATA / "Item.bin").is_file() or not (CNZH / "Person.msbt.zst").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-2 P1.1: Case-variant path to vanilla baseline must be blocked via fs identity
+            van_upper = t / "Vanilla"
+            (van_upper / "GameData").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", van_upper / "GameData" / "Item.bin")
+            van_lower = t / "vanilla"
+            van_item_sha = ic._sha256_bytes((van_upper / "GameData" / "Item.bin").read_bytes())
+            if van_lower.exists() and os.path.samefile(van_upper, van_lower):
+                s_case = ic.ItemConfigSession(van_upper, van_lower)
+                s_case.update_item_row(0, {"威力": 88})
+                with self.assertRaises(ValueError):
+                    s_case.save_to_mod_dir()
+                with self.assertRaises(ValueError):
+                    s_case.save_to_mod_dir(van_lower / "gamedata")
+                with self.assertRaises(ValueError):
+                    s_case.export_romfs(van_lower)
+                with self.assertRaises(ValueError):
+                    s_case.export_project(van_lower)
+                self.assertEqual(
+                    ic._sha256_bytes((van_upper / "GameData" / "Item.bin").read_bytes()),
+                    van_item_sha,
+                )
+
+            # Round-2 P1.2: First export from vanilla session into existing romfs must NOT delete pre-existing files
+            existing_rom = t / "existing_romfs"
+            (existing_rom / "GameData").mkdir(parents=True)
+            (existing_rom / "Msg" / "CNzh").mkdir(parents=True)
+            (existing_rom / "GameData" / "Legion.bin").write_bytes(b"PREEXISTING_LEGION")
+            (existing_rom / "GameData" / "Skill.bin").write_bytes(b"PREEXISTING_SKILL")
+            (existing_rom / "Msg" / "CNzh" / "Item.msbt.zst").write_bytes(b"PREEXISTING_MSG")
+
+            s_van = ic.ItemConfigSession(ROOT)
+            s_van.export_romfs(existing_rom)
+            self.assertEqual((existing_rom / "GameData" / "Legion.bin").read_bytes(), b"PREEXISTING_LEGION")
+            self.assertEqual((existing_rom / "GameData" / "Skill.bin").read_bytes(), b"PREEXISTING_SKILL")
+            self.assertEqual((existing_rom / "Msg" / "CNzh" / "Item.msbt.zst").read_bytes(), b"PREEXISTING_MSG")
+
+            # Meanwhile, a file exported BY THIS SESSION and then reverted IS cleaned up on re-export
+            own_rom = t / "own_romfs"
+            leg_row = s_van.cur_legion_bf.table("軍団兵").rows[0]
+            orig_leg_hp = leg_row.values["HP"]
+            s_van.update_legion_row(leg_row.key, {"HP": orig_leg_hp + 5})
+            s_van.export_romfs(own_rom)
+            self.assertTrue((own_rom / "GameData" / "Legion.bin").is_file())
+            s_van.update_legion_row(leg_row.key, {"HP": orig_leg_hp})
+            s_van.export_romfs(own_rom)
+            self.assertFalse((own_rom / "GameData" / "Legion.bin").exists())
+
+            # Round-2 P2.1: Mismatched G0 vanilla baseline hash must be rejected before touching mod files
+            wrong_van = t / "wrong_van"
+            (wrong_van / "GameData").mkdir(parents=True)
+            wrong_bf = gb.read_bin(GAMEDATA / "Item.bin")
+            w_row = next(r for r in wrong_bf.table("アイテム").rows if r.key == "IID_木製の剣")
+            w_row.values["威力"] = 7
+            (wrong_van / "GameData" / "Item.bin").write_bytes(gb.write_bin(wrong_bf))
+
+            g0_copy = t / "g0_wrong_base"
+            for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/resources.bin", "resource-manifest.json"):
+                dst = g0_copy / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+            orig_mod_item_sha = ic._sha256_bytes((g0_copy / "g0-data" / "GameData" / "Item.bin").read_bytes())
+            orig_mod_plan_sha = ic._sha256_bytes((g0_copy / "g0-data" / "GameData" / "Item.bin.plan").read_bytes())
+
+            s_wrong = ic.ItemConfigSession(wrong_van, g0_copy)
+            w_idx = next(i for i, r in enumerate(s_wrong.items_table().rows) if r.key == "IID_木製の剣")
+            s_wrong.update_item_row(w_idx, {"威力": 7})
+            with self.assertRaises(ValueError) as ctx:
+                s_wrong.save_to_mod_dir()
+            self.assertIn("resources.bin", str(ctx.exception))
+            self.assertEqual(
+                ic._sha256_bytes((g0_copy / "g0-data" / "GameData" / "Item.bin").read_bytes()),
+                orig_mod_item_sha,
+            )
+            self.assertEqual(
+                ic._sha256_bytes((g0_copy / "g0-data" / "GameData" / "Item.bin.plan").read_bytes()),
+                orig_mod_plan_sha,
+            )
+
+            # Round-2 P2.2: Mid-write failure rollback must remove newly created files & leave no .tmp/.bak behind
+            fresh_target = t / "fresh_romfs_target"
+            fresh_target.mkdir()
+            s_rb = ic.ItemConfigSession(ROOT)
+            w_idx2 = next(i for i, r in enumerate(s_rb.items_table().rows) if r.key == "IID_木製の剣")
+            s_rb.update_item_row(w_idx2, {"威力": 5})
+            skill_row = s_rb.cur_skill_bf.table("スキル").rows[0]
+            s_rb.update_skill_row(skill_row.key, {"物攻": int(skill_row.values.get("物攻", 0)) + 1})
+
+            real_replace = os.replace
+            call_count = {"n": 0}
+
+            def flaky_replace(src, dst):
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    raise OSError("simulated failure on second file")
+                return real_replace(src, dst)
+
+            with mock.patch("item_config.os.replace", side_effect=flaky_replace):
+                with self.assertRaises(OSError):
+                    s_rb.save_to_mod_dir(fresh_target)
+            self.assertFalse((fresh_target / "GameData" / "Item.bin").exists())
+            self.assertFalse((fresh_target / "GameData" / "Skill.bin").exists())
+            self.assertEqual(list(fresh_target.rglob("*.tmp-*")), [])
+            self.assertEqual(list(fresh_target.rglob("*.bak*")), [])
+
+            # Round-2 P2.3: Exporting into an existing patch project preserves unrelated manifest entries & files
+            existing_proj = t / "existing_proj"
+            (existing_proj / "patches" / "gamedata").mkdir(parents=True)
+            (existing_proj / "patches" / "gamedata" / "Skill.bin.patch.json").write_text('{"keep": true}', encoding="utf-8")
+            (existing_proj / "mod.json").write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "name": "existing-map-mod",
+                        "gamedata_patches": ["Dispos/SC11_07.bin", "Skill.bin"],
+                        "terrain_patches": ["Tr005.txt"],
+                        "msg_patches": ["CNzh/Person.msbt.zst"],
+                        "asset_files_count": 4,
+                        "custom_meta": "keep",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            s_merge_proj = ic.ItemConfigSession(ROOT)
+            w_idx3 = next(i for i, r in enumerate(s_merge_proj.items_table().rows) if r.key == "IID_木製の剣")
+            s_merge_proj.update_item_row(w_idx3, {"威力": 6})
+            merged_man = s_merge_proj.export_project(existing_proj)
+            self.assertEqual(merged_man["name"], "existing-map-mod")
+            self.assertEqual(merged_man["terrain_patches"], ["Tr005.txt"])
+            self.assertEqual(merged_man["asset_files_count"], 4)
+            self.assertEqual(merged_man["custom_meta"], "keep")
+            self.assertEqual(merged_man["gamedata_patches"], ["Dispos/SC11_07.bin", "Skill.bin", "Item.bin"])
+            self.assertEqual(merged_man["msg_patches"], ["CNzh/Person.msbt.zst"])
+            self.assertEqual(
+                (existing_proj / "patches" / "gamedata" / "Skill.bin.patch.json").read_text(encoding="utf-8"),
+                '{"keep": true}',
+            )
+
+            # Round-2 P2.4: Generic MSBT patches keep literal `{0}` without control-tag encoding
+            gen_proj = t / "gen_msbt_proj"
+            gen_rom = t / "gen_msbt_rom"
+            p_patch = gen_proj / "patches" / "msg" / "CNzh" / "Person.msbt.zst.json"
+            p_patch.parent.mkdir(parents=True)
+            p_patch.write_text(
+                json.dumps({"added": {"MPID_LiteralBrace": "测试角色{0}后缀"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            mp.build_mod(ROOT, gen_proj, gen_rom)
+            rebuilt_person = msbt.read(str(gen_rom / "Msg" / "CNzh" / "Person.msbt.zst"))
+            self.assertEqual(rebuilt_person["MPID_LiteralBrace"], "测试角色{0}后缀")
+            p_doc = msbt.load_doc(str(gen_rom / "Msg" / "CNzh" / "Person.msbt.zst"))
+            self.assertNotIn(b"\x0e", p_doc.txt_entries[p_doc.labels["MPID_LiteralBrace"]])
+
+    def test_round3_p1_p2_p3_concurrent_hash_hardlink_restart_paths_manifest_and_backup(self):
+        import os
+        import shutil
+        import struct
+        from unittest import mock
+        import item_config as ic
+
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Item.bin").is_file():
+            self.skipTest("myMod 我画猪猪-主Mod not present")
+        if not (GAMEDATA / "Item.bin").is_file() or not (GAMEDATA / "Skill.bin").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-3 P1.1: Session A reverting & re-exporting must NOT delete Session B's newer patch or RomFS file
+            proj_ab = t / "proj_ab"
+            rom_a_base = t / "rom_a_base"
+            sess_a = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_木製の剣")
+            sess_a.update_item_row(w_idx, {"威力": 5})
+            sess_a.export_project(proj_ab)
+            mp.build_mod(ROOT, proj_ab, rom_a_base)
+
+            sess_b = ic.ItemConfigSession(ROOT, rom_a_base)
+            sess_b.update_item_row(w_idx, {"威力": 9})
+            sess_b.export_project(proj_ab)
+            b_patch_text = (proj_ab / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8")
+
+            sess_a.revert_item_row(w_idx)
+            man_a2 = sess_a.export_project(proj_ab)
+            self.assertIn("Item.bin", man_a2["gamedata_patches"])
+            self.assertEqual(
+                (proj_ab / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8"),
+                b_patch_text,
+            )
+
+            # Same check for RomFS Legion.bin
+            rom_ab = t / "rom_ab"
+            leg_key = sess_a.cur_legion_bf.table("軍団兵").rows[0].key
+            orig_leg_hp = sess_a.cur_legion_bf.table("軍団兵").rows[0].values["HP"]
+            sess_a.update_legion_row(leg_key, {"HP": orig_leg_hp + 3})
+            sess_a.export_romfs(rom_ab)
+            sess_b_rom = ic.ItemConfigSession(ROOT)
+            sess_b_rom.update_legion_row(leg_key, {"HP": orig_leg_hp + 8})
+            sess_b_rom.export_romfs(rom_ab)
+            b_legion_sha = ic._sha256_bytes((rom_ab / "GameData" / "Legion.bin").read_bytes())
+            sess_a.update_legion_row(leg_key, {"HP": orig_leg_hp})
+            sess_a.export_romfs(rom_ab)
+            self.assertTrue((rom_ab / "GameData" / "Legion.bin").is_file())
+            self.assertEqual(ic._sha256_bytes((rom_ab / "GameData" / "Legion.bin").read_bytes()), b_legion_sha)
+
+            # Round-3 P1.2: Hardlinked Skill.bin in export target must be blocked before modifying vanilla
+            van_hl = t / "van_hl"
+            (van_hl / "GameData").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", van_hl / "GameData" / "Item.bin")
+            shutil.copy2(GAMEDATA / "Skill.bin", van_hl / "GameData" / "Skill.bin")
+            orig_van_skill_sha = ic._sha256_bytes((van_hl / "GameData" / "Skill.bin").read_bytes())
+
+            hl_rom = t / "hl_romfs"
+            (hl_rom / "GameData").mkdir(parents=True)
+            os.link(van_hl / "GameData" / "Skill.bin", hl_rom / "GameData" / "Skill.bin")
+
+            s_hl = ic.ItemConfigSession(van_hl)
+            sk0 = s_hl.cur_skill_bf.table("スキル").rows[0]
+            s_hl.update_skill_row(sk0.key, {"物攻": int(sk0.values.get("物攻", 0)) + 9})
+            with self.assertRaises(ValueError):
+                s_hl.export_romfs(hl_rom)
+            self.assertEqual(ic._sha256_bytes((van_hl / "GameData" / "Skill.bin").read_bytes()), orig_van_skill_sha)
+
+            # Round-3 P2.1: Reopening built RomFS in a fresh session, reverting to vanilla, and re-exporting removes patch
+            proj_reload = t / "proj_reload"
+            built_rom1 = t / "built_rom1"
+            built_rom2 = t / "built_rom2"
+            s1 = ic.ItemConfigSession(ROOT)
+            s1.update_item_row(w_idx, {"威力": 7})
+            m1 = s1.export_project(proj_reload)
+            self.assertIn("Item.bin", m1["gamedata_patches"])
+            mp.build_mod(ROOT, proj_reload, built_rom1)
+
+            s2 = ic.ItemConfigSession(ROOT, built_rom1)
+            self.assertEqual(s2.items_table().rows[w_idx].values["威力"], 7)
+            s2.revert_item_row(w_idx, to_vanilla=True)
+            self.assertEqual(s2.items_table().rows[w_idx].values["威力"], 2)
+            m2 = s2.export_project(proj_reload)
+            self.assertEqual(m2["gamedata_patches"], [])
+            self.assertFalse((proj_reload / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+            mp.build_mod(ROOT, proj_reload, built_rom2)
+            self.assertFalse((built_rom2 / "GameData" / "Item.bin").exists())
+
+            # Round-3 P2.2: G0 resources.bin specifying a different plan path must be rejected before saving
+            g0_custom = t / "g0_custom_plan_path"
+            for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/resources.bin", "resource-manifest.json"):
+                dst = g0_custom / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+
+            # Rewrite resources.bin so GameData/Item.bin points to a custom plan path
+            raw_res = (g0_custom / "g0-data" / "resources.bin").read_bytes()
+            cnt = struct.unpack_from("<I", raw_res, 8)[0]
+            rebuilt_res = bytearray(raw_res[:12])
+            at = 12
+            for _ in range(cnt):
+                hdr = raw_res[at:at + 8]
+                at += 8
+                strs = []
+                for _i in range(3):
+                    sz = struct.unpack_from("<I", raw_res, at)[0]
+                    at += 4
+                    strs.append(raw_res[at:at + sz].decode("utf-8"))
+                    at += sz
+                hashes = raw_res[at:at + 64]
+                at += 64
+                if strs[0] == "GameData/Item.bin":
+                    strs[2] = "g0-data/GameData/Item.custom.plan"
+                rebuilt_res.extend(hdr)
+                for s_val in strs:
+                    sb = s_val.encode("utf-8")
+                    rebuilt_res.extend(struct.pack("<I", len(sb)) + sb)
+                rebuilt_res.extend(hashes)
+            (g0_custom / "g0-data" / "resources.bin").write_bytes(bytes(rebuilt_res))
+
+            orig_custom_item_sha = ic._sha256_bytes((g0_custom / "g0-data" / "GameData" / "Item.bin").read_bytes())
+            s_custom = ic.ItemConfigSession(ROOT, g0_custom)
+            s_custom.update_item_row(w_idx, {"威力": 9})
+            with self.assertRaises(ValueError) as ctx_path:
+                s_custom.save_to_mod_dir()
+            self.assertIn("Item.custom.plan", str(ctx_path.exception))
+            self.assertEqual(
+                ic._sha256_bytes((g0_custom / "g0-data" / "GameData" / "Item.bin").read_bytes()),
+                orig_custom_item_sha,
+            )
+
+            # Round-3 P2.3: Invalid mod.json (null list or corrupt JSON) must fail BEFORE touching existing patches
+            bad_null_proj = t / "bad_null_proj"
+            (bad_null_proj / "patches" / "gamedata").mkdir(parents=True)
+            (bad_null_proj / "patches" / "gamedata" / "Item.bin.patch.json").write_text('{"old": 1}', encoding="utf-8")
+            (bad_null_proj / "mod.json").write_text(json.dumps({"gamedata_patches": None}), encoding="utf-8")
+            s_p23 = ic.ItemConfigSession(ROOT)
+            s_p23.update_item_row(w_idx, {"威力": 8})
+            with self.assertRaises(ValueError):
+                s_p23.export_project(bad_null_proj)
+            self.assertEqual(
+                (bad_null_proj / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8"),
+                '{"old": 1}',
+            )
+
+            bad_json_proj = t / "bad_json_proj"
+            (bad_json_proj / "patches" / "gamedata").mkdir(parents=True)
+            (bad_json_proj / "patches" / "gamedata" / "Item.bin.patch.json").write_text('{"old": 2}', encoding="utf-8")
+            (bad_json_proj / "mod.json").write_text("{corrupt json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                s_p23.export_project(bad_json_proj)
+            self.assertEqual((bad_json_proj / "mod.json").read_text(encoding="utf-8"), "{corrupt json")
+            self.assertEqual(
+                (bad_json_proj / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8"),
+                '{"old": 2}',
+            )
+
+            # Round-3 P3: Interrupted backup copy must leave NO truncated .bak or .tmp file and restore original Item.bin
+            bak_fail_dir = t / "bak_fail_mod"
+            (bak_fail_dir / "GameData").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", bak_fail_dir / "GameData" / "Item.bin")
+            shutil.copy2(GAMEDATA / "Skill.bin", bak_fail_dir / "GameData" / "Skill.bin")
+            orig_bf_item_sha = ic._sha256_bytes((bak_fail_dir / "GameData" / "Item.bin").read_bytes())
+
+            s_p3 = ic.ItemConfigSession(ROOT, bak_fail_dir)
+            s_p3.update_item_row(w_idx, {"威力": 11})
+            sk_r = s_p3.cur_skill_bf.table("スキル").rows[0]
+            s_p3.update_skill_row(sk_r.key, {"物攻": int(sk_r.values.get("物攻", 0)) + 2})
+
+            real_copy2 = shutil.copy2
+
+            def interrupted_copy2(src, dst, *args, **kwargs):
+                if "Skill.bin" in str(src):
+                    Path(dst).write_bytes(b"TRUNCATED")
+                    raise OSError("simulated disk full during backup copy")
+                return real_copy2(src, dst, *args, **kwargs)
+
+            with mock.patch("item_config.shutil.copy2", side_effect=interrupted_copy2):
+                with self.assertRaises(OSError):
+                    s_p3.save_to_mod_dir()
+            self.assertEqual(
+                ic._sha256_bytes((bak_fail_dir / "GameData" / "Item.bin").read_bytes()),
+                orig_bf_item_sha,
+            )
+            self.assertEqual(list(bak_fail_dir.rglob("*.bak*")), [])
+            self.assertEqual(list(bak_fail_dir.rglob("*.tmp-*")), [])
+
+    def test_round4_p1_p2_double_undo_asset_hardlink_atomic_project_and_map_merge(self):
+        import os
+        import shutil
+        from unittest import mock
+        import item_config as ic
+
+        if not (GAMEDATA / "Item.bin").is_file() or not (CNZH / "Person.msbt.zst").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-4 P1.1(a): Session A reverting & exporting TWICE must NOT delete Session B's newer patch
+            proj_ab = t / "proj_double_undo"
+            rom_a7 = t / "rom_a7"
+            sess_a = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_木製の剣")
+
+            sess_a.update_item_row(w_idx, {"威力": 7})
+            sess_a.export_project(proj_ab)
+            mp.build_mod(ROOT, proj_ab, rom_a7)
+
+            sess_b = ic.ItemConfigSession(ROOT, rom_a7)
+            sess_b.update_item_row(w_idx, {"威力": 8})
+            sess_b.export_project(proj_ab)
+            b_patch = (proj_ab / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8")
+
+            sess_a.revert_item_row(w_idx)
+            man_a1 = sess_a.export_project(proj_ab)
+            man_a2 = sess_a.export_project(proj_ab)
+            self.assertIn("Item.bin", man_a1["gamedata_patches"])
+            self.assertIn("Item.bin", man_a2["gamedata_patches"])
+            self.assertEqual(
+                (proj_ab / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8"),
+                b_patch,
+            )
+
+            # Round-4 P1.1(b): Reopening an OLDER RomFS (power=7) when project holds NEWER (power=8),
+            # reverting to vanilla, and exporting twice must NOT delete power=8 patch
+            old_proj = t / "old_proj"
+            old_rom = t / "old_rom"
+            s_old_src = ic.ItemConfigSession(ROOT)
+            s_old_src.update_item_row(w_idx, {"威力": 7})
+            s_old_src.export_project(old_proj)
+            mp.build_mod(ROOT, old_proj, old_rom)
+
+            s_reopen = ic.ItemConfigSession(ROOT, old_rom)
+            s_reopen.revert_item_row(w_idx, to_vanilla=True)
+            s_reopen.export_project(proj_ab)
+            man_r2 = s_reopen.export_project(proj_ab)
+            self.assertIn("Item.bin", man_r2["gamedata_patches"])
+            self.assertEqual(
+                (proj_ab / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8"),
+                b_patch,
+            )
+
+            # Round-4 P1.2: RomFS export with include_base_mod=True must block hardlinked Person.msbt.zst
+            van_hl = t / "van_hl_msg"
+            (van_hl / "GameData").mkdir(parents=True)
+            (van_hl / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", van_hl / "GameData" / "Item.bin")
+            shutil.copy2(CNZH / "Item.msbt.zst", van_hl / "CNzh" / "Item.msbt.zst")
+            shutil.copy2(CNZH / "Person.msbt.zst", van_hl / "CNzh" / "Person.msbt.zst")
+            orig_van_person_sha = ic._sha256_bytes((van_hl / "CNzh" / "Person.msbt.zst").read_bytes())
+
+            mod_msg_copy = t / "mod_msg_copy"
+            (mod_msg_copy / "GameData").mkdir(parents=True)
+            (mod_msg_copy / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", mod_msg_copy / "GameData" / "Item.bin")
+            pdoc = msbt.load_doc(str(CNZH / "Person.msbt.zst"))
+            pdoc.set_text("MPID_HardlinkTest", "改写角色名")
+            msbt.save_doc(pdoc, str(mod_msg_copy / "Msg" / "CNzh" / "Person.msbt.zst"))
+
+            hl_out = t / "hl_out_romfs"
+            (hl_out / "Msg" / "CNzh").mkdir(parents=True)
+            os.link(van_hl / "CNzh" / "Person.msbt.zst", hl_out / "Msg" / "CNzh" / "Person.msbt.zst")
+
+            s_hl_msg = ic.ItemConfigSession(van_hl, mod_msg_copy)
+            with self.assertRaises(ValueError):
+                s_hl_msg.export_romfs(hl_out, include_base_mod=True)
+            self.assertEqual(
+                ic._sha256_bytes((van_hl / "CNzh" / "Person.msbt.zst").read_bytes()),
+                orig_van_person_sha,
+            )
+
+            # Round-4 P2.1: Simulated failure when committing mod.json rolls back Item.bin.patch.json too
+            proj_atomic = t / "proj_atomic"
+            s_at = ic.ItemConfigSession(ROOT)
+            s_at.update_item_row(w_idx, {"威力": 7})
+            s_at.export_project(proj_atomic)
+            patch_v7 = (proj_atomic / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8")
+            man_v7 = (proj_atomic / "mod.json").read_text(encoding="utf-8")
+
+            s_at.update_item_row(w_idx, {"威力": 8})
+            real_replace = os.replace
+
+            def fail_on_manifest(src, dst):
+                if Path(dst).name == "mod.json":
+                    raise OSError("simulated failure writing mod.json")
+                return real_replace(src, dst)
+
+            with mock.patch("mod_project.os.replace", side_effect=fail_on_manifest):
+                with self.assertRaises(OSError):
+                    s_at.export_project(proj_atomic)
+            self.assertEqual((proj_atomic / "patches" / "gamedata" / "Item.bin.patch.json").read_text(encoding="utf-8"), patch_v7)
+            self.assertEqual((proj_atomic / "mod.json").read_text(encoding="utf-8"), man_v7)
+            self.assertEqual(list(proj_atomic.rglob("*.tmp-*")), [])
+
+            built_at = t / "built_atomic"
+            mp.build_mod(ROOT, proj_atomic, built_at)
+            rebuilt_at_bf = gb.read_bin(built_at / "GameData" / "Item.bin")
+            self.assertEqual(rebuilt_at_bf.table("アイテム").rows[w_idx].values["威力"], 7)
+
+            # Round-4 P2.2: MapConfigSession.export_project preserves ItemConfigSession's item_editor_exports
+            if (GAMEDATA / "BattleField.bin").is_file() and (GAMEDATA / "Terrains" / "Tr005.txt").is_file():
+                shared_proj = t / "shared_item_map_proj"
+                s_item = ic.ItemConfigSession(ROOT)
+                s_item.update_item_row(w_idx, {"威力": 7})
+                s_item.export_project(shared_proj)
+
+                m_sess = mc.MapConfigSession(ROOT)
+                st = m_sess.stage_by_id("SC11_07")
+                self.assertIsNotNone(st)
+                m_sess.add_chest(st, 10, 14, "TID_宝箱_上")
+                m_sess.apply_preset(["SC11_07"], level_delta=1, drop_mode="all")
+                map_man = m_sess.export_project(shared_proj)
+                self.assertIn("item_editor_exports", map_man)
+                self.assertIn("Item.bin", map_man["gamedata_patches"])
+                self.assertIn("Dispos/SC11_07.bin", map_man["gamedata_patches"])
+                self.assertIn("Tr005.txt", map_man["terrain_patches"])
+
+                built_shared1 = t / "built_shared1"
+                mp.build_mod(ROOT, shared_proj, built_shared1)
+                self.assertEqual(gb.read_bin(built_shared1 / "GameData" / "Item.bin").table("アイテム").rows[w_idx].values["威力"], 7)
+
+                # Reopen ItemConfigSession from built_shared1, revert to vanilla 2, and re-export -> removes Item.bin patch
+                s_item2 = ic.ItemConfigSession(ROOT, built_shared1)
+                s_item2.revert_item_row(w_idx, to_vanilla=True)
+                man_after_undo = s_item2.export_project(shared_proj)
+                self.assertNotIn("Item.bin", man_after_undo["gamedata_patches"])
+                self.assertIn("Dispos/SC11_07.bin", man_after_undo["gamedata_patches"])
+                self.assertFalse((shared_proj / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+
+                built_shared2 = t / "built_shared2"
+                mp.build_mod(ROOT, shared_proj, built_shared2)
+                self.assertFalse((built_shared2 / "GameData" / "Item.bin").exists())
+                self.assertTrue((built_shared2 / "GameData" / "Dispos" / "SC11_07.bin").is_file())
+
+    def test_round5_p1_p2_p3_partial_undo_concurrent_map_item_msbt_reorder_and_symlink_rollback(self):
+        import os
+        import threading
+        from unittest import mock
+        import item_config as ic
+
+        if not (GAMEDATA / "Item.bin").is_file() or not (CNZH / "Item.msbt.zst").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-5 P1: Partial undo by Session A MUST NOT overwrite Session B's newer patch
+            proj_partial = t / "proj_partial_undo"
+            rom_partial_a = t / "rom_partial_a"
+            rom_partial_built = t / "rom_partial_built"
+            sess_a = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_木製の剣")
+            iron_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_鉄の剣")
+            w6_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_木製の剣＋６")
+
+            sess_a.update_item_row(w_idx, {"威力": 10})
+            sess_a.update_item_row(iron_idx, {"威力": 18})
+            sess_a.export_project(proj_partial)
+            mp.build_mod(ROOT, proj_partial, rom_partial_a)
+
+            # Session B loads A's output and sets Wooden Sword +6 power to 33
+            sess_b = ic.ItemConfigSession(ROOT, rom_partial_a)
+            sess_b.update_item_row(w6_idx, {"威力": 33})
+            sess_b.export_project(proj_partial)
+
+            # Session A reverts ONLY wooden sword (leaving iron sword still modified) -> must be rejected
+            sess_a.revert_item_row(w_idx)
+            with self.assertRaises(ValueError):
+                sess_a.export_project(proj_partial)
+            mp.build_mod(ROOT, proj_partial, rom_partial_built)
+            rebuilt = gb.read_bin(rom_partial_built / "GameData" / "Item.bin")
+            self.assertEqual(rebuilt.table("アイテム").rows[w6_idx].values["威力"], 33)
+
+            # Round-5 P2 #1: Concurrent Map + Item export serializes cleanly & preserves all manifest fields
+            if (GAMEDATA / "BattleField.bin").is_file() and (GAMEDATA / "Terrains" / "Tr005.txt").is_file():
+                conc_proj = t / "proj_concurrent"
+                conc_proj.mkdir(parents=True)
+                s_item = ic.ItemConfigSession(ROOT)
+                s_item.update_item_row(w_idx, {"威力": 6})
+                s_map = mc.MapConfigSession(ROOT)
+                st = s_map.stage_by_id("SC11_07")
+                self.assertIsNotNone(st)
+                s_map.add_chest(st, 10, 14, "TID_宝箱_上")
+                s_map.apply_preset(["SC11_07"], level_delta=1, drop_mode="all")
+
+                barrier = threading.Barrier(2)
+                errs: list[Exception] = []
+
+                def run_item() -> None:
+                    try:
+                        barrier.wait()
+                        s_item.export_project(conc_proj)
+                    except Exception as exc:
+                        errs.append(exc)
+
+                def run_map() -> None:
+                    try:
+                        barrier.wait()
+                        s_map.export_project(conc_proj)
+                    except Exception as exc:
+                        errs.append(exc)
+
+                th1 = threading.Thread(target=run_item)
+                th2 = threading.Thread(target=run_map)
+                th1.start()
+                th2.start()
+                th1.join(timeout=30)
+                th2.join(timeout=30)
+                self.assertEqual(errs, [])
+                final_man = json.loads((conc_proj / "mod.json").read_text(encoding="utf-8"))
+                self.assertIn("Item.bin", final_man["gamedata_patches"])
+                self.assertIn("Dispos/SC11_07.bin", final_man["gamedata_patches"])
+                self.assertIn("Tr005.txt", final_man["terrain_patches"])
+                self.assertIn("item_editor_exports", final_man)
+
+                # Also test CAS conflict detection if manifest changed between read and commit
+                with self.assertRaises(ValueError):
+                    mp.atomic_commit_files(
+                        [(conc_proj / "mod.json", b"{}")],
+                        expected_originals={conc_proj / "mod.json": b"stale"},
+                    )
+
+            # Round-5 P2 #2: Multi-label MSBT additions reordered by LBL1 buckets clean up properly after reopen
+            proj_msbt = t / "proj_msbt_reorder"
+            rom_msbt1 = t / "rom_msbt1"
+            rom_msbt2 = t / "rom_msbt2"
+            s_m1 = ic.ItemConfigSession(ROOT)
+            new_labels = {
+                "MIID_Z_OrderTest": "顺位测试Z",
+                "MIID_A_OrderTest": "顺位测试A",
+                "MIID_M_OrderTest": "顺位测试M",
+                "MIID_0_OrderTest": "顺位测试0",
+            }
+            for k, v in new_labels.items():
+                s_m1.set_msg_text(k, v)
+            m_man1 = s_m1.export_project(proj_msbt)
+            self.assertEqual(m_man1["msg_patches"], ["CNzh/Item.msbt.zst"])
+            mp.build_mod(ROOT, proj_msbt, rom_msbt1)
+
+            s_m2 = ic.ItemConfigSession(ROOT, rom_msbt1)
+            for k in new_labels:
+                s_m2.item_msg_doc.remove_label(k)
+            m_man2 = s_m2.export_project(proj_msbt)
+            self.assertEqual(m_man2["msg_patches"], [])
+            self.assertFalse((proj_msbt / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").exists())
+            mp.build_mod(ROOT, proj_msbt, rom_msbt2)
+            self.assertFalse((rom_msbt2 / "Msg" / "CNzh" / "Item.msbt.zst").exists())
+
+            # Round-5 P3: Rollback restores an existing symlink as an actual symlink (not a regular file)
+            sym_dir = t / "sym_rollback"
+            sym_dir.mkdir()
+            target_file = t / "symlink_target.json"
+            target_file.write_text('{"target": 7}', encoding="utf-8")
+            link_path = sym_dir / "Item.bin.patch.json"
+            os.symlink(target_file, link_path)
+            man_p = sym_dir / "mod.json"
+            man_p.write_text('{"schema": 1}', encoding="utf-8")
+
+            real_replace = os.replace
+
+            def fail_on_second(src, dst):
+                if Path(dst).name == "mod.json":
+                    raise OSError("simulated failure after symlink replacement")
+                return real_replace(src, dst)
+
+            with mock.patch("mod_project.os.replace", side_effect=fail_on_second):
+                with self.assertRaises(OSError):
+                    mp.atomic_commit_files([(link_path, b'{"new": 8}'), (man_p, b'{"schema": 2}')])
+            self.assertTrue(link_path.is_symlink())
+            self.assertEqual(os.readlink(link_path), str(target_file))
+            self.assertEqual(target_file.read_text(encoding="utf-8"), '{"target": 7}')
+            self.assertEqual(man_p.read_text(encoding="utf-8"), '{"schema": 1}')
+
+    def test_round6_p1_p2_deleted_patch_case_lock_extract_takeover_and_gui_error(self):
+        import os
+        import shutil
+        import threading
+        import tkinter as tk
+        from unittest import mock
+        import item_config as ic
+        from item_config_ui import ItemConfigEditorFrame
+        from map_config_ui import MapConfigEditorFrame
+        from mod_viewer import PALETTE
+
+        if not (GAMEDATA / "Item.bin").is_file() or not (CNZH / "Item.msbt.zst").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-6 P1: Old session A AND stale reopened session C MUST NOT recreate patch deleted by B
+            proj_del = t / "proj_deleted"
+            rom_a1 = t / "rom_a1"
+            rom_final = t / "rom_final"
+            sess_a = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_木製の剣")
+            iron_idx = next(i for i, r in enumerate(sess_a.items_table().rows) if r.key == "IID_鉄の剣")
+
+            sess_a.update_item_row(w_idx, {"威力": 10})
+            sess_a.update_item_row(iron_idx, {"威力": 20})
+            sess_a.export_project(proj_del)
+            mp.build_mod(ROOT, proj_del, rom_a1)
+
+            # Session B loads A's output, reverts BOTH items to vanilla, and deletes the patch
+            sess_b = ic.ItemConfigSession(ROOT, rom_a1)
+            sess_b.revert_item_row(w_idx, to_vanilla=True)
+            sess_b.revert_item_row(iron_idx, to_vanilla=True)
+            man_b = sess_b.export_project(proj_del)
+            self.assertEqual(man_b["gamedata_patches"], [])
+            self.assertFalse((proj_del / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+
+            # Session A (still holding iron=20) reverts only wooden sword and tries exporting -> MUST fail
+            sess_a.revert_item_row(w_idx)
+            with self.assertRaises(ValueError):
+                sess_a.export_project(proj_del)
+            self.assertFalse((proj_del / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+
+            # Stale reopened Session C (from rom_a1) reverts only wooden sword and tries exporting -> MUST fail too
+            sess_c = ic.ItemConfigSession(ROOT, rom_a1)
+            sess_c.revert_item_row(w_idx, to_vanilla=True)
+            with self.assertRaises(ValueError):
+                sess_c.export_project(proj_del)
+            self.assertFalse((proj_del / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+
+            mp.build_mod(ROOT, proj_del, rom_final)
+            self.assertFalse((rom_final / "GameData" / "Item.bin").exists())
+
+            # Meanwhile, Session B (which deleted the patch) CAN intentionally make a fresh edit and export
+            sess_b.update_item_row(w_idx, {"威力": 4})
+            man_b2 = sess_b.export_project(proj_del)
+            self.assertEqual(man_b2["gamedata_patches"], ["Item.bin"])
+
+            # Round-6 P2 #1: Case-variant project paths share the same filesystem lock key & serialize cleanly
+            if (GAMEDATA / "BattleField.bin").is_file() and (GAMEDATA / "Terrains" / "Tr005.txt").is_file():
+                upper_dir = t / "SharedProject"
+                lower_dir = t / "sharedproject"
+                upper_dir.mkdir()
+                self.assertEqual(mp._canonical_project_lock_key(upper_dir), mp._canonical_project_lock_key(lower_dir))
+
+                s_item = ic.ItemConfigSession(ROOT)
+                s_item.update_item_row(w_idx, {"威力": 6})
+                s_map = mc.MapConfigSession(ROOT)
+                st = s_map.stage_by_id("SC11_07")
+                self.assertIsNotNone(st)
+                s_map.add_chest(st, 10, 14, "TID_宝箱_上")
+                s_map.apply_preset(["SC11_07"], level_delta=1, drop_mode="all")
+
+                barrier = threading.Barrier(2)
+                errs: list[Exception] = []
+
+                def run_item_upper() -> None:
+                    try:
+                        barrier.wait()
+                        s_item.export_project(upper_dir)
+                    except Exception as exc:
+                        errs.append(exc)
+
+                def run_map_lower() -> None:
+                    try:
+                        barrier.wait()
+                        s_map.export_project(lower_dir)
+                    except Exception as exc:
+                        errs.append(exc)
+
+                th1 = threading.Thread(target=run_item_upper)
+                th2 = threading.Thread(target=run_map_lower)
+                th1.start()
+                th2.start()
+                th1.join(timeout=30)
+                th2.join(timeout=30)
+                self.assertEqual(errs, [])
+                case_man = json.loads((upper_dir / "mod.json").read_text(encoding="utf-8"))
+                self.assertIn("Item.bin", case_man["gamedata_patches"])
+                self.assertIn("Dispos/SC11_07.bin", case_man["gamedata_patches"])
+                self.assertIn("Tr005.txt", case_man["terrain_patches"])
+
+            # Round-6 P2 #2: Project created by extract_mod_project allows safe item-editor writeback
+            src_mod = t / "extracted_src_mod"
+            (src_mod / "GameData").mkdir(parents=True)
+            (src_mod / "Msg" / "CNzh").mkdir(parents=True)
+            mod_ibf = gb.read_bin(GAMEDATA / "Item.bin")
+            mod_ibf.table("アイテム").rows[w_idx].values["威力"] = 6
+            (src_mod / "GameData" / "Item.bin").write_bytes(gb.write_bin(mod_ibf))
+            ext_proj = t / "extracted_proj"
+            ext_man = mp.extract_mod_project(ROOT, src_mod, ext_proj)
+            self.assertNotIn("item_editor_exports", ext_man)
+
+            s_ext = ic.ItemConfigSession(ROOT, src_mod)
+            s_ext.update_item_row(w_idx, {"威力": 8})
+            ext_man2 = s_ext.export_project(ext_proj)
+            self.assertIn("Item.bin", ext_man2["gamedata_patches"])
+            self.assertIn("item_editor_exports", ext_man2)
+            ext_built = t / "extracted_built"
+            mp.build_mod(ROOT, ext_proj, ext_built)
+            self.assertEqual(gb.read_bin(ext_built / "GameData" / "Item.bin").table("アイテム").rows[w_idx].values["威力"], 8)
+
+            # Round-6 P2 #3: GUI _export_project catches conflicts and displays messagebox.showerror
+            try:
+                root = tk.Tk()
+            except tk.TclError:
+                return
+            root.withdraw()
+            try:
+                it_frame = ItemConfigEditorFrame(root, PALETTE, lambda _s: None)
+                it_frame.load_session(ROOT)
+                with mock.patch("item_config_ui.filedialog.askdirectory", return_value=str(t / "ui_err_proj")), \
+                     mock.patch.object(it_frame.session, "export_project", side_effect=ValueError("模拟物品导出冲突")), \
+                     mock.patch("item_config_ui.messagebox.showerror") as err_box:
+                    it_frame._export_project()
+                    err_box.assert_called_once()
+                    self.assertIn("模拟物品导出冲突", err_box.call_args[0][1])
+
+                map_frame = MapConfigEditorFrame(root, PALETTE, lambda _s: None)
+                map_frame.load_session(ROOT)
+                with mock.patch("map_config_ui.filedialog.askdirectory", return_value=str(t / "ui_err_proj")), \
+                     mock.patch.object(map_frame.session, "export_project", side_effect=ValueError("模拟地图导出冲突")), \
+                     mock.patch("map_config_ui.messagebox.showerror") as map_err_box:
+                    map_frame._export_project()
+                    map_err_box.assert_called_once()
+                    self.assertIn("模拟地图导出冲突", map_err_box.call_args[0][1])
+            finally:
+                root.destroy()
+
+    def test_round7_p1_p2_v1_v2_delete_v1_extract_msbt_edit_and_windows_lock(self):
+        import errno
+        import shutil
+        import sys
+        import types
+        from unittest import mock
+        import item_config as ic
+
+        if not (GAMEDATA / "Item.bin").is_file() or not (CNZH / "Item.msbt.zst").is_file():
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-7 P1: V1 -> V2 -> delete -> reopen V1 must be blocked; deleter session CAN recreate
+            proj = t / "proj_v1_v2_del"
+            rom_v1 = t / "rom_v1"
+            rom_v2 = t / "rom_v2"
+            rom_after = t / "rom_after"
+
+            s1 = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(s1.items_table().rows) if r.key == "IID_木製の剣")
+            iron_idx = next(i for i, r in enumerate(s1.items_table().rows) if r.key == "IID_鉄の剣")
+            s1.update_item_row(w_idx, {"威力": 10})
+            s1.update_item_row(iron_idx, {"威力": 20})
+            s1.export_project(proj)
+            mp.build_mod(ROOT, proj, rom_v1)
+
+            s2 = ic.ItemConfigSession(ROOT, rom_v1)
+            s2.update_item_row(w_idx, {"威力": 12})
+            s2.export_project(proj)
+            mp.build_mod(ROOT, proj, rom_v2)
+
+            s3 = ic.ItemConfigSession(ROOT, rom_v2)
+            s3.revert_item_row(w_idx, to_vanilla=True)
+            s3.revert_item_row(iron_idx, to_vanilla=True)
+            man_del = s3.export_project(proj)
+            self.assertEqual(man_del["gamedata_patches"], [])
+            self.assertFalse((proj / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+
+            # Reopen V1, revert only wooden sword (leaving iron=20) -> MUST be blocked
+            s_v1_stale = ic.ItemConfigSession(ROOT, rom_v1)
+            s_v1_stale.revert_item_row(w_idx, to_vanilla=True)
+            with self.assertRaises(ValueError):
+                s_v1_stale.export_project(proj)
+            self.assertFalse((proj / "patches" / "gamedata" / "Item.bin.patch.json").exists())
+            mp.build_mod(ROOT, proj, rom_after)
+            self.assertFalse((rom_after / "GameData" / "Item.bin").exists())
+
+            # Meanwhile, s3 (which executed this deletion) CAN intentionally recreate a new edit
+            s3.update_item_row(w_idx, {"威力": 4})
+            man_s3_new = s3.export_project(proj)
+            self.assertEqual(man_s3_new["gamedata_patches"], ["Item.bin"])
+            rom_s3_new = t / "rom_s3_new"
+            mp.build_mod(ROOT, proj, rom_s3_new)
+            rebuilt_s3 = gb.read_bin(rom_s3_new / "GameData" / "Item.bin")
+            self.assertEqual(rebuilt_s3.table("アイテム").rows[w_idx].values["威力"], 4)
+            self.assertEqual(rebuilt_s3.table("アイテム").rows[iron_idx].values["威力"], 9)
+
+            # And after another deletion, a pure vanilla session CAN export a fresh edit
+            s4 = ic.ItemConfigSession(ROOT, rom_s3_new)
+            s4.revert_item_row(w_idx, to_vanilla=True)
+            s4.export_project(proj)
+            s_van_new = ic.ItemConfigSession(ROOT)
+            s_van_new.update_item_row(w_idx, {"威力": 5})
+            man_van_new = s_van_new.export_project(proj)
+            self.assertEqual(man_van_new["gamedata_patches"], ["Item.bin"])
+
+            # Round-7 P2 #1: extract_mod_project old-format Item.msbt.zst edited and exported back cleanly
+            src_msg_mod = t / "src_msg_mod"
+            (src_msg_mod / "GameData").mkdir(parents=True)
+            (src_msg_mod / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", src_msg_mod / "GameData" / "Item.bin")
+            mdoc = msbt.load_doc(str(CNZH / "Item.msbt.zst"))
+            mdoc.set_text("MIID_IronSword", "提取测试铁剑{0}", encode_args=True)
+            msbt.save_doc(mdoc, str(src_msg_mod / "Msg" / "CNzh" / "Item.msbt.zst"))
+
+            ext_msg_proj = t / "ext_msg_proj"
+            ext_msg_man = mp.extract_mod_project(ROOT, src_msg_mod, ext_msg_proj)
+            self.assertEqual(ext_msg_man["msg_patches"], ["CNzh/Item.msbt.zst"])
+            self.assertNotIn("item_editor_exports", ext_msg_man)
+
+            s_ext_msg = ic.ItemConfigSession(ROOT, src_msg_mod)
+            s_ext_msg.set_msg_text("MIID_IronSword", "重命名后铁剑{0}")
+            ext_msg_man2 = s_ext_msg.export_project(ext_msg_proj)
+            self.assertEqual(ext_msg_man2["msg_patches"], ["CNzh/Item.msbt.zst"])
+            ext_msg_built = t / "ext_msg_built"
+            mp.build_mod(ROOT, ext_msg_proj, ext_msg_built)
+            rebuilt_msg_doc = msbt.load_doc(str(ext_msg_built / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(ic._decode_arg_text(rebuilt_msg_doc, "MIID_IronSword"), "重命名后铁剑{0}")
+
+            # Round-7 P2 #2: Windows locking handles transient contention, timeout, and immediate EINVAL
+            fake_calls: list[int] = []
+            unlock_calls: list[int] = []
+
+            class FakeMsvcrt(types.ModuleType):
+                LK_LOCK = 1
+                LK_UNLCK = 0
+
+                def locking(self, fd, mode, nbytes):
+                    if mode == self.LK_UNLCK:
+                        unlock_calls.append(mode)
+                        return
+                    fake_calls.append(mode)
+                    if mode_behavior["mode"] == "transient" and len(fake_calls) < 3:
+                        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+                    if mode_behavior["mode"] == "timeout":
+                        raise OSError(errno.EACCES, "Permission denied")
+                    if mode_behavior["mode"] == "einval":
+                        raise OSError(errno.EINVAL, "Invalid argument")
+
+            fake_msvcrt = FakeMsvcrt("msvcrt")
+            mode_behavior = {"mode": "transient"}
+            win_proj = t / "win_lock_proj"
+            win_proj.mkdir()
+
+            with mock.patch.dict(sys.modules, {"fcntl": None, "msvcrt": fake_msvcrt}), \
+                 mock.patch.object(mp.sys, "platform", "win32"):
+                # (a) Transient contention succeeds and unlocks once
+                fake_calls.clear()
+                unlock_calls.clear()
+                with mp.project_export_lock(win_proj, timeout_sec=1.0):
+                    pass
+                self.assertEqual(len(fake_calls), 3)
+                self.assertEqual(len(unlock_calls), 1)
+
+                # (b) Persistent contention times out and does NOT unlock
+                mode_behavior["mode"] = "timeout"
+                fake_calls.clear()
+                unlock_calls.clear()
+                with self.assertRaises(TimeoutError):
+                    with mp.project_export_lock(win_proj, timeout_sec=0.08):
+                        pass
+                self.assertGreaterEqual(len(fake_calls), 1)
+                self.assertEqual(unlock_calls, [])
+
+                # (c) Permanent EINVAL raises immediately without retrying or unlocking
+                mode_behavior["mode"] = "einval"
+                fake_calls.clear()
+                unlock_calls.clear()
+                with self.assertRaises(OSError) as ctx_einval:
+                    with mp.project_export_lock(win_proj, timeout_sec=5.0):
+                        pass
+                self.assertEqual(ctx_einval.exception.errno, errno.EINVAL)
+                self.assertEqual(len(fake_calls), 1)
+                self.assertEqual(unlock_calls, [])
+
+    def test_round8_p2_per_entry_args_snapshot_build_and_bounded_locks(self):
+        import errno
+        import shutil
+        import subprocess
+        import sys
+        import threading
+        import time
+        import types
+        from unittest import mock
+        import item_config as ic
+
+        if (
+            not (GAMEDATA / "Item.bin").is_file()
+            or not (GAMEDATA / "Skill.bin").is_file()
+            or not (CNZH / "Item.msbt.zst").is_file()
+        ):
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-8 P2 #1: Per-entry arg_labels keeps literal {0} and real control tags intact,
+            # while remaining compatible with legacy global encode_args=True
+            src_mod = t / "mixed_args_mod"
+            (src_mod / "GameData").mkdir(parents=True)
+            (src_mod / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", src_mod / "GameData" / "Item.bin")
+            shutil.copy2(GAMEDATA / "Skill.bin", src_mod / "GameData" / "Skill.bin")
+
+            mdoc = msbt.load_doc(str(CNZH / "Item.msbt.zst"))
+            mdoc.set_text("MIID_IronSword", "旧铁剑{0}字样", encode_args=False)
+            mdoc.set_text("MIID_H_IronSword", "说明数值{0}固定", encode_args=True)
+            lit_orig_bytes = mdoc.txt_entries[mdoc.labels["MIID_IronSword"]]
+            arg_orig_bytes = mdoc.txt_entries[mdoc.labels["MIID_H_IronSword"]]
+            self.assertNotIn(b"\x0e\x01\x00", lit_orig_bytes)
+            self.assertIn(b"\x0e\x01\x00\x00\x00\x00\x00", arg_orig_bytes)
+            msbt.save_doc(mdoc, str(src_mod / "Msg" / "CNzh" / "Item.msbt.zst"))
+
+            mixed_proj = t / "mixed_proj"
+            s_mixed = ic.ItemConfigSession(ROOT, src_mod)
+            man1 = s_mixed.export_project(mixed_proj)
+            self.assertEqual(man1["msg_patches"], ["CNzh/Item.msbt.zst"])
+
+            # Edit a 3rd entry on reopened session and write back to existing project
+            s_reopen = ic.ItemConfigSession(ROOT, src_mod)
+            s_reopen.set_msg_text("MIID_SteelSword", "第三条修改文本")
+            s_reopen.export_project(mixed_proj)
+
+            patch_obj = json.loads(
+                (mixed_proj / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(patch_obj.get("arg_labels"), ["MIID_H_IronSword"])
+            self.assertNotIn("MIID_IronSword", patch_obj.get("arg_labels", []))
+
+            built_mixed = t / "built_mixed"
+            mp.build_mod(ROOT, mixed_proj, built_mixed)
+            rebuilt_doc = msbt.load_doc(str(built_mixed / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(rebuilt_doc.txt_entries[rebuilt_doc.labels["MIID_IronSword"]], lit_orig_bytes)
+            self.assertEqual(rebuilt_doc.txt_entries[rebuilt_doc.labels["MIID_H_IronSword"]], arg_orig_bytes)
+            self.assertEqual(ic._decode_arg_text(rebuilt_doc, "MIID_SteelSword"), "第三条修改文本")
+
+            # Legacy global encode_args=True without arg_labels stays backwards compatible
+            legacy_proj = t / "legacy_global_proj"
+            (legacy_proj / "patches" / "msg" / "CNzh").mkdir(parents=True)
+            (legacy_proj / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").write_text(
+                json.dumps(
+                    {
+                        "encode_args": True,
+                        "added": {},
+                        "modified": {"MIID_H_IronSword": "旧全局{1}标签"},
+                        "removed": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            built_legacy = t / "built_legacy"
+            mp.build_mod(ROOT, legacy_proj, built_legacy)
+            legacy_doc = msbt.load_doc(str(built_legacy / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertIn(b"\x0e\x01\x00\x01\x00\x00\x00", legacy_doc.txt_entries[legacy_doc.labels["MIID_H_IronSword"]])
+
+            # Round-8 P2 #2: build_mod locks project and snapshots consistently against paused mid-commit export
+            conc_proj = t / "conc_proj"
+            s_conc = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(s_conc.items_table().rows) if r.key == "IID_木製の剣")
+            sk_tbl = s_conc.skill_table()
+            sk_key = next(r.key for r in sk_tbl.rows if r.key and not r.key.startswith("SID_>"))
+            sk_idx = next(i for i, r in enumerate(sk_tbl.rows) if r.key == sk_key)
+
+            s_conc.update_item_row(w_idx, {"威力": 7})
+            s_conc.update_skill_row(sk_key, {"引数１": 1})
+            s_conc.export_project(conc_proj)
+
+            s_conc.update_item_row(w_idx, {"威力": 8})
+            s_conc.update_skill_row(sk_key, {"引数１": 2})
+
+            mid_pause_entered = threading.Event()
+            resume_export = threading.Event()
+            orig_os_replace = mp.os.replace
+
+            def pausing_replace(src, dst):
+                orig_os_replace(src, dst)
+                if Path(dst).name == "Item.bin.patch.json":
+                    mid_pause_entered.set()
+                    resume_export.wait(timeout=5.0)
+
+            build_done = threading.Event()
+            build_errors: list[BaseException] = []
+            conc_out = t / "conc_out"
+
+            def run_build():
+                try:
+                    mp.build_mod(ROOT, conc_proj, conc_out)
+                except BaseException as exc:
+                    build_errors.append(exc)
+                finally:
+                    build_done.set()
+
+            export_errors: list[BaseException] = []
+
+            def run_export():
+                try:
+                    with mock.patch.object(mp.os, "replace", side_effect=pausing_replace):
+                        s_conc.export_project(conc_proj)
+                except BaseException as exc:
+                    export_errors.append(exc)
+
+            t_exp = threading.Thread(target=run_export)
+            t_exp.start()
+            self.assertTrue(mid_pause_entered.wait(timeout=5.0))
+
+            t_bld = threading.Thread(target=run_build)
+            t_bld.start()
+            # Build MUST remain blocked until export releases the lock after replacing Skill.bin.patch.json
+            self.assertFalse(build_done.wait(timeout=0.15))
+            resume_export.set()
+            t_exp.join(timeout=5.0)
+            t_bld.join(timeout=5.0)
+
+            self.assertEqual(export_errors, [])
+            self.assertEqual(build_errors, [])
+            built_item = gb.read_bin(conc_out / "GameData" / "Item.bin").table("アイテム").rows[w_idx].values["威力"]
+            built_skill = gb.read_bin(conc_out / "GameData" / "Skill.bin").table("スキル").rows[sk_idx].values["引数１"]
+            self.assertEqual((built_item, built_skill), (8, 2))
+
+            # Round-8 P2 #3a: In-process thread RLock honors timeout_sec promptly (< full hold duration)
+            thread_lock_proj = t / "thread_lock_proj"
+            thread_lock_proj.mkdir()
+            th_locked = threading.Event()
+            th_release = threading.Event()
+
+            def hold_thread_lock():
+                with mp.project_export_lock(thread_lock_proj):
+                    th_locked.set()
+                    th_release.wait(timeout=5.0)
+
+            th = threading.Thread(target=hold_thread_lock)
+            th.start()
+            self.assertTrue(th_locked.wait(timeout=2.0))
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                with mp.project_export_lock(thread_lock_proj, timeout_sec=0.05):
+                    pass
+            elapsed_th = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed_th, 0.04)
+            self.assertLess(elapsed_th, 0.22)
+            time.sleep(0.05)
+            th_release.set()
+            th.join(timeout=5.0)
+            with mp.project_export_lock(thread_lock_proj, timeout_sec=0.2):
+                pass
+
+            # Round-8 P2 #3c: Windows locking uses LK_NBLCK, bounds actual wait time, and does not unlock on timeout
+            win_calls: list[int] = []
+            win_unlocks: list[int] = []
+
+            class FakeWinMsvcrt(types.ModuleType):
+                LK_LOCK = 1
+                LK_NBLCK = 2
+                LK_UNLCK = 0
+
+                def locking(self, fd, mode, nbytes):
+                    if mode == self.LK_UNLCK:
+                        win_unlocks.append(mode)
+                        return
+                    win_calls.append(mode)
+                    raise OSError(errno.EACCES, "Permission denied")
+
+            fake_win_msvcrt = FakeWinMsvcrt("msvcrt")
+            win_proj2 = t / "win_lock_proj2"
+            win_proj2.mkdir()
+            with mock.patch.dict(sys.modules, {"fcntl": None, "msvcrt": fake_win_msvcrt}), \
+                 mock.patch.object(mp.sys, "platform", "win32"):
+                t2 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    with mp.project_export_lock(win_proj2, timeout_sec=0.06):
+                        pass
+                elapsed_win = time.monotonic() - t2
+            self.assertGreaterEqual(elapsed_win, 0.05)
+            self.assertLess(elapsed_win, 0.25)
+            self.assertGreaterEqual(len(win_calls), 2)
+            self.assertTrue(all(m == fake_win_msvcrt.LK_NBLCK for m in win_calls))
+            self.assertEqual(win_unlocks, [])
+
+    def test_round9_p2_same_entry_mixed_args_and_extract_lock(self):
+        import shutil
+        import threading
+        import time
+        from unittest import mock
+        import item_config as ic
+
+        if (
+            not (GAMEDATA / "Item.bin").is_file()
+            or not (GAMEDATA / "Skill.bin").is_file()
+            or not (CNZH / "Item.msbt.zst").is_file()
+        ):
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Round-9 P2 #1: Literal {0} and real {1} inside the SAME MSBT entry stay byte-identical
+            src_mod = t / "same_entry_mixed_mod"
+            (src_mod / "GameData").mkdir(parents=True)
+            (src_mod / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", src_mod / "GameData" / "Item.bin")
+            shutil.copy2(GAMEDATA / "Skill.bin", src_mod / "GameData" / "Skill.bin")
+
+            mdoc = msbt.load_doc(str(CNZH / "Item.msbt.zst"))
+            mixed_lbl = "MIID_H_IronSword"
+            mixed_segs = ["字面{0}与参数", 1, "末尾"]
+            mdoc.set_segments(mixed_lbl, mixed_segs)
+            orig_mixed_bytes = mdoc.txt_entries[mdoc.labels[mixed_lbl]]
+            self.assertIn(b"{0}", orig_mixed_bytes)
+            self.assertIn(b"\x0e\x01\x00\x01\x00\x00\x00", orig_mixed_bytes)
+            msbt.save_doc(mdoc, str(src_mod / "Msg" / "CNzh" / "Item.msbt.zst"))
+
+            mixed_proj = t / "same_entry_proj"
+            s1 = ic.ItemConfigSession(ROOT, src_mod)
+            s1.export_project(mixed_proj)
+
+            s2 = ic.ItemConfigSession(ROOT, src_mod)
+            s2.set_msg_text("MIID_SteelSword", "编辑第三条保留混合条目")
+            s2.export_project(mixed_proj)
+
+            built1 = t / "same_entry_built1"
+            mp.build_mod(ROOT, mixed_proj, built1)
+            doc1 = msbt.load_doc(str(built1 / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(doc1.txt_entries[doc1.labels[mixed_lbl]], orig_mixed_bytes)
+            self.assertEqual(ic._decode_arg_text(doc1, "MIID_SteelSword"), "编辑第三条保留混合条目")
+
+            # Reopen built1, edit another entry, write back to same project & rebuild -> still byte-identical
+            s3 = ic.ItemConfigSession(ROOT, built1)
+            s3.set_msg_text("MIID_SilverSword", "再次编辑另一条")
+            s3.export_project(mixed_proj)
+            built2 = t / "same_entry_built2"
+            mp.build_mod(ROOT, mixed_proj, built2)
+            doc2 = msbt.load_doc(str(built2 / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(doc2.txt_entries[doc2.labels[mixed_lbl]], orig_mixed_bytes)
+            self.assertEqual(ic._decode_arg_text(doc2, "MIID_SilverSword"), "再次编辑另一条")
+
+            # Round-9 P2 #2: extract_mod_project locks project, swaps atomically, and preserves root inode
+            mod_old = t / "mod_old"
+            mod_new = t / "mod_new"
+            (mod_old / "GameData").mkdir(parents=True)
+            (mod_new / "GameData").mkdir(parents=True)
+
+            s_old = ic.ItemConfigSession(ROOT)
+            w_idx = next(i for i, r in enumerate(s_old.items_table().rows) if r.key == "IID_木製の剣")
+            sk_tbl = s_old.skill_table()
+            sk_key = next(r.key for r in sk_tbl.rows if r.key and not r.key.startswith("SID_>"))
+            sk_idx = next(i for i, r in enumerate(sk_tbl.rows) if r.key == sk_key)
+
+            s_old.update_item_row(w_idx, {"威力": 7})
+            s_old.update_skill_row(sk_key, {"引数１": 1})
+            s_old.export_romfs(mod_old)
+
+            s_new = ic.ItemConfigSession(ROOT)
+            s_new.update_item_row(w_idx, {"威力": 8})
+            s_new.update_skill_row(sk_key, {"引数１": 2})
+            s_new.export_romfs(mod_new)
+
+            ext_proj = t / "ext_conc_proj"
+            mp.extract_mod_project(ROOT, mod_old, ext_proj)
+            st_before = ext_proj.stat()
+            orig_fs_id = (st_before.st_dev, st_before.st_ino)
+
+            read_item_done = threading.Event()
+            extract_done = threading.Event()
+            build_errs: list[BaseException] = []
+            extract_errs: list[BaseException] = []
+            out_conc = t / "ext_conc_out"
+            orig_json_loads = mp.json.loads
+
+            def pausing_snapshot_loads(text, *args, **kwargs):
+                res = orig_json_loads(text, *args, **kwargs)
+                if isinstance(res, dict) and "tables" in res and "アイテム" in res.get("tables", {}):
+                    read_item_done.set()
+                    time.sleep(0.15)
+                return res
+
+            def run_build():
+                try:
+                    with mock.patch.object(mp.json, "loads", side_effect=pausing_snapshot_loads):
+                        mp.build_mod(ROOT, ext_proj, out_conc)
+                except BaseException as exc:
+                    build_errs.append(exc)
+
+            def run_extract():
+                try:
+                    mp.extract_mod_project(ROOT, mod_new, ext_proj)
+                except BaseException as exc:
+                    extract_errs.append(exc)
+                finally:
+                    extract_done.set()
+
+            tb = threading.Thread(target=run_build)
+            tb.start()
+            self.assertTrue(read_item_done.wait(timeout=5.0))
+            te = threading.Thread(target=run_extract)
+            te.start()
+            # extract MUST block behind build_mod's project_export_lock while build_mod pauses mid-snapshot
+            self.assertFalse(extract_done.wait(timeout=0.08))
+            tb.join(timeout=5.0)
+            te.join(timeout=5.0)
+
+            self.assertEqual(build_errs, [])
+            self.assertEqual(extract_errs, [])
+            st_after = ext_proj.stat()
+            self.assertEqual((st_after.st_dev, st_after.st_ino), orig_fs_id)
+
+            built_w = gb.read_bin(out_conc / "GameData" / "Item.bin").table("アイテム").rows[w_idx].values["威力"]
+            built_sk = gb.read_bin(out_conc / "GameData" / "Skill.bin").table("スキル").rows[sk_idx].values["引数１"]
+            self.assertEqual((built_w, built_sk), (7, 1))
+
+            out_after_ext = t / "ext_conc_out_after"
+            mp.build_mod(ROOT, ext_proj, out_after_ext)
+            post_w = gb.read_bin(out_after_ext / "GameData" / "Item.bin").table("アイテム").rows[w_idx].values["威力"]
+            post_sk = gb.read_bin(out_after_ext / "GameData" / "Skill.bin").table("スキル").rows[sk_idx].values["引数１"]
+            self.assertEqual((post_w, post_sk), (8, 2))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX flock tests require POSIX platform")
+    def test_posix_project_export_lock_timeouts_and_deadline_recheck(self):
+        import errno
+        import fcntl
+        import hashlib
+        import subprocess
+        import time
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # POSIX cross-process flock honors timeout_sec with LOCK_NB
+            posix_proj = t / "posix_lock_proj"
+            posix_proj.mkdir()
+            lock_key = mp._canonical_project_lock_key(posix_proj)
+            lock_name = f"fefw-proj-{hashlib.sha256(lock_key.encode('utf-8')).hexdigest()[:24]}.lock"
+            lock_path = Path(tempfile.gettempdir()) / lock_name
+            holder_code = (
+                "import fcntl, sys\n"
+                "p = sys.argv[1]\n"
+                "with open(p, 'a+b') as fh:\n"
+                "    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+                "    sys.stdout.write('LOCKED\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.stdin.read()\n"
+            )
+            with subprocess.Popen(
+                [sys.executable, "-c", holder_code, str(lock_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None and proc.stdin is not None
+                    line = proc.stdout.readline().strip()
+                    self.assertEqual(line, "LOCKED")
+                    t1 = time.monotonic()
+                    with self.assertRaises(TimeoutError):
+                        with mp.project_export_lock(posix_proj, timeout_sec=0.05):
+                            pass
+                    elapsed_posix = time.monotonic() - t1
+                    self.assertGreaterEqual(elapsed_posix, 0.04)
+                    self.assertLess(elapsed_posix, 0.25)
+                    proc.stdin.close()
+                    self.assertEqual(proc.wait(timeout=5.0), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+            with mp.project_export_lock(posix_proj, timeout_sec=0.2):
+                pass
+
+            # Round-9 P3: File lock retry rechecks deadline BEFORE retrying and supports timeout_sec=0
+            clk = {"now": 100.0, "free": False}
+            flock_modes: list[int] = []
+            sleeps: list[float] = []
+
+            def fake_monotonic():
+                return clk["now"]
+
+            def fake_sleep(dt):
+                sleeps.append(dt)
+                clk["now"] = 100.09
+                clk["free"] = True
+
+            def fake_flock(fd, op):
+                flock_modes.append(op)
+                if op & fcntl.LOCK_UN:
+                    return
+                if not clk["free"]:
+                    raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+            p3_proj = t / "p3_deadline_proj"
+            p3_proj.mkdir()
+            with mock.patch.object(mp.time, "monotonic", side_effect=fake_monotonic), \
+                 mock.patch.object(mp.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(fcntl, "flock", side_effect=fake_flock):
+                with self.assertRaises(TimeoutError):
+                    with mp.project_export_lock(p3_proj, timeout_sec=0.05):
+                        pass
+            self.assertEqual(flock_modes, [fcntl.LOCK_EX | fcntl.LOCK_NB])
+            self.assertEqual(len(sleeps), 1)
+
+            flock_modes.clear()
+            sleeps.clear()
+            clk["now"] = 200.0
+            clk["free"] = False
+            with mock.patch.object(mp.time, "monotonic", side_effect=fake_monotonic), \
+                 mock.patch.object(mp.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(fcntl, "flock", side_effect=fake_flock):
+                with self.assertRaises(TimeoutError):
+                    with mp.project_export_lock(p3_proj, timeout_sec=0):
+                        pass
+                self.assertEqual(flock_modes, [fcntl.LOCK_EX | fcntl.LOCK_NB])
+                self.assertEqual(sleeps, [])
+
+                flock_modes.clear()
+                clk["free"] = True
+                with mp.project_export_lock(p3_proj, timeout_sec=0):
+                    pass
+                self.assertEqual(flock_modes, [fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_UN])
+
+    def test_round10_p1_p2_extract_rollback_direct_mixed_edit_and_extract_msbt_roundtrip(self):
+        import re
+        import shutil
+        from unittest import mock
+        import item_config as ic
+
+        if (
+            not (GAMEDATA / "Item.bin").is_file()
+            or not (CNZH / "Item.msbt.zst").is_file()
+        ):
+            self.skipTest("Vanilla fixtures missing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Prepare source mod with mixed entry (literal {0} + real arg {1} + suffix)
+            src_mod = t / "r10_src_mod"
+            (src_mod / "GameData").mkdir(parents=True)
+            (src_mod / "Msg" / "CNzh").mkdir(parents=True)
+            shutil.copy2(GAMEDATA / "Item.bin", src_mod / "GameData" / "Item.bin")
+
+            mdoc = msbt.load_doc(str(CNZH / "Item.msbt.zst"))
+            mixed_lbl = "MIID_H_IronSword"
+            mixed_segs = ["字面{0}与参数", 1, "保留后缀"]
+            mdoc.set_segments(mixed_lbl, mixed_segs)
+            orig_mixed_bytes = mdoc.txt_entries[mdoc.labels[mixed_lbl]]
+            self.assertIn(b"{0}", orig_mixed_bytes)
+            self.assertIn(b"\x0e\x01\x00\x01\x00\x00\x00", orig_mixed_bytes)
+            self.assertIn("保留后缀".encode("utf-8"), orig_mixed_bytes)
+            msbt.save_doc(mdoc, str(src_mod / "Msg" / "CNzh" / "Item.msbt.zst"))
+
+            # Round-10 P2 #2: extract_mod_project -> build_mod preserves literal {0}, arg ID, and suffix
+            direct_proj = t / "r10_direct_proj"
+            mp.extract_mod_project(ROOT, src_mod, direct_proj)
+            direct_built = t / "r10_direct_built"
+            mp.build_mod(ROOT, direct_proj, direct_built)
+            direct_doc = msbt.load_doc(str(direct_built / "Msg" / "CNzh" / "Item.msbt.zst"))
+            self.assertEqual(direct_doc.txt_entries[direct_doc.labels[mixed_lbl]], orig_mixed_bytes)
+
+            # Round-10 P2 #1a: Direct edit of mixed entry preserves literal {0} vs real {1}
+            s_edit = ic.ItemConfigSession(ROOT, src_mod)
+            s_edit.set_msg_text(mixed_lbl, "新增前缀字面{0}与参数{1}保留后缀")
+            s_edit.export_project(direct_proj)
+            edited_built = t / "r10_edited_built"
+            mp.build_mod(ROOT, direct_proj, edited_built)
+            edited_doc = msbt.load_doc(str(edited_built / "Msg" / "CNzh" / "Item.msbt.zst"))
+            edited_bytes = edited_doc.txt_entries[edited_doc.labels[mixed_lbl]]
+            expected_edited = msbt.encode_utf8_arg_segments(["新增前缀字面{0}与参数", 1, "保留后缀"])
+            self.assertEqual(edited_bytes, expected_edited)
+
+            # Round-10 P2 #1b: Manual JSON edit out-of-sync with arg_segments raises explicit error
+            msg_json_path = direct_proj / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json"
+            conflict_obj = json.loads(msg_json_path.read_text(encoding="utf-8"))
+            conflict_obj["modified"][mixed_lbl] = "手改文字但未改分段{0}与参数{1}保留后缀"
+            msg_json_path.write_text(json.dumps(conflict_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx_conflict:
+                mp.build_mod(ROOT, direct_proj, t / "r10_conflict_built")
+            self.assertIn(mixed_lbl, str(ctx_conflict.exception))
+            self.assertIn("arg_segments", str(ctx_conflict.exception))
+
+            # Round-10 P1a: KeyboardInterrupt mid-extract commit restores original project & cleans backup
+            proj_kb = t / "r10_proj_kb"
+            mp.extract_mod_project(ROOT, src_mod, proj_kb, name="orig-proj")
+            orig_manifest_bytes = (proj_kb / "mod.json").read_bytes()
+            orig_msg_patch_bytes = (proj_kb / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").read_bytes()
+            kb_inode = proj_kb.stat().st_ino
+
+            orig_replace = mp.os.replace
+
+            def kb_interrupt_replace(src, dst):
+                src_p = Path(src)
+                dst_p = Path(dst)
+                # Interrupt while installing staged item back into proj_kb (after old entries moved to backup)
+                if dst_p.parent == proj_kb and ".stg-" in str(src_p.parent):
+                    raise KeyboardInterrupt("simulated Ctrl+C")
+                return orig_replace(src, dst)
+
+            with mock.patch.object(mp.os, "replace", side_effect=kb_interrupt_replace):
+                with self.assertRaises(KeyboardInterrupt):
+                    mp.extract_mod_project(ROOT, src_mod, proj_kb, name="new-proj")
+
+            self.assertEqual(proj_kb.stat().st_ino, kb_inode)
+            self.assertEqual((proj_kb / "mod.json").read_bytes(), orig_manifest_bytes)
+            self.assertEqual(
+                (proj_kb / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").read_bytes(),
+                orig_msg_patch_bytes,
+            )
+            self.assertEqual([p for p in t.iterdir() if p.name.startswith(f".{proj_kb.name}.bak-")], [])
+
+            # Round-10 P1b: When rollback itself fails, backup directory is preserved & surfaced in error
+            def fail_commit_and_rollback(src, dst):
+                src_p = Path(src)
+                dst_p = Path(dst)
+                if dst_p.parent == proj_kb and ".stg-" in str(src_p.parent):
+                    raise OSError("disk commit failure")
+                if dst_p.parent == proj_kb and ".bak-" in str(src_p.parent):
+                    raise OSError("rollback restore failure")
+                return orig_replace(src, dst)
+
+            with mock.patch.object(mp.os, "replace", side_effect=fail_commit_and_rollback):
+                with self.assertRaises(RuntimeError) as ctx_rb:
+                    mp.extract_mod_project(ROOT, src_mod, proj_kb, name="new-proj-2")
+
+            m_bak = re.search(r"([^\s；;]+\.bak-[^\s；;]+)", str(ctx_rb.exception))
+            self.assertIsNotNone(m_bak)
+            preserved_bak = Path(m_bak.group(1))
+            self.assertTrue(preserved_bak.is_dir())
+            self.assertEqual((preserved_bak / "mod.json").read_bytes(), orig_manifest_bytes)
+            self.assertEqual(
+                (preserved_bak / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").read_bytes(),
+                orig_msg_patch_bytes,
+            )
 
 
 if __name__ == "__main__":

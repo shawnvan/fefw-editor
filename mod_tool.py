@@ -18,6 +18,7 @@ import sys
 from typing import Any
 
 import gamedata_bin as gb
+import item_config as ic
 import map_config as mc
 import mod_project as mp
 
@@ -48,8 +49,8 @@ def _summarize_table_diff(tdiff: dict[str, Any]) -> str:
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
-    van_dir: Path = args.vanilla_dir
-    mod_dir: Path = args.mod_dir
+    van_dir: Path = mp._find_vanilla_gamedata(args.vanilla_dir)
+    mod_dir: Path = mp.resolve_mod_gamedata_dir(args.mod_dir)
     out_dir: Path | None = args.out
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -199,6 +200,58 @@ def cmd_map_preset(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_item_list(args: argparse.Namespace) -> int:
+    mod_root = args.mod if args.mod is not None else ic.default_mod_dir()
+    sess = ic.ItemConfigSession(args.vanilla_root, mod_root)
+    q = (args.search or "").strip().lower()
+    shown = 0
+    for idx, row in enumerate(sess.items_table().rows):
+        st = sess.row_status(idx)
+        if args.only_mod and st.origin_status == "vanilla":
+            continue
+        if q and q not in f"{row.key} {st.zh_name} {st.kind_label}".lower():
+            continue
+        print(
+            f"[{idx:4d}] {st.origin_status:12s} | {st.kind_label:10s} | "
+            f"{st.zh_name or '-':16s} | {row.key}"
+        )
+        shown += 1
+        if args.limit > 0 and shown >= args.limit:
+            break
+    print(f"Shown {shown} items (total={len(sess.items_table().rows)})")
+    return 0
+
+
+def cmd_item_show(args: argparse.Namespace) -> int:
+    mod_root = args.mod if args.mod is not None else ic.default_mod_dir()
+    sess = ic.ItemConfigSession(args.vanilla_root, mod_root)
+    row = sess.find_item_row(args.iid)
+    if row is None:
+        print(f"Item not found: {args.iid}", file=sys.stderr)
+        return 1
+    linked = sess.linked_entity_info(row)
+    if linked.get("legion"):
+        lrow = linked["legion"]["row"]
+        linked["legion"] = {
+            "lid": linked["legion"]["lid"],
+            "name": linked["legion"]["name"],
+            "help": linked["legion"]["help"],
+            "data": gb.row_to_dict(lrow),
+            "gambit": linked["legion"]["gambit"],
+            "extra_skills": linked["legion"]["extra_skills"],
+        }
+    out = {
+        "key": row.key,
+        "zh_name": sess.item_name(row.key),
+        "help_preview": sess.item_help_preview(row),
+        "references": sess.find_item_references(row.key),
+        "linked_entity": linked,
+        "data": gb.row_to_dict(row),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -251,6 +304,20 @@ def main(argv: list[str] | None = None) -> int:
     p_mp.add_argument("--add-drop", default="")
     p_mp.add_argument("--project-out", type=Path, default=None)
     p_mp.set_defaults(func=cmd_map_preset)
+
+    p_il = sub.add_parser("item-list", help="List Item.bin entries with localized names")
+    p_il.add_argument("vanilla_root", type=Path)
+    p_il.add_argument("--mod", type=Path, default=None)
+    p_il.add_argument("--search", default="")
+    p_il.add_argument("--only-mod", action="store_true")
+    p_il.add_argument("--limit", type=int, default=50)
+    p_il.set_defaults(func=cmd_item_list)
+
+    p_is = sub.add_parser("item-show", help="Show full Item.bin entry, help text, and references")
+    p_is.add_argument("vanilla_root", type=Path)
+    p_is.add_argument("iid")
+    p_is.add_argument("--mod", type=Path, default=None)
+    p_is.set_defaults(func=cmd_item_show)
 
     args = parser.parse_args(argv)
     return args.func(args)

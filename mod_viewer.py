@@ -5,6 +5,7 @@ Run:
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import queue
@@ -14,7 +15,10 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import gamedata_bin as gb
+import item_config as ic
+from item_config_ui import ItemConfigEditorFrame
 from map_config_ui import MapConfigEditorFrame
+import mod_project as mp
 import msbt
 
 HERE = Path(__file__).resolve().parent
@@ -150,18 +154,35 @@ def _summarize_tdiff(td: dict[str, Any]) -> str:
 
 
 class ModViewerApp(tk.Tk):
-    def __init__(self, vanilla_dir: Path | None = None, mod_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        vanilla_dir: Path | None = None,
+        mod_dir: Path | None = None,
+        initial_mode: str | None = None,
+    ) -> None:
         super().__init__()
         self.title("FEFW GameData / Mod 数据解析浏览器")
         self.geometry("1380x860")
         self.minsize(1040, 680)
         self.configure(bg=PALETTE["bg"])
 
-        self.vanilla_dir = vanilla_dir or (HERE / "GameData")
-        default_mod = HERE / "FEFW-Veyle" / "romfs" / "GameData"
-        self.mod_dir = mod_dir or (default_mod if default_mod.is_dir() else None)
+        self.vanilla_dir = mp._find_vanilla_gamedata(vanilla_dir) if vanilla_dir else (HERE / "GameData")
+        default_mod_root = ic.default_mod_dir()
+        if mod_dir is not None:
+            self.mod_dir = mp.resolve_mod_gamedata_dir(mod_dir)
+        elif default_mod_root is not None:
+            self.mod_dir = mp.resolve_mod_gamedata_dir(default_mod_root)
+        else:
+            self.mod_dir = None
 
-        self._mode = tk.StringVar(value="diff" if self.mod_dir else "browse")
+        if initial_mode:
+            mode_val = initial_mode
+        elif default_mod_root == ic.DEFAULT_MYMOD_DIR and mod_dir is None:
+            mode_val = "item_edit"
+        else:
+            mode_val = "diff" if self.mod_dir else "browse"
+
+        self._mode = tk.StringVar(value=mode_val)
         self._filter_status = tk.StringVar(value="全部")
         self._search_var = tk.StringVar()
         self._only_changed_fields = tk.BooleanVar(value=False)
@@ -181,6 +202,7 @@ class ModViewerApp(tk.Tk):
 
         self._setup_style()
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_initial()
 
     def _setup_style(self) -> None:
@@ -229,6 +251,7 @@ class ModViewerApp(tk.Tk):
             ("browse", "GameData 全量浏览"),
             ("terrain", "地图地形 / 宝箱"),
             ("map_edit", "地图配置编辑"),
+            ("item_edit", "Item.bin 浏览与编辑"),
         ):
             ttk.Radiobutton(mode_box, text=lbl, value=val, variable=self._mode,
                             command=self._on_mode_change).pack(side="left", padx=(10, 0))
@@ -259,6 +282,7 @@ class ModViewerApp(tk.Tk):
         self._paned.pack(fill="both", expand=True)
         paned = self._paned
         self._map_editor: MapConfigEditorFrame | None = None
+        self._item_editor: ItemConfigEditorFrame | None = None
 
         # Pane 1: file list
         left = ttk.Frame(paned, style="Card.TFrame", padding=8)
@@ -372,36 +396,98 @@ class ModViewerApp(tk.Tk):
 
     # ------------------------------------------------------------------ loading
     def _load_initial(self) -> None:
-        self._reload()
+        if self._mode.get() in ("map_edit", "item_edit"):
+            self._on_mode_change()
+        else:
+            self._reload()
+        self.after(100, self._bring_to_front)
+
+    def _bring_to_front(self) -> None:
+        if self.state() == "withdrawn":
+            return
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(200, lambda: self.attributes("-topmost", False))
+        self.focus_force()
+
+    def _unsaved_editor_parts(self, *, editors: tuple[str, ...] = ("item_edit", "map_edit")) -> list[str]:
+        parts: list[str] = []
+        if "item_edit" in editors and self._item_editor is not None and self._item_editor.has_unsaved_changes():
+            assert self._item_editor.session is not None
+            items = ", ".join(self._item_editor.session.unsaved_summary())
+            parts.append(f"• Item.bin 编辑器: {items}")
+        if "map_edit" in editors and self._map_editor is not None and self._map_editor.session is not None:
+            nb, nt = self._map_editor.session.dirty_summary()
+            if nb or nt:
+                parts.append(f"• 地图配置编辑器: {nb} 个 .bin / {nt} 张地形")
+        return parts
+
+    def _confirm_discard_unsaved(self, action_label: str, *, editors: tuple[str, ...] = ("item_edit", "map_edit")) -> bool:
+        parts = self._unsaved_editor_parts(editors=editors)
+        if not parts:
+            return True
+        return bool(
+            messagebox.askyesno(
+                "存在未保存的修改",
+                f"当前存在尚未保存/导出的编辑内容：\n"
+                + "\n".join(parts)
+                + f"\n\n执行「{action_label}」将会重新加载并丢弃这些修改，确认继续吗？",
+                parent=self,
+            )
+        )
+
+    def _on_close(self) -> None:
+        if not self._confirm_discard_unsaved("退出程序"):
+            return
+        self.destroy()
+
+    def set_vanilla_dir(self, path: Path) -> bool:
+        editors = tuple(
+            e for e, ed in (("map_edit", self._map_editor), ("item_edit", self._item_editor)) if ed is not None
+        )
+        if editors and not self._confirm_discard_unsaved("切换基线目录", editors=editors):
+            return False
+        self.vanilla_dir = mp._find_vanilla_gamedata(path)
+        self.van_lbl.configure(text=f"基线目录: {self.vanilla_dir}")
+        self._bin_cache.clear()
+        self._diff_cache.clear()
+        if self._map_editor is not None:
+            self._load_map_editor()
+        if self._item_editor is not None:
+            self._load_item_editor()
+        if self._mode.get() not in ("map_edit", "item_edit"):
+            self._reload()
+        return True
+
+    def set_mod_dir(self, path: Path) -> bool:
+        editors = tuple(
+            e for e, ed in (("map_edit", self._map_editor), ("item_edit", self._item_editor)) if ed is not None
+        )
+        if editors and not self._confirm_discard_unsaved("切换 Mod 目录", editors=editors):
+            return False
+        self.mod_dir = mp.resolve_mod_gamedata_dir(path)
+        self.mod_lbl.configure(text=f"Mod 目录: {self.mod_dir}")
+        self._bin_cache.clear()
+        self._diff_cache.clear()
+        if self._map_editor is not None:
+            self._load_map_editor()
+        if self._item_editor is not None:
+            self._load_item_editor()
+        if self._mode.get() not in ("map_edit", "item_edit"):
+            self._mode.set("diff")
+            self._reload()
+        return True
 
     def _pick_vanilla(self) -> None:
-        picked = filedialog.askdirectory(title="选择原版 GameData 目录", initialdir=str(HERE))
+        picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
         if picked:
-            self.vanilla_dir = Path(picked)
-            self.van_lbl.configure(text=f"基线目录: {self.vanilla_dir}")
-            self._bin_cache.clear()
-            self._diff_cache.clear()
-            if self._map_editor is not None:
-                self._load_map_editor()
-            self._reload()
+            self.set_vanilla_dir(Path(picked))
 
     def _pick_mod(self) -> None:
-        picked = filedialog.askdirectory(title="选择 Mod 的 GameData 目录", initialdir=str(HERE))
+        picked = filedialog.askdirectory(title="选择 Mod 目录（支持 romfs / g0-data / GameData）", initialdir=str(HERE))
         if picked:
-            p = Path(picked)
-            if (p / "romfs" / "GameData").is_dir():
-                p = p / "romfs" / "GameData"
-            elif (p / "GameData").is_dir():
-                p = p / "GameData"
-            self.mod_dir = p
-            self.mod_lbl.configure(text=f"Mod 目录: {self.mod_dir}")
-            self._bin_cache.clear()
-            self._diff_cache.clear()
-            if self._map_editor is not None:
-                self._load_map_editor()
-            if self._mode.get() != "map_edit":
-                self._mode.set("diff")
-            self._reload()
+            self.set_mod_dir(Path(picked))
 
     def _on_mode_change(self) -> None:
         mode = self._mode.get()
@@ -411,6 +497,8 @@ class ModViewerApp(tk.Tk):
             mode = "browse"
         if mode == "map_edit":
             self._paned.pack_forget()
+            if self._item_editor is not None:
+                self._item_editor.pack_forget()
             if self._map_editor is None:
                 self._map_editor = MapConfigEditorFrame(self._body, PALETTE, self.status_var.set)
                 self._map_editor.pack(fill="both", expand=True)
@@ -418,8 +506,21 @@ class ModViewerApp(tk.Tk):
             else:
                 self._map_editor.pack(fill="both", expand=True)
             return
+        if mode == "item_edit":
+            self._paned.pack_forget()
+            if self._map_editor is not None:
+                self._map_editor.pack_forget()
+            if self._item_editor is None:
+                self._item_editor = ItemConfigEditorFrame(self._body, PALETTE, self.status_var.set)
+                self._item_editor.pack(fill="both", expand=True)
+                self._load_item_editor()
+            else:
+                self._item_editor.pack(fill="both", expand=True)
+            return
         if self._map_editor is not None:
             self._map_editor.pack_forget()
+        if self._item_editor is not None:
+            self._item_editor.pack_forget()
         self._paned.pack(fill="both", expand=True)
         self._refresh_file_tree()
 
@@ -427,17 +528,29 @@ class ModViewerApp(tk.Tk):
         if self._map_editor is None:
             return
         van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
-        mod_root = None
-        if self.mod_dir:
-            mod_root = self.mod_dir.parent if self.mod_dir.name == "GameData" else self.mod_dir
+        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
         self._map_editor.load_session(van_root, mod_root)
+
+    def _load_item_editor(self) -> None:
+        if self._item_editor is None:
+            return
+        van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+        self._item_editor.load_session(van_root, mod_root)
 
     def _reload(self) -> None:
         if self._loading:
             return
         mode = self._mode.get()
         if mode == "map_edit":
+            if not self._confirm_discard_unsaved("重新解析", editors=("map_edit",)):
+                return
             self._load_map_editor()
+            return
+        if mode == "item_edit":
+            if not self._confirm_discard_unsaved("重新解析", editors=("item_edit",)):
+                return
+            self._load_item_editor()
             return
         if mode == "diff" and self.mod_dir and self.mod_dir.is_dir():
             self._loading = True
@@ -895,8 +1008,18 @@ class ModViewerApp(tk.Tk):
         self.json_text.insert("1.0", json.dumps(payload, ensure_ascii=False, indent=2))
 
 
-def main() -> int:
-    app = ModViewerApp()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="FEFW GameData / Mod 数据解析浏览器")
+    parser.add_argument("--vanilla", type=Path, default=None, help="原版根目录或 GameData 目录")
+    parser.add_argument("--mod", type=Path, default=None, help="Mod 目录（支持 romfs/、g0-data/ 或 GameData/）")
+    parser.add_argument(
+        "--mode",
+        choices=("diff", "browse", "terrain", "map_edit", "item_edit"),
+        default=None,
+        help="启动时直接进入的视图模式",
+    )
+    args = parser.parse_args(argv)
+    app = ModViewerApp(vanilla_dir=args.vanilla, mod_dir=args.mod, initial_mode=args.mode)
     app.mainloop()
     return 0
 

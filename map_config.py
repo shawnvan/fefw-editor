@@ -580,44 +580,58 @@ class MapConfigSession:
         return stats_report
 
     # ------------------------------------------------------------------ Export
-    def export_project(self, project_dir: Path, *, name: str = "custom-map-mod") -> dict[str, Any]:
-        """Write modified GameData/*.bin patches and Terrains/*.txt into a mod project."""
+    def export_project(self, project_dir: Path, *, name: str | None = None) -> dict[str, Any]:
+        """Write modified GameData/*.bin patches and Terrains/*.txt atomically while preserving unrelated manifest entries."""
         project_dir.mkdir(parents=True, exist_ok=True)
-        gd_patches: list[str] = []
-        terr_patches: list[str] = []
+        with mp.project_export_lock(project_dir):
+            manifest_path = project_dir / "mod.json"
+            manifest_raw = manifest_path.read_bytes() if manifest_path.is_file() else None
+            existing = mp.load_and_validate_manifest(manifest_path)
 
-        for rel in sorted(self._dirty_bins):
-            vbf = self._van_bins[rel]
-            cbf = self._cur_bins[rel]
-            patch = mp.build_bin_patch(vbf, cbf)
-            if not patch.get("tables"):
-                continue
-            out_p = project_dir / "patches" / "gamedata" / f"{rel}.patch.json"
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps(patch, ensure_ascii=False, indent=2), encoding="utf-8")
-            gd_patches.append(rel)
+            planned_writes: list[tuple[Path, bytes]] = []
+            written_gd: list[str] = []
+            written_terr: list[str] = []
 
-        for fname in sorted(self._dirty_terrains):
-            cur = self._cur_terrains[fname]
-            if cur == self._van_terrains.get(fname):
-                continue
-            out_t = project_dir / "patches" / "terrains" / f"{fname}.json"
-            out_t.parent.mkdir(parents=True, exist_ok=True)
-            out_t.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-            terr_patches.append(fname)
+            for rel in sorted(self._dirty_bins):
+                vbf = self._van_bins[rel]
+                cbf = self._cur_bins[rel]
+                patch = mp.build_bin_patch(vbf, cbf)
+                if not patch.get("tables"):
+                    continue
+                out_p = project_dir / "patches" / "gamedata" / f"{rel}.patch.json"
+                planned_writes.append((out_p, json.dumps(patch, ensure_ascii=False, indent=2).encode("utf-8")))
+                written_gd.append(rel)
 
-        manifest = {
-            "schema": 1,
-            "name": name,
-            "gamedata_patches": gd_patches,
-            "terrain_patches": terr_patches,
-            "msg_patches": [],
-            "asset_files_count": 0,
-        }
-        (project_dir / "mod.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return manifest
+            for fname in sorted(self._dirty_terrains):
+                cur = self._cur_terrains[fname]
+                if cur == self._van_terrains.get(fname):
+                    continue
+                out_t = project_dir / "patches" / "terrains" / f"{fname}.json"
+                planned_writes.append((out_t, json.dumps(cur, ensure_ascii=False, indent=2).encode("utf-8")))
+                written_terr.append(fname)
+
+            gd_patches = list(existing.get("gamedata_patches", []))
+            for rel in written_gd:
+                if rel not in gd_patches:
+                    gd_patches.append(rel)
+
+            terr_patches = list(existing.get("terrain_patches", []))
+            for fname in written_terr:
+                if fname not in terr_patches:
+                    terr_patches.append(fname)
+
+            manifest = dict(existing)
+            manifest["schema"] = existing.get("schema", 1)
+            manifest["name"] = name if name is not None else existing.get("name", "custom-map-mod")
+            manifest["gamedata_patches"] = gd_patches
+            manifest["terrain_patches"] = terr_patches
+            manifest.setdefault("msg_patches", [])
+            manifest.setdefault("asset_files_count", 0)
+            planned_writes.append((manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")))
+
+            project_dir.mkdir(parents=True, exist_ok=True)
+            mp.atomic_commit_files(planned_writes, expected_originals={manifest_path: manifest_raw})
+            return manifest
 
     def export_romfs(self, out_romfs_dir: Path, *, include_base_mod: bool = True) -> dict[str, int]:
         """Build modified .bin and Terrain files directly to a playable romfs/ directory."""
@@ -626,7 +640,7 @@ class MapConfigSession:
 
         if include_base_mod and self.mod_romfs and self.mod_romfs.is_dir():
             for src in sorted(self.mod_romfs.rglob("*")):
-                if not src.is_file() or src.name == ".DS_Store":
+                if not src.is_file() or mp.is_macos_metadata(src.name):
                     continue
                 rel = src.relative_to(self.mod_romfs)
                 dest = out_romfs_dir / rel

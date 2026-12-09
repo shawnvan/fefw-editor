@@ -7,7 +7,21 @@ to be read rather than assumed from position.
 """
 from __future__ import annotations
 
+import re
 import struct
+
+_ARG_TAG_RE = re.compile(r"\{(\d+)\}")
+
+
+def has_utf8_arg_tags(blob: bytes) -> bool:
+    """Return True if UTF-8 MSBT entry bytes contain an indexed FEFW argument control tag."""
+    i = 0
+    while i < len(blob) and blob[i]:
+        if (blob[i:i + 3] == b"\x0e\x01\x00" and i + 7 <= len(blob)
+                and blob[i + 4:i + 7] == b"\x00\x00\x00"):
+            return True
+        i += 1
+    return False
 
 
 def _raw(path: str) -> bytes:
@@ -57,6 +71,41 @@ def _utf8_argument_template(blob: bytes) -> str:
             i += 1
     parts.append(blob[start:i].decode("utf-8", "replace"))
     return "".join(parts)
+
+
+def split_utf8_arg_segments(blob: bytes) -> list[str | int]:
+    """Split UTF-8 MSBT entry bytes into literal text pieces and integer argument tag IDs."""
+    segments: list[str | int] = []
+    start = i = 0
+    while i < len(blob) and blob[i]:
+        if (blob[i:i + 3] == b"\x0e\x01\x00" and i + 7 <= len(blob)
+                and blob[i + 4:i + 7] == b"\x00\x00\x00"):
+            if i > start:
+                segments.append(blob[start:i].decode("utf-8", "replace"))
+            segments.append(int(blob[i + 3]))
+            i += 7
+            start = i
+        elif blob[i] in (0x0e, 0x0f):
+            raise ValueError(f"Unsupported item-help tag at byte {i}")
+        else:
+            i += 1
+    if i > start or not segments:
+        segments.append(blob[start:i].decode("utf-8", "replace"))
+    return segments
+
+
+def encode_utf8_arg_segments(segments: list[str | int]) -> bytes:
+    """Encode segment list (str literal text, int arg ID) directly into UTF-8 MSBT bytes."""
+    out = bytearray()
+    for seg in segments:
+        if isinstance(seg, bool) or not isinstance(seg, (str, int)):
+            raise ValueError(f"Invalid MSBT segment: {seg!r}")
+        if isinstance(seg, int):
+            out.extend(b"\x0e\x01\x00" + bytes([seg & 0xFF]) + b"\x00\x00\x00")
+        else:
+            out.extend(seg.encode("utf-8"))
+    out.append(0)
+    return bytes(out)
 
 
 def read(path: str, *, argument_labels: set[str] | None = None) -> dict[str, str]:
@@ -174,27 +223,52 @@ class MsbtDocument:
         ends = offs[1:] + [len(txt)]
         self.txt_entries: list[bytes] = [bytes(txt[offs[k]:ends[k]]) for k in range(cnt)]
 
-    def _encode_text(self, text: str) -> bytes:
+    def _encode_text(self, text: str, *, encode_args: bool = False) -> bytes:
         if self.utf16:
             return text.encode("utf-16-le") + b"\x00\x00"
+        if encode_args and _ARG_TAG_RE.search(text):
+            out = bytearray()
+            last = 0
+            for m in _ARG_TAG_RE.finditer(text):
+                out.extend(text[last:m.start()].encode("utf-8"))
+                out.extend(b"\x0e\x01\x00" + bytes([int(m.group(1)) & 0xFF]) + b"\x00\x00\x00")
+                last = m.end()
+            out.extend(text[last:].encode("utf-8"))
+            out.append(0)
+            return bytes(out)
         return text.encode("utf-8") + b"\x00"
 
-    def _decode_entry(self, blob: bytes) -> str:
+    def _decode_entry(self, blob: bytes, *, preserve_args: bool = False) -> str:
         if self.utf16:
             return strip_tags(blob.decode("utf-16-le", "replace")).split("\x00")[0].strip()
+        if preserve_args:
+            try:
+                return _utf8_argument_template(blob).strip()
+            except ValueError:
+                pass
         end = blob.find(b"\x00")
         s = blob[:end if end >= 0 else len(blob)].decode("utf-8", "replace")
         return s.split("\x0e")[0].strip()
 
-    def get_texts(self) -> dict[str, str]:
+    def get_texts(self, *, preserve_args: bool = False) -> dict[str, str]:
         return {
-            name: self._decode_entry(self.txt_entries[idx])
+            name: self._decode_entry(self.txt_entries[idx], preserve_args=preserve_args)
             for name, idx in self.labels.items()
             if 0 <= idx < len(self.txt_entries)
         }
 
-    def set_text(self, label: str, text: str) -> None:
-        blob = self._encode_text(text)
+    def label_has_arg_tag(self, label: str) -> bool:
+        if self.utf16 or label not in self.labels:
+            return False
+        idx = self.labels[label]
+        if not (0 <= idx < len(self.txt_entries)):
+            return False
+        return has_utf8_arg_tags(self.txt_entries[idx])
+
+    def arg_labels(self) -> set[str]:
+        return {lbl for lbl in self.labels if self.label_has_arg_tag(lbl)}
+
+    def _set_blob(self, label: str, blob: bytes) -> None:
         if label in self.labels:
             self.txt_entries[self.labels[label]] = blob
             return
@@ -202,6 +276,17 @@ class MsbtDocument:
         self.txt_entries.append(blob)
         self.labels[label] = new_idx
         self._append_auxiliary_entry()
+
+    def set_text(self, label: str, text: str, *, encode_args: bool = False) -> None:
+        blob = self._encode_text(text, encode_args=encode_args)
+        self._set_blob(label, blob)
+
+    def set_segments(self, label: str, segments: list[str | int]) -> None:
+        if self.utf16:
+            text = "".join(f"{{{s}}}" if isinstance(s, int) else s for s in segments)
+            self.set_text(label, text, encode_args=False)
+            return
+        self._set_blob(label, encode_utf8_arg_segments(segments))
 
     def remove_label(self, label: str) -> bool:
         if label not in self.labels:
@@ -313,6 +398,13 @@ def load_doc(path: str) -> MsbtDocument:
     return MsbtDocument(_raw(path))
 
 
+def load_doc_bytes(data: bytes, *, compressed: bool = False) -> MsbtDocument:
+    if compressed:
+        import zstandard
+        data = zstandard.ZstdDecompressor().decompressobj().decompress(data)
+    return MsbtDocument(data)
+
+
 def save_doc(doc: MsbtDocument, path: str, *, level: int = 19) -> None:
     raw = doc.to_bytes()
     if path.endswith(".zst"):
@@ -322,7 +414,98 @@ def save_doc(doc: MsbtDocument, path: str, *, level: int = 19) -> None:
         fh.write(raw)
 
 
-def diff_msbt(vanilla_path: str, mod_path: str) -> dict[str, dict[str, str]]:
+def _decode_doc_arg_entry(doc: MsbtDocument, label: str, *, replace_tilde: bool = False) -> str:
+    if not label or label not in doc.labels:
+        return ""
+    idx = doc.labels[label]
+    if not (0 <= idx < len(doc.txt_entries)):
+        return ""
+    blob = doc.txt_entries[idx]
+    if doc.utf16:
+        res = doc._decode_entry(blob)
+    else:
+        try:
+            res = _utf8_argument_template(blob).strip()
+        except ValueError:
+            res = doc._decode_entry(blob)
+    return res.replace("\ue201", "～") if replace_tilde else res
+
+
+def read_doc_arg_data(
+    doc: MsbtDocument,
+    *,
+    replace_tilde: bool = False,
+) -> tuple[dict[str, str], set[str], dict[str, list[str | int]]]:
+    """Read decoded argument texts, arg-tagged labels, and exact UTF-8 byte segments."""
+    texts: dict[str, str] = {}
+    arg_lbls: set[str] = set()
+    arg_segs: dict[str, list[str | int]] = {}
+    for label in doc.labels:
+        texts[label] = _decode_doc_arg_entry(doc, label, replace_tilde=replace_tilde)
+        if doc.label_has_arg_tag(label):
+            arg_lbls.add(label)
+            idx = doc.labels[label]
+            try:
+                arg_segs[label] = split_utf8_arg_segments(doc.txt_entries[idx])
+            except ValueError:
+                pass
+    return texts, arg_lbls, arg_segs
+
+
+def build_arg_diff_patch(
+    van_texts: dict[str, str],
+    van_arg_labels: set[str],
+    van_arg_segments: dict[str, list[str | int]],
+    cur_texts: dict[str, str],
+    cur_arg_labels: set[str],
+    cur_arg_segments: dict[str, list[str | int]],
+) -> dict | None:
+    """Build a structured per-entry MSBT patch preserving literal braces and argument tags."""
+    added = {k: v for k, v in cur_texts.items() if k not in van_texts}
+    modified = {
+        k: v for k, v in cur_texts.items()
+        if k in van_texts and (
+            van_texts[k] != v
+            or (k in cur_arg_labels) != (k in van_arg_labels)
+            or cur_arg_segments.get(k) != van_arg_segments.get(k)
+        )
+    }
+    removed = [k for k in van_texts if k not in cur_texts]
+    if not (added or modified or removed):
+        return None
+    rel_keys = set(added) | set(modified)
+    patch_arg_labels = sorted(k for k in rel_keys if k in cur_arg_labels)
+    patch_arg_segments = {
+        k: cur_arg_segments[k]
+        for k in patch_arg_labels
+        if k in cur_arg_segments
+    }
+    return {
+        "arg_labels": patch_arg_labels,
+        "arg_segments": patch_arg_segments,
+        "added": added,
+        "modified": modified,
+        "removed": removed,
+    }
+
+
+def diff_msbt(
+    vanilla_path: str,
+    mod_path: str,
+    *,
+    preserve_args: bool = False,
+    replace_tilde: bool = False,
+) -> dict:
+    if preserve_args:
+        van_doc = load_doc(vanilla_path) if vanilla_path else None
+        mod_doc = load_doc(mod_path)
+        if van_doc is not None:
+            van_t, van_a, van_s = read_doc_arg_data(van_doc, replace_tilde=replace_tilde)
+        else:
+            van_t, van_a, van_s = {}, set(), {}
+        mod_t, mod_a, mod_s = read_doc_arg_data(mod_doc, replace_tilde=replace_tilde)
+        return build_arg_diff_patch(van_t, van_a, van_s, mod_t, mod_a, mod_s) or {}
+
     van = read(vanilla_path) if vanilla_path else {}
     mod = read(mod_path)
     added = {k: v for k, v in mod.items() if k not in van}

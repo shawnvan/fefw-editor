@@ -871,11 +871,17 @@ class MapConfigEditorFrame(ttk.Frame):
         dest = filedialog.askdirectory(title="选择补丁工程保存目录")
         if not dest:
             return
-        manifest = self.session.export_project(Path(dest))
+        try:
+            manifest = self.session.export_project(Path(dest))
+        except Exception as exc:
+            self._set_status(f"导出补丁工程失败：{exc}")
+            messagebox.showerror("导出补丁工程失败", str(exc), parent=self)
+            return
         self._set_status(f"已导出补丁工程 -> {dest}")
         messagebox.showinfo(
             "导出成功",
             f"已生成补丁工程：\nGameData 补丁：{len(manifest['gamedata_patches'])} 个\n地形补丁：{len(manifest['terrain_patches'])} 个",
+            parent=self,
         )
 
     def _export_romfs(self) -> None:
@@ -887,9 +893,15 @@ class MapConfigEditorFrame(ttk.Frame):
         out_dir = Path(dest)
         if out_dir.name != "romfs":
             out_dir = out_dir / "romfs"
-        counts = self.session.export_romfs(out_dir)
+        try:
+            counts = self.session.export_romfs(out_dir)
+        except Exception as exc:
+            self._set_status(f"导出 romfs Mod 失败：{exc}")
+            messagebox.showerror("导出 romfs Mod 失败", str(exc), parent=self)
+            return
         self._set_status(f"已导出 romfs Mod -> {out_dir}")
         messagebox.showinfo(
             "导出成功",
             f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\n地形：{counts['terrains']} 个\n基础 Mod 文件：{counts.get('copied_mod_files', 0)} 个",
+            parent=self,
         )
