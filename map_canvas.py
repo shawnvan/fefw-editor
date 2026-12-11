@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable
@@ -103,10 +104,10 @@ class MapCanvasFrame(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
-        bar = ttk.Frame(self, padding=(6, 4))
+        bar = ttk.Frame(self, style="Card.TFrame", padding=(6, 6))
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
 
-        ttk.Label(bar, text="缩放:").pack(side="left")
+        ttk.Label(bar, text="缩放:", style="Card.TLabel").pack(side="left")
         zoom_cb = ttk.Combobox(
             bar,
             width=4,
@@ -127,7 +128,7 @@ class MapCanvasFrame(ttk.Frame):
             side="left", padx=3
         )
 
-        ttk.Label(bar, text="操作:").pack(side="left", padx=(8, 2))
+        ttk.Label(bar, text="操作:", style="Card.TLabel").pack(side="left", padx=(8, 2))
         mode_cb = ttk.Combobox(
             bar,
             width=12,
@@ -137,16 +138,17 @@ class MapCanvasFrame(ttk.Frame):
         )
         mode_cb.pack(side="left", padx=(0, 8))
 
-        ttk.Label(bar, textvariable=self.hover_var, foreground=self.palette["muted"]).pack(
-            side="left", fill="x", expand=True
-        )
+        self._hover_lbl = ttk.Label(bar, textvariable=self.hover_var, style="Muted.TLabel")
+        self._hover_lbl.pack(side="left", fill="x", expand=True)
 
         self.canvas = tk.Canvas(
             self,
-            bg="#12151c",
+            bg=self.palette.get("canvas_bg", "#12151c"),
             highlightthickness=1,
             highlightbackground=self.palette["border"],
             cursor="crosshair",
+            yscrollincrement=20,
+            xscrollincrement=20,
         )
         self.canvas.grid(row=1, column=0, sticky="nsew")
 
@@ -159,8 +161,12 @@ class MapCanvasFrame(ttk.Frame):
         self.canvas.bind("<Motion>", self._on_canvas_motion)
         self.canvas.bind("<Leave>", self._on_canvas_leave)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Shift-MouseWheel>", lambda e: self._on_wheel(e, force_x=True))
+        self.canvas.bind("<Button-4>", lambda e: self._on_wheel(e, steps=-2))
+        self.canvas.bind("<Button-5>", lambda e: self._on_wheel(e, steps=2))
 
-        legend = ttk.Frame(self, padding=(6, 3))
+        legend = ttk.Frame(self, style="Card.TFrame", padding=(6, 4))
         legend.grid(row=3, column=0, columnspan=2, sticky="ew")
         legend_items = [
             ("#4c8bf5", "我方"),
@@ -170,10 +176,45 @@ class MapCanvasFrame(ttk.Frame):
             ("#f4c44e", "宝箱/掉落"),
             ("#c97a3e", "破坏障碍"),
         ]
+        self._legend_swatches: list[tk.Canvas] = []
         for color, label in legend_items:
-            sw = tk.Canvas(legend, width=10, height=10, bg=color, highlightthickness=1, highlightbackground="#363d4f")
+            sw = tk.Canvas(
+                legend, width=10, height=10, bg=color,
+                highlightthickness=1, highlightbackground=self.palette["border"],
+            )
             sw.pack(side="left", padx=(0, 3))
-            ttk.Label(legend, text=label, foreground=self.palette["muted"]).pack(side="left", padx=(0, 10))
+            self._legend_swatches.append(sw)
+            ttk.Label(legend, text=label, style="Muted.TLabel").pack(side="left", padx=(0, 10))
+
+    def apply_theme(self, palette: dict[str, str], _fonts=None) -> None:
+        self.palette = dict(palette)
+        try:
+            self.canvas.configure(
+                bg=self.palette.get("canvas_bg", "#12151c"),
+                highlightbackground=self.palette["border"],
+            )
+            for sw in self._legend_swatches:
+                sw.configure(highlightbackground=self.palette["border"])
+        except tk.TclError:
+            pass
+        self.redraw()
+
+    def _on_wheel(self, event: tk.Event, *, steps: int | None = None, force_x: bool = False):
+        horiz = force_x or bool(getattr(event, "state", 0) & 0x1)
+        view = self.canvas.xview if horiz else self.canvas.yview
+        if view() == (0.0, 1.0):
+            return None
+        if steps is None:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            if sys.platform == "darwin":
+                steps = -1 if delta > 0 else 1
+            else:
+                s = max(1, abs(int(delta / 120)))
+                steps = -s if delta > 0 else s
+        (self.canvas.xview_scroll if horiz else self.canvas.yview_scroll)(steps * 2, "units")
+        return "break"
 
     @property
     def interaction_mode(self) -> str:
@@ -268,7 +309,7 @@ class MapCanvasFrame(ttk.Frame):
             self.canvas.create_text(m / 2, cy, text=str(z), fill=self.palette["faint"], font=("TkDefaultFont", 8))
 
         show_grid = self.show_grid_var.get()
-        grid_outline = "#2a303d" if show_grid else ""
+        grid_outline = self.palette.get("grid_line", "#2a303d") if show_grid else ""
 
         # 1. Terrain base tiles
         for z in range(height):

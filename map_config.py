@@ -4,12 +4,15 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import shutil
+import threading
 from typing import Any
 
 import fefw_core as core
 import gamedata_bin as gb
+import merge_adapters as ma
 import mod_project as mp
 import msbt
 
@@ -243,6 +246,7 @@ class MapConfigSession:
         self.catalog = GameCatalog(vanilla_root)
 
         self._van_bins: dict[str, gb.BinFile] = {}
+        self._base_bins: dict[str, gb.BinFile] = {}
         self._cur_bins: dict[str, gb.BinFile] = {}
         self._dirty_bins: set[str] = set()
 
@@ -251,6 +255,9 @@ class MapConfigSession:
         self._dirty_terrains: set[str] = set()
 
         self._stages: list[StageInfo] | None = None
+        self._edit_seq = 0
+        self._exported_project_snapshots: dict[tuple[int, int], dict[str, gb.BinFile]] = {}
+        self._export_lock = threading.Lock()
 
     def _load_bin(self, rel: str) -> gb.BinFile:
         if rel not in self._cur_bins:
@@ -259,10 +266,13 @@ class MapConfigSession:
             self._van_bins[rel] = vbf
             mod_p = (self.mod_romfs / "GameData" / rel) if self.mod_romfs else None
             if mod_p and mod_p.is_file():
-                self._cur_bins[rel] = gb.read_bin(mod_p)
-                if gb.diff_bins(vbf, self._cur_bins[rel])["tables"]:
+                bbf = gb.read_bin(mod_p)
+                self._base_bins[rel] = bbf
+                self._cur_bins[rel] = copy.deepcopy(bbf)
+                if gb.diff_bins(vbf, bbf)["tables"]:
                     self._dirty_bins.add(rel)
             else:
+                self._base_bins[rel] = copy.deepcopy(vbf)
                 self._cur_bins[rel] = copy.deepcopy(vbf)
         return self._cur_bins[rel]
 
@@ -286,6 +296,7 @@ class MapConfigSession:
 
     def mark_bin_dirty(self, rel: str) -> None:
         self._dirty_bins.add(rel)
+        self._edit_seq += 1
 
     def mark_terrain_dirty(self, terrain_name: str) -> None:
         self._dirty_terrains.add(f"{terrain_name}.txt")
@@ -581,42 +592,76 @@ class MapConfigSession:
 
     # ------------------------------------------------------------------ Export
     def export_project(self, project_dir: Path, *, name: str | None = None) -> dict[str, Any]:
-        """Write modified GameData/*.bin patches and Terrains/*.txt atomically while preserving unrelated manifest entries."""
+        """Write modified GameData/*.bin patches and Terrains/*.txt atomically via 3-way merge."""
+        project_dir = Path(project_dir)
         project_dir.mkdir(parents=True, exist_ok=True)
-        with mp.project_export_lock(project_dir):
+        st = os.stat(project_dir)
+        proj_fs_id = (st.st_dev, st.st_ino)
+
+        with self._export_lock, mp.project_export_lock(project_dir):
             manifest_path = project_dir / "mod.json"
             manifest_raw = manifest_path.read_bytes() if manifest_path.is_file() else None
             existing = mp.load_and_validate_manifest(manifest_path)
 
+            snap = self._exported_project_snapshots.get(proj_fs_id, {})
             planned_writes: list[tuple[Path, bytes]] = []
-            written_gd: list[str] = []
-            written_terr: list[str] = []
+            planned_unlinks: list[Path] = []
+            expected_originals: dict[Path, bytes | None] = {manifest_path: manifest_raw}
+            gd_patches = list(existing.get("gamedata_patches", []))
+            terr_patches = list(existing.get("terrain_patches", []))
 
-            for rel in sorted(self._dirty_bins):
+            candidate_rels = sorted(set(self._dirty_bins) | set(snap.keys()))
+            for rel in candidate_rels:
                 vbf = self._van_bins[rel]
                 cbf = self._cur_bins[rel]
-                patch = mp.build_bin_patch(vbf, cbf)
-                if not patch.get("tables"):
-                    continue
+                bbf = self._base_bins[rel]
                 out_p = project_dir / "patches" / "gamedata" / f"{rel}.patch.json"
-                planned_writes.append((out_p, json.dumps(patch, ensure_ascii=False, indent=2).encode("utf-8")))
-                written_gd.append(rel)
+                disk_raw = out_p.read_bytes() if out_p.is_file() else None
+                disk_bf: gb.BinFile | None = None
+                if disk_raw is not None:
+                    disk_patch = json.loads(disk_raw.decode("utf-8"))
+                    disk_bf = mp.apply_bin_patch(vbf, disk_patch)
+
+                if rel in snap:
+                    prev_bf = snap[rel]
+                elif disk_bf is not None:
+                    prev_bf = ma.reconcile_first_export_bin_baseline(vbf, disk_bf, bbf)
+                else:
+                    prev_bf = vbf
+
+                if not gb.diff_bins(prev_bf, cbf).get("tables"):
+                    continue
+                expected_originals[out_p] = disk_raw
+                if disk_bf is not None:
+                    merged_bytes, m_info = ma.merge_bin_three_way(prev_bf, disk_bf, cbf)
+                    if m_info.get("conflicts"):
+                        raise ValueError(f"导出补丁冲突 ({rel}): {m_info['conflicts'][:3]}")
+                    merged_bf = gb.read_bin(merged_bytes)
+                else:
+                    merged_bf = cbf
+
+                g_dups = ma.validate_growth_list_categories(merged_bf)
+                if g_dups:
+                    desc = "；".join(f"{d['group']} ({d['row']} x{d['count']})" for d in g_dups[:5])
+                    raise ValueError(f"导出成长表校验失败 ({rel})，分组存在重复类别: {desc}")
+
+                final_patch = mp.build_bin_patch(vbf, merged_bf)
+                if final_patch.get("tables"):
+                    planned_writes.append((out_p, json.dumps(final_patch, ensure_ascii=False, indent=2).encode("utf-8")))
+                    if rel not in gd_patches:
+                        gd_patches.append(rel)
+                else:
+                    if disk_raw is not None:
+                        planned_unlinks.append(out_p)
+                    gd_patches = [p for p in gd_patches if p != rel]
 
             for fname in sorted(self._dirty_terrains):
                 cur = self._cur_terrains[fname]
                 if cur == self._van_terrains.get(fname):
                     continue
                 out_t = project_dir / "patches" / "terrains" / f"{fname}.json"
+                expected_originals[out_t] = out_t.read_bytes() if out_t.is_file() else None
                 planned_writes.append((out_t, json.dumps(cur, ensure_ascii=False, indent=2).encode("utf-8")))
-                written_terr.append(fname)
-
-            gd_patches = list(existing.get("gamedata_patches", []))
-            for rel in written_gd:
-                if rel not in gd_patches:
-                    gd_patches.append(rel)
-
-            terr_patches = list(existing.get("terrain_patches", []))
-            for fname in written_terr:
                 if fname not in terr_patches:
                     terr_patches.append(fname)
 
@@ -630,7 +675,12 @@ class MapConfigSession:
             planned_writes.append((manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")))
 
             project_dir.mkdir(parents=True, exist_ok=True)
-            mp.atomic_commit_files(planned_writes, expected_originals={manifest_path: manifest_raw})
+            mp.atomic_commit_files(planned_writes, planned_unlinks, expected_originals=expected_originals)
+
+            new_snap = dict(snap)
+            for rel in candidate_rels:
+                new_snap[rel] = copy.deepcopy(self._cur_bins[rel])
+            self._exported_project_snapshots[proj_fs_id] = new_snap
             return manifest
 
     def export_romfs(self, out_romfs_dir: Path, *, include_base_mod: bool = True) -> dict[str, int]:

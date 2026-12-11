@@ -382,7 +382,8 @@ class GameDataBinTests(unittest.TestCase):
             out_romfs = t / "out_romfs"
             counts = sess.export_romfs(out_romfs)
             self.assertEqual(counts["gamedata"], 3)
-            self.assertEqual(counts["msg"], 1)
+            self.assertEqual(counts["msg"], 2)
+            self.assertTrue((out_romfs / "Msg" / "CNzh" / "Skill.msbt.zst").is_file())
 
             rebuilt = gb.read_bin(out_romfs / "GameData" / "Item.bin")
             self.assertEqual(len(rebuilt.table("アイテム").rows), 2909)
@@ -395,11 +396,12 @@ class GameDataBinTests(unittest.TestCase):
             out_proj = t / "proj"
             manifest = sess.export_project(out_proj)
             self.assertEqual(manifest["gamedata_patches"], ["Item.bin", "Legion.bin", "Skill.bin"])
-            self.assertEqual(manifest["msg_patches"], ["CNzh/Item.msbt.zst"])
+            self.assertEqual(manifest["msg_patches"], ["CNzh/Item.msbt.zst", "CNzh/Skill.msbt.zst"])
 
             # 2. Save back into a temporary copy of myMod g0-data and verify .plan + resources.bin sync
             copy_mod = t / "我画猪猪-主Mod"
             for sub in ("g0-data/GameData/Item.bin", "g0-data/GameData/Item.bin.plan",
+                        "g0-data/GameData/Skill.bin",
                         "g0-data/Msg/CNzh/Item.msbt.zst", "g0-data/Msg/CNzh/Item.msbt.zst.plan",
                         "g0-data/resources.bin", "resource-manifest.json"):
                 dst = copy_mod / sub
@@ -2284,6 +2286,248 @@ class GameDataBinTests(unittest.TestCase):
                 (preserved_bak / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").read_bytes(),
                 orig_msg_patch_bytes,
             )
+
+
+    def test_skill_config_parse_edit_clone_export_and_g0_sync(self):
+        import shutil
+        import zstandard
+        import g0_plan
+        import item_config as ic
+        import skill_config as skc
+
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Skill.bin").is_file():
+            self.skipTest("myMod Skill.bin not present")
+        if not (GAMEDATA / "Skill.bin").is_file() or not (CNZH / "Skill.msbt.zst").is_file():
+            self.skipTest("Vanilla Skill.bin / Skill.msbt.zst not present")
+
+        # 1. Helper round-trips: 2D skill list & range grid
+        parsed_2d = skc.parse_2d_skill_list("SID_弓 & SID_戦技[攻], SID_特効")
+        self.assertEqual(parsed_2d, [["SID_弓", "SID_戦技[攻]"], ["SID_特効"]])
+        self.assertEqual(skc.format_2d_skill_list(parsed_2d), "SID_弓 & SID_戦技[攻], SID_特効")
+        self.assertEqual(skc.parse_2d_skill_list('[{"x": 1}]') if False else skc.parse_2d_skill_list('[["A","B"],["C"]]'), [["A", "B"], ["C"]])
+
+        sess = ic.ItemConfigSession(ROOT, mymod_dir)
+        tbl = sess.skill_table()
+        self.assertIsNotNone(tbl)
+        self.assertEqual(len(tbl.rows), 3715)
+        self.assertGreater(len(sess.skill_dlc_rows()), 0)
+
+        # Cross-references check
+        refs = sess.find_skill_references("SID_G0_TH_Art_Ruptured_Heaven")
+        self.assertTrue(any("IID_G0_TH_Weapon_Sword_of_the_Creator" in s for s in refs["items"]))
+
+        # Status check on vanilla vs mod-added skill
+        hard_idx = next(i for i, r in enumerate(tbl.rows) if r.key == "SID_剛撃")
+        self.assertEqual(sess.skill_row_status(hard_idx).origin_status, "vanilla")
+        royal_idx = next(i for i, r in enumerate(tbl.rows) if r.key == "SID_G0_Royal")
+        self.assertEqual(sess.skill_row_status(royal_idx).origin_status, "mod_added")
+
+        # Range & blessing parsing
+        rt = sess.skill_range_table()
+        self.assertIsNotNone(rt)
+        cross_grp = next(g for g in rt.groups if g.name == "RID_クロス1")
+        grid_info = skc.parse_range_grid(cross_grp)
+        self.assertEqual(grid_info["height"], 3)
+        self.assertGreater(grid_info["active_count"], 0)
+
+        # Edit scalar, float multiplier, s16[] value, 2D skill array, bitmask, and MSBT text with {0} arg tag
+        abs_idx = next(i for i, r in enumerate(tbl.rows) if r.key == "SID_絶対防御" or r.values.get("名前") == "MSID_AbsoluteDefense")
+        abs_row = tbl.rows[abs_idx]
+        self.assertEqual(sess.skill_msg_text("MSID_AbsoluteDefense"), "绝对防御{0}")
+        sess.update_skill_row(
+            abs_row.key,
+            {
+                "物攻": 11,
+                "物攻#2": 1.25,
+                "値": "5, 10",
+                "必要スキル": "SID_剣 & SID_戦技[攻], SID_槍",
+                "表示": "0x000f",
+            },
+            name_zh="绝对防御改{0}",
+            help_zh="自定义说明文本",
+        )
+        self.assertTrue(sess._skill_dirty)
+        self.assertTrue(sess._skill_msg_dirty)
+        self.assertEqual(abs_row.values["物攻"], 11)
+        self.assertAlmostEqual(abs_row.values["物攻#2"], 1.25, places=5)
+        self.assertEqual(abs_row.values["値"], [5, 10])
+        self.assertEqual(abs_row.values["必要スキル"], [["SID_剣", "SID_戦技[攻]"], ["SID_槍"]])
+        self.assertEqual(abs_row.values["表示"], 0x000F)
+        self.assertEqual(sess.skill_msg_text("MSID_AbsoluteDefense"), "绝对防御改{0}")
+        self.assertTrue(sess.skill_msg_doc.label_has_arg_tag("MSID_AbsoluteDefense"))
+
+        # Clone, revert, reference-guarded delete, and clean delete
+        cloned_idx = sess.clone_skill_row(
+            hard_idx,
+            "SID_TEST_CUSTOM_ART",
+            new_name_label="MSID_TEST_CUSTOM_ART",
+            new_name_zh="测试自定义战技",
+            new_help_label="MSID_H_TEST_CUSTOM_ART",
+            new_help_zh="测试战技说明",
+        )
+        self.assertEqual(tbl.rows[cloned_idx].key, "SID_TEST_CUSTOM_ART")
+        self.assertEqual(sess.skill_name("SID_TEST_CUSTOM_ART"), "测试自定义战技")
+        with self.assertRaises(ValueError):
+            sess.delete_added_skill_row(hard_idx)
+        # Assign cloned skill to IID_木製の剣 -> deleting must fail and cite IID_木製の剣
+        sword_idx = next(i for i, r in enumerate(sess.items_table().rows) if r.key == "IID_木製の剣")
+        orig_sword_eq = list(sess.items_table().rows[sword_idx].values.get("装備スキル", []) or [])
+        sess.update_item_row(sword_idx, {"装備スキル": orig_sword_eq + ["SID_TEST_CUSTOM_ART"]})
+        with self.assertRaises(ValueError) as ref_ctx:
+            sess.delete_added_skill_row(cloned_idx)
+        self.assertIn("IID_木製の剣", str(ref_ctx.exception))
+        sess.update_item_row(sword_idx, {"装備スキル": orig_sword_eq})
+        self.assertTrue(sess.delete_added_skill_row(cloned_idx))
+        self.assertIsNone(sess.find_editable_skill_row("SID_TEST_CUSTOM_ART"))
+
+        # Edit range grid & blessing
+        new_grid = [list(r.values["範囲"]) for r in cross_grp.rows]
+        new_grid[1][6] = 2
+        sess.update_range_group("RID_クロス1", new_grid)
+        sess.update_blessing_row("MIR_マーズ", {"経験１": 30})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Export RomFS + Project & rebuild
+            out_romfs = t / "romfs"
+            cnt = sess.export_romfs(out_romfs)
+            self.assertGreaterEqual(cnt["gamedata"], 2)
+            self.assertGreaterEqual(cnt["msg"], 1)
+            re_skill = gb.read_bin(out_romfs / "GameData" / "Skill.bin")
+            re_abs = next(r for r in re_skill.table("スキル").rows if r.key == abs_row.key)
+            self.assertEqual(re_abs.values["物攻"], 11)
+            self.assertEqual(re_abs.values["値"], [5, 10])
+            self.assertEqual(re_abs.values["必要スキル"], [["SID_剣", "SID_戦技[攻]"], ["SID_槍"]])
+            re_mir = next(r for r in re_skill.table("加護").rows if r.key == "MIR_マーズ")
+            self.assertEqual(re_mir.values["経験１"], 30)
+            re_sdoc = msbt.load_doc(str(out_romfs / "Msg" / "CNzh" / "Skill.msbt.zst"))
+            self.assertTrue(re_sdoc.label_has_arg_tag("MSID_AbsoluteDefense"))
+            self.assertEqual(ic._decode_arg_text(re_sdoc, "MSID_AbsoluteDefense"), "绝对防御改{0}")
+
+            proj = t / "proj"
+            man = sess.export_project(proj)
+            self.assertIn("Skill.bin", man["gamedata_patches"])
+            self.assertIn("CNzh/Skill.msbt.zst", man["msg_patches"])
+            built = t / "built_romfs"
+            mp.build_mod(ROOT, proj, built)
+            built_sdoc = msbt.load_doc(str(built / "Msg" / "CNzh" / "Skill.msbt.zst"))
+            self.assertTrue(built_sdoc.label_has_arg_tag("MSID_AbsoluteDefense"))
+            self.assertEqual(ic._decode_arg_text(built_sdoc, "MSID_AbsoluteDefense"), "绝对防御改{0}")
+
+            # Save back to a G0 mod copy & verify Skill.bin.plan + Skill.msbt.zst.plan + resources.bin
+            copy_mod = t / "g0_copy"
+            for sub in (
+                "g0-data/GameData/Item.bin",
+                "g0-data/GameData/Item.bin.plan",
+                "g0-data/GameData/Skill.bin",
+                "g0-data/GameData/Skill.bin.plan",
+                "g0-data/Msg/CNzh/Skill.msbt.zst",
+                "g0-data/Msg/CNzh/Skill.msbt.zst.plan",
+                "g0-data/resources.bin",
+                "resource-manifest.json",
+            ):
+                dst = copy_mod / sub
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(mymod_dir / sub, dst)
+
+            g0_sess = ic.ItemConfigSession(ROOT, copy_mod)
+            g0_sess.update_skill_row("SID_剛撃", {"物攻": 9}, name_zh="刚击测试")
+            res = g0_sess.save_to_mod_dir()
+            self.assertTrue(res["g0_synced"])
+            self.assertFalse(g0_sess.has_unsaved_changes())
+
+            # Verify G0 plans match & apply cleanly against vanilla
+            dctx = zstandard.ZstdDecompressor()
+            van_skill_bytes = (GAMEDATA / "Skill.bin").read_bytes()
+            saved_skill_bytes = (copy_mod / "g0-data" / "GameData" / "Skill.bin").read_bytes()
+            skill_plan = g0_plan.plan_table(van_skill_bytes, saved_skill_bytes)
+            self.assertEqual(
+                (copy_mod / "g0-data" / "GameData" / "Skill.bin.plan").read_bytes(),
+                g0_plan.encode_table_plan(skill_plan),
+            )
+            merged_skill, skill_merge_info = g0_plan.merge_table(van_skill_bytes, saved_skill_bytes, skill_plan)
+            self.assertEqual(skill_merge_info["conflicts"], [])
+            self.assertEqual(
+                gb.diff_bins(gb.read_bin(merged_skill), gb.read_bin(saved_skill_bytes)),
+                {"tables": {}},
+            )
+
+            van_smsg_raw = dctx.decompress((CNZH / "Skill.msbt.zst").read_bytes())
+            saved_smsg_raw = dctx.decompress((copy_mod / "g0-data" / "Msg" / "CNzh" / "Skill.msbt.zst").read_bytes())
+            smsg_plan = g0_plan.plan_message(van_smsg_raw, saved_smsg_raw)
+            self.assertEqual(
+                (copy_mod / "g0-data" / "Msg" / "CNzh" / "Skill.msbt.zst.plan").read_bytes(),
+                g0_plan.encode_message_plan(smsg_plan),
+            )
+            merged_smsg, smsg_merge_info = g0_plan.merge_message(van_smsg_raw, saved_smsg_raw, smsg_plan)
+            self.assertEqual(smsg_merge_info["conflicts"], [])
+            self.assertEqual(
+                msbt.load_doc_bytes(merged_smsg).get_texts(),
+                msbt.load_doc_bytes(saved_smsg_raw).get_texts(),
+            )
+
+    def test_skill_config_gui_smoke_and_shared_session(self):
+        import tkinter as tk
+        from mod_viewer import ModViewerApp
+
+        mymod_dir = ROOT / "myMod" / "mods" / "我画猪猪-主Mod"
+        if not (mymod_dir / "g0-data" / "GameData" / "Skill.bin").is_file():
+            self.skipTest("myMod Skill.bin not present")
+        if not (GAMEDATA / "Skill.bin").is_file():
+            self.skipTest("Vanilla Skill.bin not present")
+
+        try:
+            app = ModViewerApp(vanilla_dir=ROOT, mod_dir=mymod_dir, initial_mode="item_edit")
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        app.withdraw()
+        try:
+            app.update_idletasks()
+            self.assertIsNotNone(app._item_editor)
+            shared_sess = app._item_editor.session
+            self.assertIsNotNone(shared_sess)
+
+            # Jump from Item editor to Skill editor via shared callback
+            app._open_skill_in_editor("SID_G0_TH_Art_Ruptured_Heaven")
+            app.update_idletasks()
+            self.assertIsNotNone(app._skill_editor)
+            self.assertIs(app._skill_editor.session, shared_sess)
+            self.assertIsNotNone(app._skill_editor._cur_skill_idx)
+            self.assertIn("SID_G0_TH_Art_Ruptured_Heaven", app._skill_editor.s_title.cget("text"))
+
+            # Edit skill in UI and verify shared session updates
+            app._skill_editor._svar("物攻").set("18")
+            app._skill_editor._s_name_zh_var.set("霸天改")
+            app._skill_editor._apply_skill_edit()
+            row = shared_sess.find_editable_skill_row("SID_G0_TH_Art_Ruptured_Heaven")
+            self.assertEqual(row.values["物攻"], 18)
+            self.assertEqual(shared_sess.skill_name("SID_G0_TH_Art_Ruptured_Heaven"), "霸天改")
+            self.assertTrue(app._item_editor.has_unsaved_changes())
+
+            # Exercise Ranges, Blessings, and DLC subviews
+            app._skill_editor._subview.set("ranges")
+            app._skill_editor._on_subview_change()
+            self.assertGreater(len(app._skill_editor.range_tree.get_children()), 0)
+            app._skill_editor.range_tree.selection_set("RID_クロス1")
+            app._skill_editor._on_range_select()
+            self.assertEqual(app._skill_editor._cur_range_name, "RID_クロス1")
+
+            app._skill_editor._subview.set("blessings")
+            app._skill_editor._on_subview_change()
+            self.assertEqual(len(app._skill_editor.blessing_tree.get_children()), 8)
+            app._skill_editor.blessing_tree.selection_set("MIR_マーズ")
+            app._skill_editor._on_blessing_select()
+            app._skill_editor.b_vars["経験１"].set("28")
+            app._skill_editor._apply_blessing_edit()
+            mir = next(r for r in shared_sess.skill_blessing_table().rows if r.key == "MIR_マーズ")
+            self.assertEqual(mir.values["経験１"], 28)
+
+            app._skill_editor._subview.set("dlc")
+            app._skill_editor._on_subview_change()
+            self.assertGreater(len(app._skill_editor.dlc_tree.get_children()), 0)
+        finally:
+            app.destroy()
 
 
 if __name__ == "__main__":

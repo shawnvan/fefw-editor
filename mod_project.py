@@ -260,7 +260,7 @@ def resolve_mod_data_root(path: Path) -> Path:
             return child
     if _find_child_dir_ci(path, "GameData") is not None or _find_child_dir_ci(path, "Msg") is not None:
         return path
-    if path.is_dir() and path.name.lower() == "gamedata":
+    if path.name.lower() == "gamedata":
         return path.parent
     mods_sub = _find_child_dir_ci(path, "mods")
     if mods_sub is not None:
@@ -425,12 +425,12 @@ def extract_mod_project(
                     van_msg_dir = _find_vanilla_msg_dir(vanilla_root, lang)
                     van_msg = (van_msg_dir / fname) if van_msg_dir else None
                     if van_msg and van_msg.is_file():
-                        is_item_msbt = (fname == "Item.msbt.zst")
+                        is_arg_msbt = fname in ("Item.msbt.zst", "Skill.msbt.zst")
                         diff = msbt.diff_msbt(
                             str(van_msg),
                             str(mod_file),
-                            preserve_args=is_item_msbt,
-                            replace_tilde=is_item_msbt,
+                            preserve_args=is_arg_msbt,
+                            replace_tilde=is_arg_msbt,
                         )
                         if diff:
                             out_m = stage_dir / "patches" / "msg" / lang / f"{fname}.json"
@@ -445,7 +445,7 @@ def extract_mod_project(
                         tpl_dest.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(mod_file, tpl_dest)
                         tpl_payload: dict[str, Any] = {"template": f"templates/Msg/{lang}/{fname}"}
-                        if fname == "Item.msbt.zst":
+                        if fname in ("Item.msbt.zst", "Skill.msbt.zst"):
                             texts, tpl_arg_labels, tpl_arg_segs = msbt.read_doc_arg_data(
                                 msbt.load_doc(str(mod_file)), replace_tilde=True,
                             )
@@ -538,6 +538,199 @@ def _read_project_snapshot(project_dir: Path) -> dict[str, Any]:
     }
 
 
+def _apply_msg_patch_entry(
+    target_doc: msbt.MsbtDocument,
+    label: str,
+    text_val: str,
+    *,
+    encode_args: bool,
+    arg_segments_map: dict[str, Any],
+    patch_label: str = "",
+) -> None:
+    if label in arg_segments_map:
+        segs = arg_segments_map[label]
+        if (
+            not isinstance(segs, list)
+            or any(isinstance(s, bool) or not isinstance(s, (str, int)) for s in segs)
+        ):
+            raise ValueError(
+                f"文本补丁 {patch_label} 中的条目 {label!r} arg_segments 格式无效"
+            )
+        rendered = (
+            "".join(f"{{{s}}}" if isinstance(s, int) else s for s in segs)
+            .strip()
+            .replace("\ue201", "～")
+        )
+        if rendered != text_val:
+            raise ValueError(
+                f"文本补丁 {patch_label} 中的条目 {label!r} 文本与 arg_segments 不一致，"
+                f"请同步修改文本与 arg_segments"
+            )
+        target_doc.set_segments(label, segs)
+        return
+    target_doc.set_text(label, text_val, encode_args=encode_args)
+
+
+def apply_msg_patch_to_doc(
+    target_doc: msbt.MsbtDocument,
+    pdata: dict[str, Any],
+    *,
+    patch_label: str = "",
+) -> None:
+    """Apply an MSBT delta patch dict (`added`/`modified`/`removed` + arg metadata) to `target_doc` in-place."""
+    global_encode_args = bool(pdata.get("encode_args", False))
+    arg_labels_raw = pdata.get("arg_labels")
+    has_arg_labels = isinstance(arg_labels_raw, list)
+    arg_labels_set = {str(x) for x in arg_labels_raw} if has_arg_labels else set()
+    arg_segments_raw = pdata.get("arg_segments")
+    arg_segments_map = arg_segments_raw if isinstance(arg_segments_raw, dict) else {}
+
+    def _entry_encode_args(label: str) -> bool:
+        if has_arg_labels:
+            return label in arg_labels_set
+        return global_encode_args
+
+    for k in pdata.get("removed", []):
+        target_doc.remove_label(k)
+    for k, v in pdata.get("modified", {}).items():
+        _apply_msg_patch_entry(
+            target_doc,
+            k,
+            v,
+            encode_args=_entry_encode_args(k),
+            arg_segments_map=arg_segments_map,
+            patch_label=patch_label,
+        )
+    for k, v in pdata.get("added", {}).items():
+        _apply_msg_patch_entry(
+            target_doc,
+            k,
+            v,
+            encode_args=_entry_encode_args(k),
+            arg_segments_map=arg_segments_map,
+            patch_label=patch_label,
+        )
+
+
+def apply_msg_template_patch_to_doc(
+    target_doc: msbt.MsbtDocument,
+    pdata: dict[str, Any],
+    *,
+    patch_label: str = "",
+) -> None:
+    """Apply a template-based MSBT patch (`template` + `texts` + arg metadata) to `target_doc` in-place."""
+    global_encode_args = bool(pdata.get("encode_args", False))
+    arg_labels_raw = pdata.get("arg_labels")
+    has_arg_labels = isinstance(arg_labels_raw, list)
+    arg_labels_set = {str(x) for x in arg_labels_raw} if has_arg_labels else set()
+    arg_segments_raw = pdata.get("arg_segments")
+    arg_segments_map = arg_segments_raw if isinstance(arg_segments_raw, dict) else {}
+
+    def _entry_encode_args(label: str) -> bool:
+        if has_arg_labels:
+            return label in arg_labels_set
+        return global_encode_args
+
+    texts = pdata.get("texts", {})
+    if has_arg_labels or arg_segments_map:
+        for k, v in texts.items():
+            segs = arg_segments_map.get(k)
+            want_enc = _entry_encode_args(k)
+            if k not in target_doc.labels:
+                _apply_msg_patch_entry(
+                    target_doc,
+                    k,
+                    v,
+                    encode_args=want_enc,
+                    arg_segments_map=arg_segments_map,
+                    patch_label=patch_label,
+                )
+            elif isinstance(segs, list):
+                _apply_msg_patch_entry(
+                    target_doc,
+                    k,
+                    v,
+                    encode_args=want_enc,
+                    arg_segments_map=arg_segments_map,
+                    patch_label=patch_label,
+                )
+            else:
+                cur_v = target_doc._decode_entry(
+                    target_doc.txt_entries[target_doc.labels[k]], preserve_args=want_enc,
+                )
+                if cur_v != v or target_doc.label_has_arg_tag(k) != want_enc:
+                    target_doc.set_text(k, v, encode_args=want_enc)
+        for k in list(target_doc.labels):
+            if k not in texts:
+                target_doc.remove_label(k)
+    else:
+        cur = target_doc.get_texts(preserve_args=global_encode_args)
+        for k, v in texts.items():
+            if cur.get(k) != v:
+                target_doc.set_text(k, v, encode_args=global_encode_args)
+        for k in list(cur):
+            if k not in texts:
+                target_doc.remove_label(k)
+
+
+def load_msg_patch_doc(
+    pdata: dict[str, Any],
+    *,
+    lang: str,
+    fname: str,
+    vanilla_root: Path | None = None,
+    project_dir: Path | None = None,
+    tpl_bytes: bytes | None = None,
+    tpl_rel: str | None = None,
+    base_van_doc: msbt.MsbtDocument | None = None,
+) -> msbt.MsbtDocument:
+    """Materialize an MSBT document from either a `template` patch or a delta patch."""
+    patch_label = f"{lang}/{fname}.json"
+    if tpl_bytes is None and isinstance(pdata.get("template"), str) and project_dir is not None:
+        tpl_rel = str(pdata["template"])
+        tpl_bytes = (project_dir / tpl_rel).read_bytes()
+
+    if tpl_bytes is not None:
+        doc = msbt.load_doc_bytes(tpl_bytes, compressed=bool(tpl_rel and tpl_rel.endswith(".zst")))
+        apply_msg_template_patch_to_doc(doc, pdata, patch_label=patch_label)
+        return doc
+
+    if base_van_doc is not None:
+        doc = copy.deepcopy(base_van_doc)
+    else:
+        if vanilla_root is None:
+            raise FileNotFoundError(f"Missing vanilla root for MSBT patch {patch_label}")
+        van_dir = _find_vanilla_msg_dir(vanilla_root, lang)
+        if not van_dir or not (van_dir / fname).is_file():
+            raise FileNotFoundError(f"Missing vanilla MSBT for {lang}/{fname}")
+        doc = msbt.load_doc(str(van_dir / fname))
+    apply_msg_patch_to_doc(doc, pdata, patch_label=patch_label)
+    return doc
+
+
+def resolve_project_gamedata_bin(
+    project_dir: Path,
+    van_gd: Path,
+    fname: str,
+) -> gb.BinFile | None:
+    """Resolve effective `GameData/<fname>` for a built project: patch > assets/romfs > vanilla."""
+    patch_p = project_dir / "patches" / "gamedata" / f"{fname}.patch.json"
+    if patch_p.is_file():
+        van_p = van_gd / fname
+        if van_p.is_file():
+            return apply_bin_patch(
+                gb.read_bin(van_p),
+                json.loads(patch_p.read_text(encoding="utf-8")),
+            )
+    asset_p = project_dir / "assets" / "romfs" / "GameData" / fname
+    if asset_p.is_file():
+        return gb.read_bin(asset_p)
+    van_p = van_gd / fname
+    if van_p.is_file():
+        return gb.read_bin(van_p)
+    return None
+
+
 def build_mod(
     vanilla_root: Path,
     project_dir: Path,
@@ -584,79 +777,14 @@ def build_mod(
 
     # 4. Apply Msg/<lang>/*.msbt.zst patches
     for lang, fname, pdata, tpl_bytes, tpl_rel in snapshot["msg_patches"]:
-        global_encode_args = bool(pdata.get("encode_args", False))
-        arg_labels_raw = pdata.get("arg_labels")
-        has_arg_labels = isinstance(arg_labels_raw, list)
-        arg_labels_set = {str(x) for x in arg_labels_raw} if has_arg_labels else set()
-        arg_segments_raw = pdata.get("arg_segments")
-        arg_segments_map = arg_segments_raw if isinstance(arg_segments_raw, dict) else {}
-
-        def _entry_encode_args(label: str) -> bool:
-            if has_arg_labels:
-                return label in arg_labels_set
-            return global_encode_args
-
-        def _apply_msg_entry(target_doc: msbt.MsbtDocument, label: str, text_val: str) -> None:
-            if label in arg_segments_map:
-                segs = arg_segments_map[label]
-                if (
-                    not isinstance(segs, list)
-                    or any(isinstance(s, bool) or not isinstance(s, (str, int)) for s in segs)
-                ):
-                    raise ValueError(
-                        f"文本补丁 {lang}/{fname}.json 中的条目 {label!r} arg_segments 格式无效"
-                    )
-                rendered = (
-                    "".join(f"{{{s}}}" if isinstance(s, int) else s for s in segs)
-                    .strip()
-                    .replace("\ue201", "～")
-                )
-                if rendered != text_val:
-                    raise ValueError(
-                        f"文本补丁 {lang}/{fname}.json 中的条目 {label!r} 文本与 arg_segments 不一致，"
-                        f"请同步修改文本与 arg_segments"
-                    )
-                target_doc.set_segments(label, segs)
-                return
-            target_doc.set_text(label, text_val, encode_args=_entry_encode_args(label))
-
-        if tpl_bytes is not None:
-            doc = msbt.load_doc_bytes(tpl_bytes, compressed=bool(tpl_rel and tpl_rel.endswith(".zst")))
-            texts = pdata.get("texts", {})
-            if has_arg_labels or arg_segments_map:
-                for k, v in texts.items():
-                    segs = arg_segments_map.get(k)
-                    want_enc = _entry_encode_args(k)
-                    if k not in doc.labels:
-                        _apply_msg_entry(doc, k, v)
-                    elif isinstance(segs, list):
-                        _apply_msg_entry(doc, k, v)
-                    else:
-                        cur_v = doc._decode_entry(doc.txt_entries[doc.labels[k]], preserve_args=want_enc)
-                        if cur_v != v or doc.label_has_arg_tag(k) != want_enc:
-                            doc.set_text(k, v, encode_args=want_enc)
-                for k in list(doc.labels):
-                    if k not in texts:
-                        doc.remove_label(k)
-            else:
-                cur = doc.get_texts(preserve_args=global_encode_args)
-                for k, v in texts.items():
-                    if cur.get(k) != v:
-                        doc.set_text(k, v, encode_args=global_encode_args)
-                for k in list(cur):
-                    if k not in texts:
-                        doc.remove_label(k)
-        else:
-            van_dir = _find_vanilla_msg_dir(vanilla_root, lang)
-            if not van_dir or not (van_dir / fname).is_file():
-                raise FileNotFoundError(f"Missing vanilla MSBT for {lang}/{fname}")
-            doc = msbt.load_doc(str(van_dir / fname))
-            for k in pdata.get("removed", []):
-                doc.remove_label(k)
-            for k, v in pdata.get("modified", {}).items():
-                _apply_msg_entry(doc, k, v)
-            for k, v in pdata.get("added", {}).items():
-                _apply_msg_entry(doc, k, v)
+        doc = load_msg_patch_doc(
+            pdata,
+            lang=lang,
+            fname=fname,
+            vanilla_root=vanilla_root,
+            tpl_bytes=tpl_bytes,
+            tpl_rel=tpl_rel,
+        )
 
         dest = out_romfs_dir / "Msg" / lang / fname
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -699,8 +827,8 @@ _PROJECT_LOCK_DEPTH: dict[str, int] = {}
 
 
 def _canonical_project_lock_key(project_dir: Path) -> str:
-    """Compute a filesystem-identity lock key immune to case aliases on macOS/Windows."""
-    cur = project_dir
+    """Compute a filesystem-identity lock key invariant across subdir creation and case aliases."""
+    cur = Path(os.path.abspath(str(project_dir)))
     tail: list[str] = []
     case_insensitive = sys.platform in ("darwin", "win32")
     while not cur.exists():
@@ -709,23 +837,11 @@ def _canonical_project_lock_key(project_dir: Path) -> str:
             break
         tail.append(cur.name.lower() if case_insensitive else cur.name)
         cur = parent
-    if cur.exists():
-        try:
-            st = os.stat(cur)
-            if st.st_ino:
-                base_id = f"ino:{st.st_dev}:{st.st_ino}"
-            else:
-                rp = os.path.realpath(cur)
-                base_id = rp.lower() if case_insensitive else rp
-        except OSError:
-            rp = os.path.realpath(cur)
-            base_id = rp.lower() if case_insensitive else rp
-    else:
-        rp = os.path.realpath(project_dir)
-        base_id = rp.lower() if case_insensitive else rp
-    if tail:
-        return "/".join([base_id, *reversed(tail)])
-    return base_id
+    base_rp = os.path.realpath(cur if cur.exists() else project_dir)
+    if case_insensitive:
+        base_rp = base_rp.lower()
+    full_path = os.path.normpath(os.path.join(base_rp, *reversed(tail))) if tail else os.path.normpath(base_rp)
+    return f"path:{full_path}"
 
 
 _PROJECT_LOCK_TIMEOUT_SEC = 15.0

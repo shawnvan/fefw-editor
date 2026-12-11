@@ -17,9 +17,25 @@ from typing import Any
 import gamedata_bin as gb
 import item_config as ic
 from item_config_ui import ItemConfigEditorFrame
+import map_config as mc
 from map_config_ui import MapConfigEditorFrame
 import mod_project as mp
+from mod_ui_theme import (
+    FONT_PRESETS,
+    THEMES,
+    FontPack,
+    ScrolledTreeview,
+    SegmentedBar,
+    apply_mod_theme,
+    load_ui_settings,
+    refresh_widget_theme,
+    save_ui_settings,
+    style_text_widget,
+)
 import msbt
+import person_config as pc
+from person_config_ui import PersonConfigEditorFrame
+from skill_config_ui import SkillConfigEditorFrame
 
 HERE = Path(__file__).resolve().parent
 
@@ -96,20 +112,45 @@ FILE_DESCRIPTIONS: dict[str, str] = {
     "Variable_P1.bin": "变量定义（更新包 P1）",
 }
 
-PALETTE = {
-    "bg": "#1a1d24",
-    "surface": "#222631",
-    "card": "#282d3a",
-    "border": "#363d4f",
-    "text": "#e6e9f0",
-    "muted": "#9aa4b8",
-    "faint": "#6d778c",
-    "accent": "#5b8def",
-    "added": "#4caf7d",
-    "modified": "#e0a94f",
-    "removed": "#e06c75",
-    "select": "#334366",
+_INIT_UI_SETTINGS = load_ui_settings()
+PALETTE: dict[str, str] = dict(THEMES[_INIT_UI_SETTINGS["theme"]])
+
+MODE_NAV_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
+    (
+        "Mod 编辑工作台",
+        (
+            ("item_edit", "道具与商店", "Item.bin / 商店 / 抽奖"),
+            ("skill_edit", "特技与加护", "Skill.bin / 范围 / 加护"),
+            ("person_edit", "角色与立绘", "Person / 外观 / 成长 / 立绘"),
+            ("map_edit", "地图与关卡", "Dispos / Person / 宝箱"),
+        ),
+    ),
+    (
+        "数据浏览与对比",
+        (
+            ("diff", "Mod 差分对比", "对比 Mod 与基线差异"),
+            ("browse", "全量数据浏览", "浏览全部 GameData/*.bin"),
+            ("terrain", "地形与宝箱", "Terrains/*.txt 只读浏览"),
+        ),
+    ),
+)
+MODE_TITLES: dict[str, str] = {
+    mode: label for _grp, items in MODE_NAV_GROUPS for mode, label, _hint in items
 }
+
+
+def _short_path(path: Path | None, max_len: int = 38) -> str:
+    if path is None:
+        return "未选择"
+    txt = str(path)
+    if len(txt) <= max_len:
+        return txt
+    parts = path.parts
+    if len(parts) >= 3:
+        tail = "/".join(parts[-3:])
+        if len(tail) + 2 <= max_len:
+            return f"…/{tail}"
+    return "…" + txt[-(max_len - 1):]
 
 
 def _fmt_val(val: Any) -> str:
@@ -161,10 +202,20 @@ class ModViewerApp(tk.Tk):
         initial_mode: str | None = None,
     ) -> None:
         super().__init__()
-        self.title("FEFW GameData / Mod 数据解析浏览器")
-        self.geometry("1380x860")
-        self.minsize(1040, 680)
-        self.configure(bg=PALETTE["bg"])
+        self.title("FEFW Mod 工作台 · GameData 浏览器与编辑器")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        win_w = min(1480, max(1120, sw - 80))
+        win_h = min(940, max(720, sh - 100))
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(1060, 700)
+
+        ui_cfg = load_ui_settings()
+        self._theme_key = tk.StringVar(value=ui_cfg["theme"])
+        self._font_key = tk.StringVar(value=ui_cfg["font_size"])
+        self.palette: dict[str, str] = dict(THEMES[self._theme_key.get()])
+        self.fonts: FontPack | None = None
+        self._sidebar_visible = True
+        self._nav_buttons: dict[str, ttk.Button] = {}
 
         self.vanilla_dir = mp._find_vanilla_gamedata(vanilla_dir) if vanilla_dir else (HERE / "GameData")
         default_mod_root = ic.default_mod_dir()
@@ -183,6 +234,8 @@ class ModViewerApp(tk.Tk):
             mode_val = "diff" if self.mod_dir else "browse"
 
         self._mode = tk.StringVar(value=mode_val)
+        self._mode.trace_add("write", lambda *_a: self._sync_nav_state())
+        self._detail_view = tk.StringVar(value="fields")
         self._filter_status = tk.StringVar(value="全部")
         self._search_var = tk.StringVar()
         self._only_changed_fields = tk.BooleanVar(value=False)
@@ -199,83 +252,147 @@ class ModViewerApp(tk.Tk):
         self._dispos_titles: dict[str, str] = {}
         self._terrain_titles: dict[str, list[str]] = {}
         self._title_index_dir: Path | None = None
+        self._bring_front_after_id: str | None = None
+        self._topmost_after_id: str | None = None
+        self._poll_after_id: str | None = None
 
         self._setup_style()
         self._build_ui()
+        self._sync_nav_state()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_initial()
 
     def _setup_style(self) -> None:
-        style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        p = PALETTE
-        style.configure(".", background=p["bg"], foreground=p["text"], fieldbackground=p["card"],
-                        bordercolor=p["border"], font=("PingFang SC", 11))
-        style.configure("TFrame", background=p["bg"])
-        style.configure("Card.TFrame", background=p["surface"])
-        style.configure("Card.TLabel", background=p["surface"], foreground=p["text"])
-        style.configure("Muted.TLabel", background=p["surface"], foreground=p["muted"], font=("PingFang SC", 10))
-        style.configure("Title.TLabel", background=p["surface"], foreground=p["text"], font=("PingFang SC", 13, "bold"))
-        style.configure("TButton", background=p["card"], foreground=p["text"], padding=(10, 4))
-        style.map("TButton", background=[("active", p["select"])])
-        style.configure("Accent.TButton", background=p["accent"], foreground="#ffffff", padding=(10, 4))
-        style.configure("TCheckbutton", background=p["surface"], foreground=p["text"])
-        style.configure("TRadiobutton", background=p["surface"], foreground=p["text"])
-        style.configure("TEntry", fieldbackground=p["card"], foreground=p["text"], insertcolor=p["text"])
-        style.configure("TCombobox", fieldbackground=p["card"], foreground=p["text"])
-        style.configure("Treeview", background=p["card"], foreground=p["text"],
-                        fieldbackground=p["card"], rowheight=24, font=("Menlo", 11))
-        style.configure("Treeview.Heading", background=p["surface"], foreground=p["muted"],
-                        font=("PingFang SC", 10, "bold"))
-        style.map("Treeview", background=[("selected", p["select"])])
-        style.configure("TNotebook", background=p["surface"], borderwidth=0)
-        style.configure("TNotebook.Tab", background=p["card"], foreground=p["muted"], padding=(12, 5))
-        style.map("TNotebook.Tab", background=[("selected", p["select"])], foreground=[("selected", p["text"])])
+        new_p, fonts = apply_mod_theme(self, self._theme_key.get(), self._font_key.get())
+        self.palette.clear()
+        self.palette.update(new_p)
+        PALETTE.clear()
+        PALETTE.update(new_p)
+        self.fonts = fonts
+
+    def _apply_appearance(self) -> None:
+        theme = self._theme_key.get()
+        font_sz = self._font_key.get()
+        save_ui_settings(theme, font_sz)
+        self._setup_style()
+        assert self.fonts is not None
+        refresh_widget_theme(self, self.palette, self.fonts)
+        if self._person_editor is not None:
+            self._person_editor.apply_theme(self.palette)
+        self._sync_nav_state()
+
+    def _toggle_sidebar(self) -> None:
+        if self._sidebar_visible:
+            self._sidebar.pack_forget()
+            self._sidebar_visible = False
+        else:
+            self._sidebar.pack(side="left", fill="y", before=self._body)
+            self._sidebar_visible = True
+
+    def _select_mode(self, mode: str) -> None:
+        self._mode.set(mode)
+        self._on_mode_change()
+
+    def _sync_nav_state(self) -> None:
+        cur = self._mode.get()
+        for mode, btn in self._nav_buttons.items():
+            try:
+                btn.configure(style="NavActive.TButton" if mode == cur else "Nav.TButton")
+            except tk.TclError:
+                pass
+        if hasattr(self, "_mode_badge"):
+            self._mode_badge.configure(text=MODE_TITLES.get(cur, cur))
 
     def _build_ui(self) -> None:
-        # Top toolbar
-        top = ttk.Frame(self, style="Card.TFrame", padding=(12, 10))
+        # Top header bar
+        top = ttk.Frame(self, style="Header.TFrame", padding=(12, 8))
         top.pack(fill="x")
 
-        row1 = ttk.Frame(top, style="Card.TFrame")
-        row1.pack(fill="x")
-        ttk.Label(row1, text="FEFW GameData / Mod 解析浏览器", style="Title.TLabel").pack(side="left")
+        left_hdr = ttk.Frame(top, style="Header.TFrame")
+        left_hdr.pack(side="left")
+        ttk.Button(left_hdr, text="☰", width=3, style="Small.TButton", command=self._toggle_sidebar).pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Label(left_hdr, text="FEFW Mod 工作台", style="SideTitle.TLabel").pack(side="left")
+        self._mode_badge = ttk.Label(left_hdr, text="", style="AccentChip.TLabel")
+        self._mode_badge.pack(side="left", padx=(10, 0))
 
-        mode_box = ttk.Frame(row1, style="Card.TFrame")
-        mode_box.pack(side="right")
-        for val, lbl in (
-            ("diff", "Mod 差分对比"),
-            ("browse", "GameData 全量浏览"),
-            ("terrain", "地图地形 / 宝箱"),
-            ("map_edit", "地图配置编辑"),
-            ("item_edit", "Item.bin 浏览与编辑"),
-        ):
-            ttk.Radiobutton(mode_box, text=lbl, value=val, variable=self._mode,
-                            command=self._on_mode_change).pack(side="left", padx=(10, 0))
+        right_hdr = ttk.Frame(top, style="Header.TFrame")
+        right_hdr.pack(side="right")
 
-        row2 = ttk.Frame(top, style="Card.TFrame")
-        row2.pack(fill="x", pady=(8, 0))
-        self.van_lbl = ttk.Label(row2, text=f"基线目录: {self.vanilla_dir}", style="Muted.TLabel")
+        self.van_lbl = ttk.Label(
+            right_hdr, text=f"基线: {_short_path(self.vanilla_dir)}", style="SideMuted.TLabel"
+        )
         self.van_lbl.pack(side="left")
-        ttk.Button(row2, text="选基线…", command=self._pick_vanilla).pack(side="left", padx=(6, 16))
-
-        mod_text = str(self.mod_dir) if self.mod_dir else "未选择"
-        self.mod_lbl = ttk.Label(row2, text=f"Mod 目录: {mod_text}", style="Muted.TLabel")
-        self.mod_lbl.pack(side="left")
-        ttk.Button(row2, text="选 Mod…", command=self._pick_mod).pack(side="left", padx=(6, 12))
-        ttk.Button(row2, text="重新解析", style="Accent.TButton", command=self._reload).pack(side="right")
-
-        # Status bar (packed bottom before body so switching panes keeps it visible)
-        self.status_var = tk.StringVar(value="就绪")
-        ttk.Label(self, textvariable=self.status_var, style="Muted.TLabel", padding=(12, 4)).pack(
-            side="bottom", fill="x"
+        ttk.Button(right_hdr, text="切换基线…", style="Small.TButton", command=self._pick_vanilla).pack(
+            side="left", padx=(6, 14)
         )
 
-        self._body = ttk.Frame(self)
-        self._body.pack(fill="both", expand=True, padx=10, pady=(8, 4))
+        self.mod_lbl = ttk.Label(
+            right_hdr, text=f"Mod: {_short_path(self.mod_dir)}", style="SideMuted.TLabel"
+        )
+        self.mod_lbl.pack(side="left")
+        ttk.Button(right_hdr, text="切换 Mod…", style="Small.TButton", command=self._pick_mod).pack(
+            side="left", padx=(6, 12)
+        )
+        ttk.Button(right_hdr, text="重新解析", style="Accent.TButton", command=self._reload).pack(side="left")
+
+        ttk.Separator(self, orient="horizontal").pack(fill="x")
+
+        # Status bar (packed bottom before workspace so switching views keeps it visible)
+        status_bar = ttk.Frame(self, style="Header.TFrame", padding=(12, 5))
+        status_bar.pack(side="bottom", fill="x")
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(status_bar, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
+
+        # Main workspace: left sidebar + right body
+        workspace = ttk.Frame(self)
+        workspace.pack(fill="both", expand=True)
+
+        self._sidebar = ttk.Frame(workspace, style="Side.TFrame", width=184, padding=(8, 10))
+        self._sidebar.pack(side="left", fill="y")
+        self._sidebar.pack_propagate(False)
+
+        for g_idx, (grp_title, items) in enumerate(MODE_NAV_GROUPS):
+            ttk.Label(
+                self._sidebar, text=grp_title, style="SideSection.TLabel",
+                padding=(4, 0, 0, 4),
+            ).pack(anchor="w", pady=(0 if g_idx == 0 else 12, 2))
+            for mode, label, _hint in items:
+                btn = ttk.Button(
+                    self._sidebar,
+                    text=label,
+                    style="Nav.TButton",
+                    command=lambda m=mode: self._select_mode(m),
+                )
+                btn.pack(fill="x", pady=2)
+                self._nav_buttons[mode] = btn
+
+        # Bottom appearance controls in sidebar
+        appear = ttk.Frame(self._sidebar, style="Side.TFrame")
+        appear.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Separator(appear, orient="horizontal").pack(fill="x", pady=(0, 8))
+        ttk.Label(appear, text="界面配色", style="SideSection.TLabel").pack(anchor="w", pady=(0, 4))
+        SegmentedBar(
+            appear,
+            self._theme_key,
+            [("light", "浅色"), ("slate", "柔灰"), ("dark", "深色")],
+            command=self._apply_appearance,
+            style="Side.TFrame",
+        ).pack(fill="x", pady=(0, 8))
+        ttk.Label(appear, text="字体大小", style="SideSection.TLabel").pack(anchor="w", pady=(0, 4))
+        SegmentedBar(
+            appear,
+            self._font_key,
+            [(k, lbl) for k, (lbl, _sz) in FONT_PRESETS.items()],
+            command=self._apply_appearance,
+            style="Side.TFrame",
+        ).pack(fill="x")
+
+        ttk.Separator(workspace, orient="vertical").pack(side="left", fill="y")
+
+        self._body = ttk.Frame(workspace, padding=(10, 10, 10, 8))
+        self._body.pack(side="left", fill="both", expand=True)
 
         # Main 3-pane split (browser modes)
         self._paned = ttk.PanedWindow(self._body, orient="horizontal")
@@ -283,41 +400,40 @@ class ModViewerApp(tk.Tk):
         paned = self._paned
         self._map_editor: MapConfigEditorFrame | None = None
         self._item_editor: ItemConfigEditorFrame | None = None
+        self._skill_editor: SkillConfigEditorFrame | None = None
+        self._person_editor: PersonConfigEditorFrame | None = None
+        self._shared_item_skill_session: ic.ItemConfigSession | None = None
 
         # Pane 1: file list
-        left = ttk.Frame(paned, style="Card.TFrame", padding=8)
+        left = ttk.Frame(paned, style="Section.TFrame", padding=10)
         paned.add(left, weight=2)
-        ttk.Label(left, text="文件列表", style="Card.TLabel").pack(anchor="w")
+        ttk.Label(left, text="文件列表", style="SectionTitle.TLabel").pack(anchor="w")
         self.file_search = ttk.Entry(left)
-        self.file_search.pack(fill="x", pady=(6, 6))
+        self.file_search.pack(fill="x", pady=(6, 8))
         self.file_search.bind("<KeyRelease>", lambda _e: self._refresh_file_tree())
 
-        f_wrap = ttk.Frame(left, style="Card.TFrame")
+        f_wrap = ScrolledTreeview(left, columns=("desc", "info"), show="tree headings", selectmode="browse")
         f_wrap.pack(fill="both", expand=True)
-        self.file_tree = ttk.Treeview(f_wrap, columns=("desc", "info"), show="tree headings", selectmode="browse")
+        self.file_tree = f_wrap.tree
         self.file_tree.heading("#0", text="文件", anchor="w")
         self.file_tree.heading("desc", text="内容说明", anchor="w")
         self.file_tree.heading("info", text="摘要", anchor="w")
-        self.file_tree.column("#0", width=165)
-        self.file_tree.column("desc", width=220)
-        self.file_tree.column("info", width=85, stretch=False)
-        f_sb = ttk.Scrollbar(f_wrap, orient="vertical", command=self.file_tree.yview)
-        self.file_tree.configure(yscrollcommand=f_sb.set)
-        self.file_tree.pack(side="left", fill="both", expand=True)
-        f_sb.pack(side="right", fill="y")
+        self.file_tree.column("#0", width=140, minwidth=95)
+        self.file_tree.column("desc", width=180, minwidth=110)
+        self.file_tree.column("info", width=80, minwidth=65, stretch=False)
         self.file_tree.bind("<<TreeviewSelect>>", self._on_file_select)
 
         # Pane 2: entries (tables / groups / rows)
-        mid = ttk.Frame(paned, style="Card.TFrame", padding=8)
+        mid = ttk.Frame(paned, style="Section.TFrame", padding=10)
         paned.add(mid, weight=3)
         mid_top = ttk.Frame(mid, style="Card.TFrame")
         mid_top.pack(fill="x")
-        ttk.Label(mid_top, text="记录列表", style="Card.TLabel").pack(side="left")
+        ttk.Label(mid_top, text="记录列表", style="SectionTitle.TLabel").pack(side="left")
         self.entry_count_lbl = ttk.Label(mid_top, text="", style="Muted.TLabel")
         self.entry_count_lbl.pack(side="right")
 
         mid_filter = ttk.Frame(mid, style="Card.TFrame")
-        mid_filter.pack(fill="x", pady=(6, 6))
+        mid_filter.pack(fill="x", pady=(6, 8))
         self.search_entry = ttk.Entry(mid_filter, textvariable=self._search_var)
         self.search_entry.pack(side="left", fill="x", expand=True)
         self._search_var.trace_add("write", lambda *_a: self._refresh_entry_tree())
@@ -328,102 +444,166 @@ class ModViewerApp(tk.Tk):
         self.status_cb.pack(side="left", padx=(6, 0))
         self.status_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_entry_tree())
 
-        e_wrap = ttk.Frame(mid, style="Card.TFrame")
+        e_wrap = ScrolledTreeview(mid, columns=("tag", "summary"), show="tree headings", selectmode="browse")
         e_wrap.pack(fill="both", expand=True)
-        self.entry_tree = ttk.Treeview(e_wrap, columns=("tag", "summary"), show="tree headings", selectmode="browse")
+        self.entry_tree = e_wrap.tree
         self.entry_tree.heading("#0", text="表 / 分组 / 行键", anchor="w")
         self.entry_tree.heading("tag", text="状态", anchor="w")
         self.entry_tree.heading("summary", text="说明", anchor="w")
-        self.entry_tree.column("#0", width=210)
-        self.entry_tree.column("tag", width=65, stretch=False)
-        self.entry_tree.column("summary", width=150)
-        self.entry_tree.tag_configure("added", foreground=PALETTE["added"])
-        self.entry_tree.tag_configure("modified", foreground=PALETTE["modified"])
-        self.entry_tree.tag_configure("removed", foreground=PALETTE["removed"])
-        e_sb = ttk.Scrollbar(e_wrap, orient="vertical", command=self.entry_tree.yview)
-        self.entry_tree.configure(yscrollcommand=e_sb.set)
-        self.entry_tree.pack(side="left", fill="both", expand=True)
-        e_sb.pack(side="right", fill="y")
+        self.entry_tree.column("#0", width=170, minwidth=110)
+        self.entry_tree.column("tag", width=64, minwidth=50, stretch=False)
+        self.entry_tree.column("summary", width=150, minwidth=90)
+        self.entry_tree.tag_configure("added", foreground=self.palette["added"])
+        self.entry_tree.tag_configure("modified", foreground=self.palette["modified"])
+        self.entry_tree.tag_configure("removed", foreground=self.palette["removed"])
         self.entry_tree.bind("<<TreeviewSelect>>", self._on_entry_select)
 
         # Pane 3: details (fields table + JSON preview)
-        right = ttk.Frame(paned, style="Card.TFrame", padding=8)
+        right = ttk.Frame(paned, style="Section.TFrame", padding=10)
         paned.add(right, weight=5)
         r_top = ttk.Frame(right, style="Card.TFrame")
         r_top.pack(fill="x")
-        self.detail_title = ttk.Label(r_top, text="选中一条记录查看全部字段", style="Card.TLabel")
+        self.detail_title = ttk.Label(r_top, text="选中一条记录查看全部字段", style="SectionTitle.TLabel")
         self.detail_title.pack(side="left")
         ttk.Checkbutton(
             r_top, text="仅显示改动字段", variable=self._only_changed_fields,
             command=self._render_selected_entry,
         ).pack(side="right")
 
-        nb = ttk.Notebook(right)
-        nb.pack(fill="both", expand=True, pady=(6, 0))
+        r_bar = ttk.Frame(right, style="Card.TFrame")
+        r_bar.pack(fill="x", pady=(8, 8))
+        SegmentedBar(
+            r_bar,
+            self._detail_view,
+            [("fields", "字段详情"), ("json", "JSON 原始结构")],
+            command=self._on_detail_view_change,
+        ).pack(side="left")
 
-        tab_fields = ttk.Frame(nb, style="Card.TFrame")
-        nb.add(tab_fields, text="字段详情")
-        self.field_tree = ttk.Treeview(
-            tab_fields, columns=("ftype", "vanilla", "mod"), show="tree headings", selectmode="browse"
+        self._detail_stack = ttk.Frame(right, style="Card.TFrame")
+        self._detail_stack.pack(fill="both", expand=True)
+
+        self._tab_fields = ScrolledTreeview(
+            self._detail_stack, columns=("ftype", "vanilla", "mod"), show="tree headings", selectmode="browse"
         )
+        self.field_tree = self._tab_fields.tree
         self.field_tree.heading("#0", text="字段名", anchor="w")
         self.field_tree.heading("ftype", text="类型", anchor="w")
         self.field_tree.heading("vanilla", text="原版值", anchor="w")
         self.field_tree.heading("mod", text="Mod / 解析值", anchor="w")
-        self.field_tree.column("#0", width=165)
-        self.field_tree.column("ftype", width=70, stretch=False)
-        self.field_tree.column("vanilla", width=210)
-        self.field_tree.column("mod", width=240)
-        self.field_tree.tag_configure("changed", foreground=PALETTE["modified"])
-        self.field_tree.tag_configure("added", foreground=PALETTE["added"])
-        fld_sb = ttk.Scrollbar(tab_fields, orient="vertical", command=self.field_tree.yview)
-        self.field_tree.configure(yscrollcommand=fld_sb.set)
-        self.field_tree.pack(side="left", fill="both", expand=True)
-        fld_sb.pack(side="right", fill="y")
+        self.field_tree.column("#0", width=180, minwidth=120)
+        self.field_tree.column("ftype", width=80, minwidth=60, stretch=False)
+        self.field_tree.column("vanilla", width=230, minwidth=120)
+        self.field_tree.column("mod", width=260, minwidth=140)
+        self.field_tree.tag_configure("changed", foreground=self.palette["modified"])
+        self.field_tree.tag_configure("added", foreground=self.palette["added"])
+        self._tab_fields.pack(fill="both", expand=True)
 
-        tab_json = ttk.Frame(nb, style="Card.TFrame")
-        nb.add(tab_json, text="JSON 原始结构")
-        self.json_text = tk.Text(
-            tab_json, wrap="none", bg=PALETTE["card"], fg=PALETTE["text"],
-            insertbackground=PALETTE["text"], font=("Menlo", 11), relief="flat"
-        )
-        js_y = ttk.Scrollbar(tab_json, orient="vertical", command=self.json_text.yview)
-        js_x = ttk.Scrollbar(tab_json, orient="horizontal", command=self.json_text.xview)
+        self._tab_json = ttk.Frame(self._detail_stack, style="Card.TFrame")
+        self._tab_json.columnconfigure(0, weight=1)
+        self._tab_json.rowconfigure(0, weight=1)
+        self.json_text = tk.Text(self._tab_json, wrap="none")
+        self.json_text._is_mono_text = True  # type: ignore[attr-defined]
+        assert self.fonts is not None
+        style_text_widget(self.json_text, self.palette, self.fonts.mono_body)
+        js_y = ttk.Scrollbar(self._tab_json, orient="vertical", command=self.json_text.yview)
+        js_x = ttk.Scrollbar(self._tab_json, orient="horizontal", command=self.json_text.xview)
         self.json_text.configure(yscrollcommand=js_y.set, xscrollcommand=js_x.set)
-        js_y.pack(side="right", fill="y")
-        js_x.pack(side="bottom", fill="x")
-        self.json_text.pack(fill="both", expand=True)
+        self.json_text.grid(row=0, column=0, sticky="nsew")
+        js_y.grid(row=0, column=1, sticky="ns")
+        js_x.grid(row=1, column=0, sticky="ew")
+
+    def _on_detail_view_change(self) -> None:
+        if self._detail_view.get() == "json":
+            self._tab_fields.pack_forget()
+            self._tab_json.pack(fill="both", expand=True)
+        else:
+            self._tab_json.pack_forget()
+            self._tab_fields.pack(fill="both", expand=True)
+
+    def _cancel_after_id(self, attr: str) -> None:
+        aid = getattr(self, attr, None)
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+            setattr(self, attr, None)
+
+    def destroy(self) -> None:
+        self._loading = False
+        self._cancel_after_id("_bring_front_after_id")
+        self._cancel_after_id("_topmost_after_id")
+        self._cancel_after_id("_poll_after_id")
+        super().destroy()
 
     # ------------------------------------------------------------------ loading
     def _load_initial(self) -> None:
-        if self._mode.get() in ("map_edit", "item_edit"):
+        if self._mode.get() in ("map_edit", "item_edit", "skill_edit", "person_edit"):
             self._on_mode_change()
         else:
             self._reload()
-        self.after(100, self._bring_to_front)
+        self._cancel_after_id("_bring_front_after_id")
+        self._bring_front_after_id = self.after(100, self._bring_to_front)
+
+    def _clear_topmost(self) -> None:
+        self._topmost_after_id = None
+        try:
+            if self.winfo_exists():
+                self.attributes("-topmost", False)
+        except tk.TclError:
+            pass
 
     def _bring_to_front(self) -> None:
-        if self.state() == "withdrawn":
-            return
-        self.deiconify()
-        self.lift()
-        self.attributes("-topmost", True)
-        self.after(200, lambda: self.attributes("-topmost", False))
-        self.focus_force()
+        self._bring_front_after_id = None
+        try:
+            if not self.winfo_exists() or self.state() == "withdrawn":
+                return
+            self.deiconify()
+            self.lift()
+            self.attributes("-topmost", True)
+            self._cancel_after_id("_topmost_after_id")
+            self._topmost_after_id = self.after(200, self._clear_topmost)
+            self.focus_force()
+        except tk.TclError:
+            pass
 
-    def _unsaved_editor_parts(self, *, editors: tuple[str, ...] = ("item_edit", "map_edit")) -> list[str]:
+    def _unsaved_editor_parts(
+        self,
+        *,
+        editors: tuple[str, ...] = ("item_edit", "skill_edit", "person_edit", "map_edit"),
+    ) -> list[str]:
         parts: list[str] = []
+        item_skill_checked = False
         if "item_edit" in editors and self._item_editor is not None and self._item_editor.has_unsaved_changes():
             assert self._item_editor.session is not None
             items = ", ".join(self._item_editor.session.unsaved_summary())
-            parts.append(f"• Item.bin 编辑器: {items}")
+            parts.append(f"• Item / Skill 编辑器: {items}")
+            item_skill_checked = True
+        if (
+            not item_skill_checked
+            and "skill_edit" in editors
+            and self._skill_editor is not None
+            and self._skill_editor.has_unsaved_changes()
+        ):
+            assert self._skill_editor.session is not None
+            items = ", ".join(self._skill_editor.session.unsaved_summary())
+            parts.append(f"• Item / Skill 编辑器: {items}")
+        if "person_edit" in editors and self._person_editor is not None and self._person_editor.has_unsaved_changes():
+            assert self._person_editor.session is not None
+            items = ", ".join(self._person_editor.session.unsaved_summary())
+            parts.append(f"• 角色与立绘编辑器: {items}")
         if "map_edit" in editors and self._map_editor is not None and self._map_editor.session is not None:
             nb, nt = self._map_editor.session.dirty_summary()
             if nb or nt:
                 parts.append(f"• 地图配置编辑器: {nb} 个 .bin / {nt} 张地形")
         return parts
 
-    def _confirm_discard_unsaved(self, action_label: str, *, editors: tuple[str, ...] = ("item_edit", "map_edit")) -> bool:
+    def _confirm_discard_unsaved(
+        self,
+        action_label: str,
+        *,
+        editors: tuple[str, ...] = ("item_edit", "skill_edit", "person_edit", "map_edit"),
+    ) -> bool:
         parts = self._unsaved_editor_parts(editors=editors)
         if not parts:
             return True
@@ -442,39 +622,123 @@ class ModViewerApp(tk.Tk):
             return
         self.destroy()
 
+    def _stage_editor_sessions(
+        self,
+        van_gd: Path,
+        mod_gd: Path | None,
+    ) -> dict[str, Any]:
+        van_root = van_gd.parent if van_gd.name == "GameData" else van_gd
+        mod_root = mp.resolve_mod_data_root(mod_gd) if mod_gd else None
+        staged: dict[str, Any] = {}
+        need_iss = (
+            self._item_editor is not None
+            or self._skill_editor is not None
+            or self._person_editor is not None
+        )
+        if need_iss:
+            iss = ic.ItemConfigSession(van_root, mod_root)
+            iss._live_companion_bins_provider = self._live_companion_bins
+            staged["iss"] = iss
+        if self._map_editor is not None:
+            msess = mc.MapConfigSession(van_root, mod_root)
+            # Eagerly parse BattleField.bin during staging so set_session() cannot fail mid-switch
+            msess.stages()
+            staged["map"] = msess
+        if self._person_editor is not None:
+            staged["person"] = pc.PersonConfigSession(
+                van_root,
+                mod_root,
+                item_skill_session=staged["iss"],
+            )
+        return staged
+
+    def _commit_editor_sessions(self, staged: dict[str, Any]) -> None:
+        prev_iss = self._shared_item_skill_session
+        prev_map = self._map_editor.session if self._map_editor is not None else None
+        prev_person = self._person_editor.session if self._person_editor is not None else None
+        try:
+            if "iss" in staged:
+                self._shared_item_skill_session = staged["iss"]
+                if self._item_editor is not None:
+                    self._item_editor.set_session(staged["iss"])
+                if self._skill_editor is not None:
+                    self._skill_editor.set_session(staged["iss"])
+            else:
+                self._shared_item_skill_session = None
+            if "map" in staged and self._map_editor is not None:
+                self._map_editor.set_session(staged["map"])
+            if "person" in staged and self._person_editor is not None:
+                self._person_editor.set_session(staged["person"])
+        except Exception:
+            self._shared_item_skill_session = prev_iss
+            if prev_iss is not None:
+                if self._item_editor is not None and self._item_editor.session is not prev_iss:
+                    try:
+                        self._item_editor.set_session(prev_iss)
+                    except Exception:
+                        pass
+                if self._skill_editor is not None and self._skill_editor.session is not prev_iss:
+                    try:
+                        self._skill_editor.set_session(prev_iss)
+                    except Exception:
+                        pass
+            if self._map_editor is not None and prev_map is not None and self._map_editor.session is not prev_map:
+                try:
+                    self._map_editor.set_session(prev_map)
+                except Exception:
+                    pass
+            if self._person_editor is not None and prev_person is not None and self._person_editor.session is not prev_person:
+                try:
+                    self._person_editor.set_session(prev_person)
+                except Exception:
+                    pass
+            raise
+
     def set_vanilla_dir(self, path: Path) -> bool:
         editors = tuple(
-            e for e, ed in (("map_edit", self._map_editor), ("item_edit", self._item_editor)) if ed is not None
+            e
+            for e, ed in (
+                ("map_edit", self._map_editor),
+                ("item_edit", self._item_editor),
+                ("skill_edit", self._skill_editor),
+                ("person_edit", self._person_editor),
+            )
+            if ed is not None
         )
         if editors and not self._confirm_discard_unsaved("切换基线目录", editors=editors):
             return False
-        self.vanilla_dir = mp._find_vanilla_gamedata(path)
-        self.van_lbl.configure(text=f"基线目录: {self.vanilla_dir}")
+        new_van_gd = mp._find_vanilla_gamedata(path)
+        staged = self._stage_editor_sessions(new_van_gd, self.mod_dir)
+        self._commit_editor_sessions(staged)
+        self.vanilla_dir = new_van_gd
+        self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
-        if self._map_editor is not None:
-            self._load_map_editor()
-        if self._item_editor is not None:
-            self._load_item_editor()
-        if self._mode.get() not in ("map_edit", "item_edit"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "person_edit"):
             self._reload()
         return True
 
     def set_mod_dir(self, path: Path) -> bool:
         editors = tuple(
-            e for e, ed in (("map_edit", self._map_editor), ("item_edit", self._item_editor)) if ed is not None
+            e
+            for e, ed in (
+                ("map_edit", self._map_editor),
+                ("item_edit", self._item_editor),
+                ("skill_edit", self._skill_editor),
+                ("person_edit", self._person_editor),
+            )
+            if ed is not None
         )
         if editors and not self._confirm_discard_unsaved("切换 Mod 目录", editors=editors):
             return False
-        self.mod_dir = mp.resolve_mod_gamedata_dir(path)
-        self.mod_lbl.configure(text=f"Mod 目录: {self.mod_dir}")
+        new_mod_dir = mp.resolve_mod_gamedata_dir(path)
+        staged = self._stage_editor_sessions(self.vanilla_dir, new_mod_dir)
+        self._commit_editor_sessions(staged)
+        self.mod_dir = new_mod_dir
+        self.mod_lbl.configure(text=f"Mod: {_short_path(self.mod_dir)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
-        if self._map_editor is not None:
-            self._load_map_editor()
-        if self._item_editor is not None:
-            self._load_item_editor()
-        if self._mode.get() not in ("map_edit", "item_edit"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "person_edit"):
             self._mode.set("diff")
             self._reload()
         return True
@@ -482,12 +746,18 @@ class ModViewerApp(tk.Tk):
     def _pick_vanilla(self) -> None:
         picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
         if picked:
-            self.set_vanilla_dir(Path(picked))
+            try:
+                self.set_vanilla_dir(Path(picked))
+            except Exception as exc:
+                messagebox.showerror("切换基线目录失败", str(exc), parent=self)
 
     def _pick_mod(self) -> None:
         picked = filedialog.askdirectory(title="选择 Mod 目录（支持 romfs / g0-data / GameData）", initialdir=str(HERE))
         if picked:
-            self.set_mod_dir(Path(picked))
+            try:
+                self.set_mod_dir(Path(picked))
+            except Exception as exc:
+                messagebox.showerror("切换 Mod 目录失败", str(exc), parent=self)
 
     def _on_mode_change(self) -> None:
         mode = self._mode.get()
@@ -499,8 +769,12 @@ class ModViewerApp(tk.Tk):
             self._paned.pack_forget()
             if self._item_editor is not None:
                 self._item_editor.pack_forget()
+            if self._skill_editor is not None:
+                self._skill_editor.pack_forget()
+            if self._person_editor is not None:
+                self._person_editor.pack_forget()
             if self._map_editor is None:
-                self._map_editor = MapConfigEditorFrame(self._body, PALETTE, self.status_var.set)
+                self._map_editor = MapConfigEditorFrame(self._body, self.palette, self.status_var.set)
                 self._map_editor.pack(fill="both", expand=True)
                 self._load_map_editor()
             else:
@@ -510,19 +784,119 @@ class ModViewerApp(tk.Tk):
             self._paned.pack_forget()
             if self._map_editor is not None:
                 self._map_editor.pack_forget()
+            if self._skill_editor is not None:
+                self._skill_editor.pack_forget()
+            if self._person_editor is not None:
+                self._person_editor.pack_forget()
             if self._item_editor is None:
-                self._item_editor = ItemConfigEditorFrame(self._body, PALETTE, self.status_var.set)
+                self._item_editor = ItemConfigEditorFrame(
+                    self._body,
+                    self.palette,
+                    self.status_var.set,
+                    on_open_skill=self._open_skill_in_editor,
+                    on_session_saved=self._sync_item_skill_views,
+                )
                 self._item_editor.pack(fill="both", expand=True)
                 self._load_item_editor()
             else:
+                self._item_editor.refresh_all_views()
                 self._item_editor.pack(fill="both", expand=True)
+            return
+        if mode == "skill_edit":
+            self._paned.pack_forget()
+            if self._map_editor is not None:
+                self._map_editor.pack_forget()
+            if self._item_editor is not None:
+                self._item_editor.pack_forget()
+            if self._person_editor is not None:
+                self._person_editor.pack_forget()
+            if self._skill_editor is None:
+                self._skill_editor = SkillConfigEditorFrame(
+                    self._body,
+                    self.palette,
+                    self.status_var.set,
+                    on_session_saved=self._sync_item_skill_views,
+                )
+                self._skill_editor.pack(fill="both", expand=True)
+                self._load_skill_editor()
+            else:
+                self._skill_editor.refresh_all_views()
+                self._skill_editor.pack(fill="both", expand=True)
+            return
+        if mode == "person_edit":
+            self._paned.pack_forget()
+            if self._map_editor is not None:
+                self._map_editor.pack_forget()
+            if self._item_editor is not None:
+                self._item_editor.pack_forget()
+            if self._skill_editor is not None:
+                self._skill_editor.pack_forget()
+            if self._person_editor is None:
+                self._person_editor = PersonConfigEditorFrame(
+                    self._body,
+                    self.palette,
+                    self.status_var.set,
+                )
+                self._person_editor.pack(fill="both", expand=True)
+                self._load_person_editor()
+            else:
+                self._person_editor.refresh_all_views()
+                self._person_editor.pack(fill="both", expand=True)
             return
         if self._map_editor is not None:
             self._map_editor.pack_forget()
         if self._item_editor is not None:
             self._item_editor.pack_forget()
+        if self._skill_editor is not None:
+            self._skill_editor.pack_forget()
+        if self._person_editor is not None:
+            self._person_editor.pack_forget()
         self._paned.pack(fill="both", expand=True)
         self._refresh_file_tree()
+
+    def _live_companion_bins(self) -> tuple[dict[str, list[gb.BinFile]], Any]:
+        bins_by_rel: dict[str, list[gb.BinFile]] = {}
+        revs: list[Any] = []
+        if self._person_editor is not None and self._person_editor.session is not None:
+            ps = self._person_editor.session
+            for rel, slot in (("Person.bin", "person"), ("Growth.bin", "growth"), ("Costume.bin", "costume")):
+                bf = ps.cur_bins.get(slot)
+                if bf is not None:
+                    bins_by_rel.setdefault(rel, []).append(bf)
+            revs.append(("person", id(ps), int(getattr(ps, "_session_rev", 0)), int(getattr(ps, "_edit_seq", 0))))
+        if self._map_editor is not None and self._map_editor.session is not None:
+            ms = self._map_editor.session
+            for rel in ("Person.bin", "Growth.bin", "Costume.bin"):
+                bf = ms._cur_bins.get(rel)
+                if bf is not None:
+                    bins_by_rel.setdefault(rel, []).append(bf)
+            revs.append(("map", id(ms), int(getattr(ms, "_edit_seq", 0))))
+        if not revs:
+            return {}, -1
+        return bins_by_rel, tuple(revs)
+
+    def _ensure_shared_item_skill_session(self) -> ic.ItemConfigSession:
+        if self._shared_item_skill_session is None:
+            van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+            mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+            iss = ic.ItemConfigSession(van_root, mod_root)
+            iss._live_companion_bins_provider = self._live_companion_bins
+            self._shared_item_skill_session = iss
+        return self._shared_item_skill_session
+
+    def _sync_item_skill_views(self) -> None:
+        if self._item_editor is not None and self._item_editor.session is not None:
+            self._item_editor.refresh_all_views()
+        if self._skill_editor is not None and self._skill_editor.session is not None:
+            self._skill_editor.refresh_all_views()
+        if self._person_editor is not None and self._person_editor.session is not None:
+            self._person_editor.refresh_item_skill_references()
+
+    def _open_skill_in_editor(self, sid: str) -> None:
+        self._mode.set("skill_edit")
+        self._on_mode_change()
+        if self._skill_editor is not None:
+            self._skill_editor.select_skill_by_id(sid)
 
     def _load_map_editor(self) -> None:
         if self._map_editor is None:
@@ -534,9 +908,34 @@ class ModViewerApp(tk.Tk):
     def _load_item_editor(self) -> None:
         if self._item_editor is None:
             return
+        self._item_editor.set_session(self._ensure_shared_item_skill_session())
+
+    def _load_skill_editor(self) -> None:
+        if self._skill_editor is None:
+            return
+        self._skill_editor.set_session(self._ensure_shared_item_skill_session())
+
+    def _load_person_editor(self) -> None:
+        if self._person_editor is None:
+            return
         van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
         mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
-        self._item_editor.load_session(van_root, mod_root)
+        self._person_editor.load_session(
+            van_root,
+            mod_root,
+            item_skill_session=self._ensure_shared_item_skill_session(),
+        )
+
+    def _reload_item_skill_editors(self) -> None:
+        self._shared_item_skill_session = None
+        sess = self._ensure_shared_item_skill_session()
+        if self._item_editor is not None:
+            self._item_editor.set_session(sess)
+        if self._skill_editor is not None:
+            self._skill_editor.set_session(sess)
+        if self._person_editor is not None and self._person_editor.session is not None:
+            self._person_editor.session._item_skill_sess = sess
+            self._person_editor.refresh_item_skill_references()
 
     def _reload(self) -> None:
         if self._loading:
@@ -547,10 +946,15 @@ class ModViewerApp(tk.Tk):
                 return
             self._load_map_editor()
             return
-        if mode == "item_edit":
-            if not self._confirm_discard_unsaved("重新解析", editors=("item_edit",)):
+        if mode in ("item_edit", "skill_edit"):
+            if not self._confirm_discard_unsaved("重新解析", editors=("item_edit", "skill_edit")):
                 return
-            self._load_item_editor()
+            self._reload_item_skill_editors()
+            return
+        if mode == "person_edit":
+            if not self._confirm_discard_unsaved("重新解析", editors=("person_edit",)):
+                return
+            self._load_person_editor()
             return
         if mode == "diff" and self.mod_dir and self.mod_dir.is_dir():
             self._loading = True
@@ -578,16 +982,23 @@ class ModViewerApp(tk.Tk):
                 self._worker_queue.put((results, loaded_bins))
 
             threading.Thread(target=worker, daemon=True).start()
-            self.after(50, self._poll_worker)
+            self._cancel_after_id("_poll_after_id")
+            self._poll_after_id = self.after(50, self._poll_worker)
         else:
             self._refresh_file_tree()
 
     def _poll_worker(self) -> None:
+        self._poll_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
         try:
             results, loaded_bins = self._worker_queue.get_nowait()
         except queue.Empty:
             if self._loading:
-                self.after(50, self._poll_worker)
+                self._poll_after_id = self.after(50, self._poll_worker)
             return
         self._bin_cache.update(loaded_bins)
         self._on_diff_loaded(results)
@@ -1014,7 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mod", type=Path, default=None, help="Mod 目录（支持 romfs/、g0-data/ 或 GameData/）")
     parser.add_argument(
         "--mode",
-        choices=("diff", "browse", "terrain", "map_edit", "item_edit"),
+        choices=("diff", "browse", "terrain", "map_edit", "item_edit", "skill_edit"),
         default=None,
         help="启动时直接进入的视图模式",
     )
