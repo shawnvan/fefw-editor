@@ -1776,6 +1776,192 @@ class TestJobConfigPhase1(unittest.TestCase):
         self.assertEqual(bytes(iss.item_msg_doc.txt_entries[iss.item_msg_doc.labels[lbl]]), orig_blob)
         self.assertEqual(iss._msg_dirty, orig_dirty)
 
+    def test_gui_pickers_chinese_refs_and_clear(self) -> None:
+        def _fail_modal(kind: str):
+            def _inner(*args, **kwargs):
+                raise AssertionError(f"Unexpected modal dialog ({kind}): args={args!r}")
+            return _inner
+
+        with (
+            mock.patch.object(messagebox, "showerror", side_effect=_fail_modal("showerror")),
+            mock.patch.object(messagebox, "showwarning", side_effect=_fail_modal("showwarning")),
+            mock.patch.object(messagebox, "showinfo", side_effect=_fail_modal("showinfo")),
+            mock.patch.object(messagebox, "askyesno", side_effect=_fail_modal("askyesno")),
+            mock.patch.object(messagebox, "askyesnocancel", side_effect=_fail_modal("askyesnocancel")),
+            mock.patch.object(filedialog, "askdirectory", side_effect=_fail_modal("askdirectory")),
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+                ed.pack(fill="both", expand=True)
+                ed.load_session(HERE)
+                root.update_idletasks()
+                assert ed.session is not None
+
+                # Find a vanilla job that has 下級職, 上級職, CC必要アイテム, CC表示武器, and a mounted job with 乗り物 & 下馬先
+                self.assertTrue(ed.select_job_by_id("JID_軽騎兵"))
+                root.update_idletasks()
+                row_lk = ed.session.find_job_row("JID_軽騎兵")
+                assert row_lk is not None
+                low_jid = str(row_lk.values.get("下級職", "") or "")
+                high_jid = str(row_lk.values.get("上級職", "") or "")
+                cc_item = str(row_lk.values.get("CC必要アイテム", "") or "")
+                cc_wep = str(row_lk.values.get("CC表示武器", "") or "")
+                ride_id = str(row_lk.values.get("乗り物", "") or "")
+                dm_jid = str(row_lk.values.get("下馬先", "") or "")
+
+                # Verify Chinese-first formatting ("中文名 (内部ID)") and zero false dirty state
+                if low_jid:
+                    self.assertEqual(ed._cc_vars["下級職"].get(), f"{ed.session.job_name(low_jid)} ({low_jid})")
+                if high_jid:
+                    self.assertEqual(ed._cc_vars["上級職"].get(), f"{ed.session.job_name(high_jid)} ({high_jid})")
+                if cc_item:
+                    self.assertEqual(ed._cc_vars["CC必要アイテム"].get(), f"{ed.session.item_name(cc_item)} ({cc_item})")
+                if cc_wep:
+                    self.assertEqual(ed._cc_vars["CC表示武器"].get(), f"{ed.session.item_name(cc_wep)} ({cc_wep})")
+                if ride_id:
+                    self.assertEqual(ed._mount_vars["乗り物"].get(), f"{ed.session.ride_name(ride_id)} ({ride_id})")
+                if dm_jid:
+                    self.assertEqual(ed._mount_vars["下馬先"].get(), f"{ed.session.job_name(dm_jid)} ({dm_jid})")
+                self.assertFalse(ed.has_unapplied_draft())
+
+                # 1. JobPickerDialog via _pick_job_into (select a job, then clear via dialog's 清空 button)
+                opened_dialogs: list[str] = []
+
+                def _select_fighter(dlg: tk.Toplevel) -> None:
+                    opened_dialogs.append(type(dlg).__name__)
+                    self.assertGreater(len(dlg.tree.get_children()), 20)
+                    self.assertEqual(dlg.tree.item("JID_闘士", "text"), ed.session.job_name("JID_闘士"))
+                    dlg.tree.selection_set("JID_闘士")
+                    dlg._accept()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_select_fighter):
+                    ed._pick_job_into(ed._cc_vars, "下級職")
+                self.assertEqual(ed._cc_vars["下級職"].get(), f"{ed.session.job_name('JID_闘士')} (JID_闘士)")
+                self.assertTrue(ed.has_unapplied_draft())
+                self.assertTrue(ed._apply_current_form())
+                self.assertEqual(ed.session.find_job_row("JID_軽騎兵").values["下級職"], "JID_闘士")
+                self.assertFalse(ed.has_unapplied_draft())
+
+                def _click_clear(dlg: tk.Toplevel) -> None:
+                    opened_dialogs.append(f"{type(dlg).__name__}:clear")
+                    dlg._clear()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_click_clear):
+                    ed._pick_job_into(ed._cc_vars, "下級職")
+                self.assertEqual(ed._cc_vars["下級職"].get(), "")
+                self.assertTrue(ed._apply_current_form())
+                self.assertEqual(ed.session.find_job_row("JID_軽騎兵").values["下級職"], "")
+
+                # 2. Standalone ItemPickerDialog via _pick_item_into (must populate default category + show Chinese)
+                def _select_iron_sword(dlg: tk.Toplevel) -> None:
+                    opened_dialogs.append(type(dlg).__name__)
+                    self.assertGreater(len(dlg.tree.get_children()), 30)
+                    self.assertIn("IID_鉄の剣", dlg.tree.get_children())
+                    self.assertEqual(dlg.tree.item("IID_鉄の剣", "text"), ed.session.item_name("IID_鉄の剣"))
+                    dlg.tree.selection_set("IID_鉄の剣")
+                    dlg._accept()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_select_iron_sword):
+                    ed._pick_item_into(ed._cc_vars, "CC表示武器")
+                self.assertEqual(ed._cc_vars["CC表示武器"].get(), f"{ed.session.item_name('IID_鉄の剣')} (IID_鉄の剣)")
+                self.assertTrue(ed._apply_current_form())
+                self.assertEqual(ed.session.find_job_row("JID_軽騎兵").values["CC表示武器"], "IID_鉄の剣")
+
+                with mock.patch.object(ed, "wait_window", side_effect=_click_clear):
+                    ed._pick_item_into(ed._cc_vars, "CC表示武器")
+                self.assertEqual(ed._cc_vars["CC表示武器"].get(), "")
+                self.assertTrue(ed._apply_current_form())
+                self.assertEqual(ed.session.find_job_row("JID_軽騎兵").values["CC表示武器"], "")
+
+                # 3. SkillPickerDialog via _add_skill and _SimpleListPickerDialog via _add_banned_person
+                def _select_first_skill(dlg: tk.Toplevel) -> None:
+                    opened_dialogs.append(type(dlg).__name__)
+                    children = dlg.tree.get_children()
+                    self.assertGreater(len(children), 20)
+                    dlg.tree.selection_set(children[0])
+                    dlg._accept()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_select_first_skill):
+                    ed._add_skill()
+
+                def _select_first_person(dlg: tk.Toplevel) -> None:
+                    opened_dialogs.append(type(dlg).__name__)
+                    children = dlg.tree.get_children()
+                    self.assertGreater(len(children), 20)
+                    dlg.tree.selection_set(children[0])
+                    dlg._confirm()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_select_first_person):
+                    ed._add_banned_person()
+
+                # Also verify JID_戦象兵 (from manual smoke test) shows Chinese names for 下級職 / 上級職
+                if ed.session.find_job_row("JID_戦象兵") is not None:
+                    self.assertTrue(ed.select_job_by_id("JID_戦象兵"))
+                    root.update_idletasks()
+                    row_el = ed.session.find_job_row("JID_戦象兵")
+                    assert row_el is not None
+                    for rf in ("下級職", "上級職"):
+                        raw_v = str(row_el.values.get(rf, "") or "")
+                        if raw_v:
+                            self.assertEqual(ed._cc_vars[rf].get(), f"{ed.session.job_name(raw_v)} ({raw_v})")
+                    for ifld in ("CC必要アイテム", "CC表示武器"):
+                        raw_v = str(row_el.values.get(ifld, "") or "")
+                        if raw_v:
+                            self.assertEqual(ed._cc_vars[ifld].get(), f"{ed.session.item_name(raw_v)} ({raw_v})")
+                    self.assertFalse(ed.has_unapplied_draft())
+
+                # 4. _ConditionGroupDialog uses readonly dropdowns (no open free-text input) & Chinese labels
+                self.assertTrue(ed.select_job_by_id("JID_闘士"))
+                root.update_idletasks()
+                orig_hid = [list(g) for g in (ed.session.find_job_row("JID_闘士").values.get("CC秘匿条件") or [])]
+
+                def _add_route_and_part(dlg: tk.Toplevel) -> None:
+                    self.assertEqual(type(dlg).__name__, "_ConditionGroupDialog")
+                    self.assertEqual(str(dlg.cat_cb.cget("state")), "readonly")
+                    self.assertEqual(str(dlg.choice_cb.cget("state")), "readonly")
+                    dlg._choice_var.set("蕾达篇 (レダ篇)")
+                    dlg._add_selected()
+                    dlg._choice_var.set("第1部 (1部)")
+                    dlg._add_selected()
+                    dlg._confirm()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_add_route_and_part):
+                    ed._add_cond_group("CC秘匿条件")
+                cur_hid = ed.session.find_job_row("JID_闘士").values.get("CC秘匿条件")
+                self.assertEqual(cur_hid[-1], ["レダ篇", "1部"])
+                last_iid = ed._cond_trees["CC秘匿条件"].get_children()[-1]
+                self.assertIn("蕾达篇 (レダ篇)", ed._cond_trees["CC秘匿条件"].item(last_iid, "values")[0])
+                self.assertIn("第1部 (1部)", ed._cond_trees["CC秘匿条件"].item(last_iid, "values")[0])
+
+                # Edit group -> remove both items -> group deleted cleanly
+                ed._cond_trees["CC秘匿条件"].selection_set(last_iid)
+
+                def _clear_group(dlg: tk.Toplevel) -> None:
+                    while dlg.tree.get_children():
+                        dlg.tree.selection_set(dlg.tree.get_children()[0])
+                        dlg._remove_selected()
+                    dlg._confirm()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_clear_group):
+                    ed._edit_cond_group("CC秘匿条件")
+                self.assertEqual(ed.session.find_job_row("JID_闘士").values.get("CC秘匿条件"), orig_hid)
+
+                self.assertEqual(
+                    opened_dialogs,
+                    [
+                        "JobPickerDialog",
+                        "JobPickerDialog:clear",
+                        "ItemPickerDialog",
+                        "ItemPickerDialog:clear",
+                        "SkillPickerDialog",
+                        "_SimpleListPickerDialog",
+                    ],
+                )
+            finally:
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

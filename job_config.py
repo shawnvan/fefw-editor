@@ -182,6 +182,31 @@ SKILL_ARRAY_FIELDS: tuple[tuple[str, str], ...] = (
 
 REF_FIELDS: tuple[str, str, str] = ("下級職", "上級職", "下馬先")
 
+CC_PROGRESS_CONDITIONS: tuple[tuple[str, str], ...] = (
+    ("1部", "第1部"),
+    ("2部", "第2部"),
+    ("3部", "第3部"),
+    ("2部以降", "第2部及以后"),
+    ("3部以降", "第3部及以后"),
+)
+
+CC_ROUTE_CONDITIONS: tuple[tuple[str, str], ...] = (
+    ("レダ篇", "蕾达篇"),
+    ("カイ篇", "凯伊篇"),
+    ("ディートリヒ篇", "迪托利希篇"),
+    ("セオドラ篇", "赛奥朵拉篇"),
+    ("イシュマール篇", "伊修玛尔篇"),
+    ("アナトリア篇", "爱娜特莉亚篇"),
+    ("オルヘル篇", "欧露赫露篇"),
+    ("タリムーン篇", "谭利穆恩篇"),
+    ("ベルトラン篇", "贝特兰篇"),
+)
+
+_CC_STATIC_LABELS: dict[str, str] = {
+    **dict(CC_PROGRESS_CONDITIONS),
+    **dict(CC_ROUTE_CONDITIONS),
+}
+
 SCALAR_TYPE_BOUNDS: dict[str, tuple[int, int]] = {
     "u8": (0, 255),
     "b8": (0, 255),
@@ -600,6 +625,10 @@ class JobConfigSession:
         self.dirty_msg: bool = False
         self._edit_seq: int = 0
         self._session_rev: int = 0
+        self._statuses_cache_key: Any = None
+        self._statuses_cache: list[JobRowStatus] = []
+        self._cur_row_map_key: Any = None
+        self._cur_row_map: dict[str, gb.Row] = {}
 
         # Track MSBT label ownership for safe shared-label undo/restore & orphan cleanup
         self._created_msg_labels: set[str] = set()
@@ -760,11 +789,16 @@ class JobConfigSession:
                 return f
         raise KeyError(f"兵種表中不存在字段: {uname}")
 
+    def _ensure_cur_row_map(self) -> dict[str, gb.Row]:
+        jt = self.jobs_table()
+        key = (self._edit_seq, self._session_rev, len(jt.rows))
+        if self._cur_row_map_key != key:
+            self._cur_row_map = {r.key: r for r in jt.rows if r.key}
+            self._cur_row_map_key = key
+        return self._cur_row_map
+
     def find_job_row(self, jid: str) -> gb.Row | None:
-        for r in self.jobs_table().rows:
-            if r.key == jid:
-                return r
-        return None
+        return self._ensure_cur_row_map().get(jid)
 
     def all_job_ids(self) -> list[str]:
         return [r.key for r in self.jobs_table().rows if r.key]
@@ -801,9 +835,9 @@ class JobConfigSession:
                 return cand
         return ""
 
-    def job_name(self, jid: str) -> str:
+    def job_name(self, jid: str, *, _cur_msgs: dict[str, str] | None = None) -> str:
         row = self.find_job_row(jid)
-        cur_msgs = self._cur_msg_texts()
+        cur_msgs = _cur_msgs if _cur_msgs is not None else self._cur_msg_texts()
         if row is not None:
             mkey = str(row.values.get("名前", "") or "")
             if mkey and mkey in cur_msgs and cur_msgs[mkey]:
@@ -824,19 +858,19 @@ class JobConfigSession:
                 return str(nm)
         return jid.removeprefix("JID_")
 
-    def job_help(self, jid: str) -> str:
+    def job_help(self, jid: str, *, _cur_msgs: dict[str, str] | None = None) -> str:
         row = self.find_job_row(jid)
         if row is None:
             return ""
         hkey = str(row.values.get("ヘルプ", "") or "")
         if not hkey:
             return ""
-        cur_msgs = self._cur_msg_texts()
+        cur_msgs = _cur_msgs if _cur_msgs is not None else self._cur_msg_texts()
         if hkey in cur_msgs:
             return cur_msgs[hkey]
         return self._van_msg_texts.get(hkey, "")
 
-    def ride_name(self, rid: str) -> str:
+    def ride_name(self, rid: str, *, _cur_msgs: dict[str, str] | None = None) -> str:
         if not rid:
             return ""
         rd = self._ride_details_by_key.get(rid)
@@ -847,7 +881,7 @@ class JobConfigSession:
             rrow = next((r for r in rt.rows if r.key == rid), None)
             if rrow is not None:
                 mkey = str(rrow.values.get("名前", "") or "")
-                cur_msgs = self._cur_msg_texts()
+                cur_msgs = _cur_msgs if _cur_msgs is not None else self._cur_msg_texts()
                 if mkey and cur_msgs.get(mkey):
                     return cur_msgs[mkey]
                 if mkey and self._van_msg_texts.get(mkey):
@@ -932,7 +966,13 @@ class JobConfigSession:
             if _norm_val(a.values.get(k)) != _norm_val(b.values.get(k))
         ]
 
-    def job_status(self, jid: str, rev_dismount: dict[str, str] | None = None) -> JobRowStatus:
+    def job_status(
+        self,
+        jid: str,
+        rev_dismount: dict[str, str] | None = None,
+        *,
+        _cur_msgs: dict[str, str] | None = None,
+    ) -> JobRowStatus:
         row = self.find_job_row(jid)
         if row is None:
             raise KeyError(f"找不到兵种: {jid}")
@@ -941,8 +981,9 @@ class JobConfigSession:
         van_r = self._van_job_map.get(jid)
         base_r = self._base_job_map.get(jid)
         sess_ch = self._row_changed_fields(base_r, row)
+        van_ch = self._row_changed_fields(van_r, row) if van_r is not None else list(row.values.keys())
 
-        cur_msgs = self._cur_msg_texts()
+        cur_msgs = _cur_msgs if _cur_msgs is not None else self._cur_msg_texts()
         for tfield in ("名前", "ヘルプ"):
             lbl = str(row.values.get(tfield, "") or "")
             if lbl and cur_msgs.get(lbl, "") != self._base_msg_texts.get(lbl, ""):
@@ -954,48 +995,59 @@ class JobConfigSession:
         elif van_r is None:
             origin = "mod_added"
         else:
-            mod_ch = self._row_changed_fields(van_r, row)
-            for tfield in ("名前", "ヘルプ"):
-                lbl = str(row.values.get(tfield, "") or "")
-                if lbl and cur_msgs.get(lbl, "") != self._van_msg_texts.get(lbl, ""):
-                    mod_ch.append(f"MSBT:{tfield}")
-            origin = "mod_modified" if mod_ch else "vanilla"
+            has_msg_mod = any(
+                (lbl := str(row.values.get(tf, "") or ""))
+                and cur_msgs.get(lbl, "") != self._van_msg_texts.get(lbl, "")
+                for tf in ("名前", "ヘルプ")
+            )
+            origin = "mod_modified" if (van_ch or has_msg_mod) else "vanilla"
 
         dm_jid, _explicit = self.dismount_of(jid)
         mt_jid = rev.get(jid, "") or (jid[:-2] if jid.endswith("下馬") and self.find_job_row(jid[:-2]) else "")
         mount_rid = str(row.values.get("乗り物", "") or "")
         move_total = int(row.values.get("移動", 0)) + int(row.values.get("移動#2", 0))
-        all_ch = tuple(self._row_changed_fields(van_r, row))
         return JobRowStatus(
             jid=jid,
-            zh_name=self.job_name(jid),
+            zh_name=self.job_name(jid, _cur_msgs=cur_msgs),
             rank=int(row.values.get("ランク", 0)),
             sex=int(row.values.get("性別", 0)),
             move_type=int(row.values.get("移動タイプ", 0)),
             move_total=move_total,
             mount_rid=mount_rid,
-            mount_name=self.ride_name(mount_rid),
+            mount_name=self.ride_name(mount_rid, _cur_msgs=cur_msgs),
             category=cat,
             origin_status=origin,
-            changed_fields=all_ch,
+            changed_fields=tuple(van_ch),
             is_dismount=(cat == "dismount"),
             dismount_jid=dm_jid,
             mounted_jid=mt_jid,
         )
 
     def all_job_statuses(self) -> list[JobRowStatus]:
+        key = (self._edit_seq, self._session_rev, id(self.cur_msg_doc))
+        if self._statuses_cache_key == key:
+            return list(self._statuses_cache)
+        cur_msgs = self._cur_msg_texts()
         rev = self._dismount_reverse_map()
-        return [self.job_status(r.key, rev) for r in self.jobs_table().rows if r.key]
+        statuses = [
+            self.job_status(r.key, rev, _cur_msgs=cur_msgs)
+            for r in self.jobs_table().rows
+            if r.key
+        ]
+        self._statuses_cache = statuses
+        self._statuses_cache_key = key
+        return list(statuses)
 
     def job_meta_for_person_editor(self) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
         """Provide live job names & metadata for unified PersonConfigSession linkage."""
         names: dict[str, str] = {}
         meta: dict[str, dict[str, Any]] = {}
+        cur_msgs = self._cur_msg_texts()
         rev = self._dismount_reverse_map()
         for r in self.jobs_table().rows:
             if not r.key:
                 continue
-            nm = self.job_name(r.key)
+            nm = self.job_name(r.key, _cur_msgs=cur_msgs)
             dm_jid, _explicit = self.dismount_of(r.key)
             names[r.key] = nm
             meta[r.key] = {
@@ -1468,10 +1520,11 @@ class JobConfigSession:
         self._fallback_skills = out
         return out
 
-    def _ensure_fallback_items(self) -> dict[str, tuple[str, str]]:
+    def _ensure_fallback_items(self) -> dict[str, tuple[str, str, str, str]]:
         if self._fallback_items is not None:
             return self._fallback_items
-        out: dict[str, tuple[str, str]] = {}
+        import item_config as ic
+        out: dict[str, tuple[str, str, str, str]] = {}
         mp_path = (
             (self._find_msg_file(self.mod_data_root, "Item.msbt.zst") if self.mod_data_root else None)
             or self._find_msg_file(self.van_base_root, "Item.msbt.zst")
@@ -1485,11 +1538,12 @@ class JobConfigSession:
             tbl = gb.read_bin(ip).table("アイテム")
             if tbl:
                 for r in tbl.rows:
-                    if not r.key:
+                    if not r.key or r.key.startswith(">") or r.key == "IID_無し":
                         continue
                     nm = imsgs.get(str(r.values.get("名前", "")), "") or r.key.removeprefix("IID_")
                     hp = imsgs.get(str(r.values.get("ヘルプ", "")), "")
-                    out[r.key] = (nm, hp)
+                    fg, kl = ic.classify_item(r.key, int(r.values.get("種類", 15)), int(r.values.get("用途", 0)))
+                    out[r.key] = (nm, hp, fg, kl)
         self._fallback_items = out
         return out
 
@@ -1544,7 +1598,8 @@ class JobConfigSession:
             return ""
         if self._item_skill_session is not None:
             return str(self._item_skill_session.item_name(iid))
-        return self._ensure_fallback_items().get(iid, (iid.removeprefix("IID_"), ""))[0]
+        entry = self._ensure_fallback_items().get(iid)
+        return entry[0] if entry is not None else iid.removeprefix("IID_")
 
     def item_help(self, iid: str) -> str:
         if not iid:
@@ -1553,12 +1608,17 @@ class JobConfigSession:
             irow = self._item_skill_session.find_item_row(iid)
             if irow is not None and hasattr(self._item_skill_session, "item_help_preview"):
                 return str(self._item_skill_session.item_help_preview(irow) or "")
-        return self._ensure_fallback_items().get(iid, ("", ""))[1]
+        entry = self._ensure_fallback_items().get(iid)
+        return entry[1] if entry is not None else ""
 
     def item_picker_entries(self) -> list[tuple[str, str, str, str]]:
         if self._item_skill_session is not None and hasattr(self._item_skill_session, "item_picker_entries"):
             return list(self._item_skill_session.item_picker_entries())
-        return [(iid, nm, "", hp) for iid, (nm, hp) in self._ensure_fallback_items().items()]
+        return [
+            (iid, nm, fg, kl)
+            for iid, (nm, _hp, fg, kl) in self._ensure_fallback_items().items()
+            if iid and not iid.startswith(">") and iid != "IID_無し"
+        ]
 
     def person_name(self, pid: str) -> str:
         if not pid:
@@ -1572,6 +1632,77 @@ class JobConfigSession:
             tbl = self._person_session.person_table()
             return [(r.key, self._person_session.person_name(r.key)) for r in tbl.rows if r.key]
         return list(self._ensure_fallback_persons().items())
+
+    def cc_condition_label(self, token: str) -> str:
+        tok = str(token or "").strip()
+        if not tok:
+            return ""
+        if tok in _CC_STATIC_LABELS:
+            return _CC_STATIC_LABELS[tok]
+        if tok.startswith("!") and tok[1:]:
+            inner = self.cc_condition_label(tok[1:])
+            return f"非{inner}" if inner != tok[1:] else tok
+        prefix = "共有_兵種解放_"
+        if tok.startswith(prefix):
+            suffix = tok[len(prefix):]
+            jid = f"JID_{suffix}"
+            if self.find_job_row(jid) is not None:
+                return f"兵种解放：{self.job_name(jid)}"
+            return f"兵种解放：{suffix}"
+        return tok
+
+    def cc_condition_display(self, token: str) -> str:
+        tok = str(token or "").strip()
+        if not tok:
+            return ""
+        zh = self.cc_condition_label(tok)
+        return f"{zh} ({tok})" if zh and zh != tok else tok
+
+    def cc_condition_options(self, field: str) -> list[tuple[str, str, str]]:
+        """Return ordered `(token, zh_label, category)` options for CC condition dropdowns."""
+        by_cat: dict[str, list[str]] = {
+            "兵种解放": [],
+            "路线篇目": [k for k, _ in CC_ROUTE_CONDITIONS],
+            "章节进度": [k for k, _ in CC_PROGRESS_CONDITIONS],
+            "其他标记": [],
+        }
+        seen: set[str] = set(by_cat["路线篇目"]) | set(by_cat["章节进度"])
+
+        def _collect_from(bf: gb.BinFile | None) -> None:
+            if bf is None or not bf.tables:
+                return
+            for r in bf.tables[0].rows:
+                for cf in ("CC必要条件", "CC秘匿条件"):
+                    for grp in (r.values.get(cf) or []):
+                        for raw_tok in grp:
+                            tok = str(raw_tok or "").strip()
+                            if not tok or tok in seen:
+                                continue
+                            seen.add(tok)
+                            if tok.startswith("共有_兵種解放_"):
+                                by_cat["兵种解放"].append(tok)
+                            elif tok.endswith("篇"):
+                                by_cat["路线篇目"].append(tok)
+                            elif "部" in tok:
+                                by_cat["章节进度"].append(tok)
+                            else:
+                                by_cat["其他标记"].append(tok)
+
+        _collect_from(self.van_job)
+        _collect_from(self.cur_job)
+        by_cat["兵种解放"].sort(key=lambda t: (self.cc_condition_label(t), t))
+        by_cat["其他标记"].sort()
+
+        order = (
+            ("兵种解放", "章节进度", "路线篇目", "其他标记")
+            if field == "CC必要条件"
+            else ("路线篇目", "章节进度", "兵种解放", "其他标记")
+        )
+        out: list[tuple[str, str, str]] = []
+        for cat in order:
+            for tok in by_cat[cat]:
+                out.append((tok, self.cc_condition_label(tok), cat))
+        return out
 
     def _person_companion_rev(self) -> Any:
         if self._person_session is None:

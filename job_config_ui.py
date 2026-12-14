@@ -96,6 +96,153 @@ class _SimpleListPickerDialog(tk.Toplevel):
         self.destroy()
 
 
+class _ConditionGroupDialog(tk.Toplevel):
+    """Dropdown-based editor for one CC必要条件 / CC秘匿条件 group (no free-text input)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        title: str,
+        options: list[tuple[str, str, str]],
+        label_fn: Callable[[str], str],
+        palette: dict[str, str],
+        *,
+        initial_items: list[str] | None = None,
+        allow_empty: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.title(title)
+        self.geometry("640x430")
+        self.minsize(520, 360)
+        self.configure(bg=palette["bg"])
+        self.transient(parent)
+        self.grab_set()
+        self.result: list[str] | None = None
+        self._options = options
+        self._label_fn = label_fn
+        self._allow_empty = allow_empty
+        self._items: list[str] = list(initial_items or [])
+        self._display_to_token: dict[str, str] = {}
+
+        # Current items in this condition group
+        top = ttk.Frame(self, style="Card.TFrame", padding=(12, 10))
+        top.pack(fill="both", expand=True)
+        ttk.Label(top, text="当前条件组内的条件项（下拉选择添加，不可自由输入）:", style="Card.TLabel").pack(anchor="w", pady=(0, 6))
+
+        wrap = ScrolledTreeview(top, columns=("raw",), show="tree headings", selectmode="browse")
+        wrap.pack(fill="both", expand=True)
+        self.tree = wrap.tree
+        self.tree.configure(height=6)
+        self.tree.heading("#0", text="中文含义", anchor="w")
+        self.tree.heading("raw", text="原始条件标记", anchor="w")
+        self.tree.column("#0", width=250, minwidth=150)
+        self.tree.column("raw", width=260, minwidth=150)
+
+        item_ops = ttk.Frame(top, style="Card.TFrame")
+        item_ops.pack(fill="x", pady=(6, 10))
+        ttk.Button(item_ops, text="↑ 上移", style="Small.TButton", command=lambda: self._move(-1)).pack(side="left", padx=(0, 4))
+        ttk.Button(item_ops, text="↓ 下移", style="Small.TButton", command=lambda: self._move(1)).pack(side="left", padx=(0, 8))
+        ttk.Button(item_ops, text="移除选中", style="Small.TButton", command=self._remove_selected).pack(side="left")
+        self._hint_lbl = ttk.Label(
+            item_ops,
+            text="清空全部条件项并确定将删除该条件组" if allow_empty else "请至少选择 1 项条件",
+            style="Muted.TLabel",
+        )
+        self._hint_lbl.pack(side="right")
+
+        # Readonly dropdown selector bar
+        add_box = ttk.Frame(top, style="Card.TFrame")
+        add_box.pack(fill="x", pady=(0, 6))
+        cats_present: list[str] = ["全部"]
+        for _tok, _zh, cat in options:
+            if cat not in cats_present:
+                cats_present.append(cat)
+        ttk.Label(add_box, text="分类:", style="Muted.TLabel").pack(side="left")
+        self._cat_var = tk.StringVar(value="全部")
+        self.cat_cb = ttk.Combobox(add_box, textvariable=self._cat_var, state="readonly", width=10, values=cats_present)
+        self.cat_cb.pack(side="left", padx=(4, 8))
+        self.cat_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_dropdown())
+
+        ttk.Label(add_box, text="条件:", style="Muted.TLabel").pack(side="left")
+        self._choice_var = tk.StringVar()
+        self.choice_cb = ttk.Combobox(add_box, textvariable=self._choice_var, state="readonly")
+        self.choice_cb.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        ttk.Button(add_box, text="+ 添加", style="Accent.TButton", command=self._add_selected).pack(side="left")
+
+        btns = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
+
+        self._refresh_dropdown()
+        self._refresh_tree()
+
+    def _fmt_option(self, tok: str, zh: str) -> str:
+        return f"{zh} ({tok})" if zh and zh != tok else tok
+
+    def _refresh_dropdown(self) -> None:
+        want_cat = self._cat_var.get()
+        self._display_to_token.clear()
+        vals: list[str] = []
+        for tok, zh, cat in self._options:
+            if want_cat != "全部" and cat != want_cat:
+                continue
+            disp = self._fmt_option(tok, zh)
+            self._display_to_token[disp] = tok
+            vals.append(disp)
+        self.choice_cb.configure(values=vals)
+        if vals:
+            self._choice_var.set(vals[0])
+        else:
+            self._choice_var.set("")
+
+    def _refresh_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for idx, tok in enumerate(self._items):
+            zh = self._label_fn(tok)
+            self.tree.insert("", "end", iid=f"CI:{idx}", text=zh, values=(tok,))
+
+    def _add_selected(self) -> None:
+        tok = self._display_to_token.get(self._choice_var.get(), "")
+        if not tok:
+            return
+        if tok not in self._items:
+            self._items.append(tok)
+            self._refresh_tree()
+            self.tree.selection_set(f"CI:{len(self._items) - 1}")
+
+    def _remove_selected(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0].split(":")[1])
+        if 0 <= idx < len(self._items):
+            self._items.pop(idx)
+            self._refresh_tree()
+
+    def _move(self, delta: int) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0].split(":")[1])
+        ni = idx + delta
+        if 0 <= idx < len(self._items) and 0 <= ni < len(self._items):
+            self._items[idx], self._items[ni] = self._items[ni], self._items[idx]
+            self._refresh_tree()
+            self.tree.selection_set(f"CI:{ni}")
+
+    def _confirm(self) -> None:
+        if not self._items and not self._allow_empty:
+            # Convenience: if user picked a condition in the dropdown and clicked OK directly, include it
+            tok = self._display_to_token.get(self._choice_var.get(), "")
+            if tok:
+                self._items.append(tok)
+            else:
+                return
+        self.result = list(self._items)
+        self.destroy()
+
+
 class JobConfigEditorFrame(ttk.Frame):
     """Main Tkinter editor panel for `Job.bin` & `Job.msbt.zst`."""
 
@@ -125,6 +272,9 @@ class JobConfigEditorFrame(ttk.Frame):
         self._populating = False
         self._form_dirty = False
         self._suppress_select_guard = False
+        self._suppress_filter_trace = False
+        self._filter_after_id: str | None = None
+        self._raw_search_after_id: str | None = None
         self._raw_tab_loaded_key: tuple[str | None, int] | None = None
         self._last_char_links: dict[str, list[tuple[str, str]]] | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
@@ -199,13 +349,15 @@ class JobConfigEditorFrame(ttk.Frame):
         )
         session.set_romfs_root(self.asset_resolver.romfs_root)
         n_rows = len(session.jobs_table().rows)
-        src = (
-            str(session.mod_gd / "Job.bin")
+        src_path = (
+            (session.mod_gd / "Job.bin")
             if (session.mod_gd and (session.mod_gd / "Job.bin").is_file())
-            else str(session.van_gd / "Job.bin")
+            else (session.van_gd / "Job.bin")
         )
+        parts = src_path.parts
+        src_short = ".../" + "/".join(parts[-3:]) if len(parts) > 3 else str(src_path)
         g0_tag = " [g0-data 增量模式]" if session.is_g0_mod() else ""
-        self.source_lbl.configure(text=f"数据源: {src}{g0_tag} · 共 {n_rows} 条兵种")
+        self.source_lbl.configure(text=f"数据源: {src_short}{g0_tag} · 共 {n_rows} 条兵种")
         self._refresh_static_comboboxes()
         self.refresh_all_views(force=True)
         self._set_status(f"兵种编辑器就绪：共 {n_rows} 条兵种")
@@ -271,15 +423,19 @@ class JobConfigEditorFrame(ttk.Frame):
         if applied_during_guard:
             self._refresh_job_list(keep_jid=target_jid)
         if not self.job_tree.exists(target_jid):
-            self._search_var.set("")
-            self._filter_rank.set("全部")
-            self._filter_sex.set("全部")
-            self._filter_move.set("全部")
-            self._filter_weapon.set("全部")
-            self._filter_skill.set("")
-            self._only_modified.set(False)
-            self._show_dismount.set(True)
-            self._show_enemy.set(True)
+            self._suppress_filter_trace = True
+            try:
+                self._search_var.set("")
+                self._filter_rank.set("全部")
+                self._filter_sex.set("全部")
+                self._filter_move.set("全部")
+                self._filter_weapon.set("全部")
+                self._filter_skill.set("")
+                self._only_modified.set(False)
+                self._show_dismount.set(True)
+                self._show_enemy.set(True)
+            finally:
+                self._suppress_filter_trace = False
             self._refresh_job_list(keep_jid=target_jid)
         if not self.job_tree.exists(target_jid):
             return False
@@ -314,12 +470,9 @@ class JobConfigEditorFrame(ttk.Frame):
     def _build_ui(self) -> None:
         self._scroll_panels: list[ScrollablePanel] = []
 
-        # Top summary & export bar
+        # Top summary & export bar (pack right controls first so long paths never push export buttons off-screen)
         top = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
         top.pack(fill="x")
-        self.source_lbl = ttk.Label(top, text="未加载 Job.bin", style="Muted.TLabel")
-        self.source_lbl.pack(side="left")
-
         export_bar = ttk.Frame(top, style="Card.TFrame")
         export_bar.pack(side="right")
         self.dirty_lbl = ttk.Label(export_bar, text="无未保存修改", style="Muted.TLabel")
@@ -330,19 +483,33 @@ class JobConfigEditorFrame(ttk.Frame):
         ttk.Button(export_bar, text="保存补丁工程…", command=self._export_project).pack(side="left", padx=(0, 6))
         ttk.Button(export_bar, text="导出 RomFS Mod…", command=self._export_romfs).pack(side="left")
 
-        # Main horizontal split
-        paned = ttk.PanedWindow(self, orient="horizontal")
-        paned.pack(fill="both", expand=True, pady=(8, 0))
+        self.source_lbl = ttk.Label(top, text="未加载 Job.bin", style="Muted.TLabel")
+        self.source_lbl.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        # Main horizontal split with initial sash sizing and draggable splitter
+        self._paned = ttk.PanedWindow(self, orient="horizontal")
+        self._paned.pack(fill="both", expand=True, pady=(8, 0))
+        self._sash_set = False
+        self._paned.bind("<Configure>", self._init_sash, add="+")
 
         # Left pane: Job list + filters
-        left = ttk.Frame(paned, style="Section.TFrame", padding=10)
-        paned.add(left, weight=3)
+        left = ttk.Frame(self._paned, style="Section.TFrame", padding=10)
+        self._paned.add(left, weight=3)
         self._build_left_panel(left)
 
         # Right pane: Header + 7 tabs
-        right = ttk.Frame(paned, style="Section.TFrame", padding=10)
-        paned.add(right, weight=7)
+        right = ttk.Frame(self._paned, style="Section.TFrame", padding=10)
+        self._paned.add(right, weight=7)
         self._build_right_panel(right)
+
+    def _init_sash(self, event: tk.Event) -> None:
+        if not self._sash_set and event.width > 640:
+            self._sash_set = True
+            try:
+                target = max(300, min(420, int(event.width * 0.34)))
+                self._paned.sashpos(0, target)
+            except tk.TclError:
+                pass
 
     def _build_left_panel(self, parent: ttk.Frame) -> None:
         hdr = ttk.Frame(parent, style="Card.TFrame")
@@ -357,7 +524,7 @@ class JobConfigEditorFrame(ttk.Frame):
         ttk.Label(srow, text="搜索:", style="Muted.TLabel").pack(side="left")
         ent = ttk.Entry(srow, textvariable=self._search_var)
         ent.pack(side="left", fill="x", expand=True, padx=(4, 0))
-        self._search_var.trace_add("write", lambda *_a: self._refresh_job_list(keep_jid=self._cur_jid))
+        self._search_var.trace_add("write", lambda *_a: self._schedule_filter_refresh())
 
         # Filter grid
         fgrid = ttk.Frame(parent, style="Card.TFrame")
@@ -400,7 +567,7 @@ class JobConfigEditorFrame(ttk.Frame):
         ttk.Label(fgrid, text="技能:", style="Muted.TLabel").grid(row=2, column=0, sticky="w", pady=2)
         sk_ent = ttk.Entry(fgrid, textvariable=self._filter_skill)
         sk_ent.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(4, 0), pady=2)
-        self._filter_skill.trace_add("write", lambda *_a: self._refresh_job_list(keep_jid=self._cur_jid))
+        self._filter_skill.trace_add("write", lambda *_a: self._schedule_filter_refresh())
 
         # Checkboxes
         cbox = ttk.Frame(parent, style="Card.TFrame")
@@ -431,20 +598,20 @@ class JobConfigEditorFrame(ttk.Frame):
         self.job_tree.heading("mount", text="坐骑", anchor="w")
         self.job_tree.heading("origin", text="来源", anchor="w")
         self.job_tree.heading("jid", text="JID", anchor="w")
-        self.job_tree.column("#0", width=120, minwidth=90)
-        self.job_tree.column("rank", width=56, minwidth=44, stretch=False)
-        self.job_tree.column("sex", width=50, minwidth=40, stretch=False)
-        self.job_tree.column("move_type", width=72, minwidth=56, stretch=False)
-        self.job_tree.column("move", width=38, minwidth=34, stretch=False)
-        self.job_tree.column("mount", width=68, minwidth=50)
-        self.job_tree.column("origin", width=62, minwidth=50, stretch=False)
-        self.job_tree.column("jid", width=115, minwidth=80)
+        self.job_tree.column("#0", width=96, minwidth=64)
+        self.job_tree.column("rank", width=46, minwidth=34, stretch=False)
+        self.job_tree.column("sex", width=42, minwidth=32, stretch=False)
+        self.job_tree.column("move_type", width=56, minwidth=40, stretch=False)
+        self.job_tree.column("move", width=34, minwidth=28, stretch=False)
+        self.job_tree.column("mount", width=56, minwidth=36)
+        self.job_tree.column("origin", width=54, minwidth=40, stretch=False)
+        self.job_tree.column("jid", width=96, minwidth=50)
         self.job_tree.bind("<<TreeviewSelect>>", self._on_job_select)
 
     def _build_right_panel(self, parent: ttk.Frame) -> None:
-        # Header & action buttons
+        # Header row 1: Title + subtitle + reserved icon slot
         hdr = ttk.Frame(parent, style="Card.TFrame")
-        hdr.pack(fill="x", pady=(0, 8))
+        hdr.pack(fill="x", pady=(0, 4))
 
         left_h = ttk.Frame(hdr, style="Card.TFrame")
         left_h.pack(side="left", fill="x", expand=True)
@@ -454,16 +621,19 @@ class JobConfigEditorFrame(ttk.Frame):
         self.job_sub_lbl.pack(anchor="w")
 
         # Reserved icon slot (Phase 1 placeholder interface)
-        self.icon_slot_lbl = ttk.Label(hdr, text="[图标预留位]", style="Muted.TLabel", padding=(8, 4))
-        self.icon_slot_lbl.pack(side="left", padx=(8, 12))
+        self.icon_slot_lbl = ttk.Label(hdr, text="[图标预留位]", style="Muted.TLabel", padding=(6, 2))
+        self.icon_slot_lbl.pack(side="right", padx=(8, 0))
 
-        btns = ttk.Frame(hdr, style="Card.TFrame")
-        btns.pack(side="right")
+        # Header row 2: Dedicated full-width action buttons so buttons never clip on narrow screens
+        btns = ttk.Frame(parent, style="Card.TFrame")
+        btns.pack(fill="x", pady=(0, 8))
         ttk.Button(btns, text="应用当前修改", style="Accent.TButton", command=self._apply_current_form).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(btns, text="撤销当前修改", command=self._undo_current_job).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="恢复原版", command=self._restore_current_vanilla).pack(side="left")
+        ttk.Button(btns, text="撤销当前修改", style="Small.TButton", command=self._undo_current_job).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(btns, text="恢复原版", style="Small.TButton", command=self._restore_current_vanilla).pack(side="left")
 
         # 7 Tabs
         self.tabs = ModernTabs(parent, style="Card.TFrame")
@@ -587,16 +757,17 @@ class JobConfigEditorFrame(ttk.Frame):
                     self._basic_vars["継続ターン"].get().strip() != cur_s
                     or self._mount_vars["継続ターン"].get().strip() != cur_s
                 )
-            if uname in ("下級職", "上級職", "CC必要アイテム", "CC表示武器", "不合格係数"):
-                return self._cc_vars[uname].get().strip() != str(row.values.get(uname, "") or "")
+            if uname in ("下級職", "上級職", "CC必要アイテム", "CC表示武器"):
+                return self._parse_ref_id(self._cc_vars[uname].get()) != str(row.values.get(uname, "") or "")
+            if uname == "不合格係数":
+                return self._cc_vars[uname].get().strip() != str(row.values.get(uname, 0))
             if uname == "返還試験":
                 return jc.parse_enum_choice(self._cc_vars["返還試験"].get()) != int(row.values.get("返還試験", 0))
             if uname == "乗り物":
-                rid_raw = self._mount_vars["乗り物"].get().strip()
-                rid = rid_raw.split(" ", 1)[0].strip() if rid_raw else ""
+                rid = self._parse_ref_id(self._mount_vars["乗り物"].get())
                 return rid != str(row.values.get("乗り物", "") or "")
             if uname == "下馬先":
-                return self._mount_vars["下馬先"].get().strip() != str(row.values.get("下馬先", "") or "")
+                return self._parse_ref_id(self._mount_vars["下馬先"].get()) != str(row.values.get("下馬先", "") or "")
             if uname in ("占有サイズ", "戦闘範囲小", "戦闘範囲大"):
                 return self._mount_vars[uname].get().strip() != str(row.values.get(uname, 0))
             if uname == "名前":
@@ -678,16 +849,20 @@ class JobConfigEditorFrame(ttk.Frame):
                     val_s = str(row.values.get("継続ターン", 0))
                     self._basic_vars["継続ターン"].set(val_s)
                     self._mount_vars["継続ターン"].set(val_s)
-                elif u in ("下級職", "上級職", "CC必要アイテム", "CC表示武器", "不合格係数"):
-                    self._cc_vars[u].set(str(row.values.get(u, "") or ""))
+                elif u in ("下級職", "上級職"):
+                    self._cc_vars[u].set(self._fmt_job_ref(str(row.values.get(u, "") or "")))
+                elif u in ("CC必要アイテム", "CC表示武器"):
+                    self._cc_vars[u].set(self._fmt_item_ref(str(row.values.get(u, "") or "")))
+                elif u == "不合格係数":
+                    self._cc_vars[u].set(str(row.values.get(u, 0)))
                 elif u == "返還試験":
                     self._cc_vars["返還試験"].set(jc.format_enum_value("返還試験", int(row.values.get("返還試験", 0))))
                 elif u == "乗り物":
                     rid = str(row.values.get("乗り物", "") or "")
-                    self._mount_vars["乗り物"].set(f"{rid} ({self.session.ride_name(rid)})" if rid else "")
+                    self._mount_vars["乗り物"].set(self._fmt_ride_ref(rid))
                     self._refresh_mount_detail()
                 elif u == "下馬先":
-                    self._mount_vars["下馬先"].set(str(row.values.get("下馬先", "") or ""))
+                    self._mount_vars["下馬先"].set(self._fmt_job_ref(str(row.values.get("下馬先", "") or "")))
                 elif u in ("占有サイズ", "戦闘範囲小", "戦闘範囲大"):
                     self._mount_vars[u].set(str(row.values.get(u, 0)))
                 elif u == "名前":
@@ -755,7 +930,7 @@ class JobConfigEditorFrame(ttk.Frame):
         self._name_share_lbl.grid(row=2, column=1, columnspan=2, sticky="w", padx=(6, 0))
 
         ttk.Label(b, text="中文说明:", style="Muted.TLabel").grid(row=3, column=0, sticky="nw", pady=3)
-        self.help_text = tk.Text(b, height=3, wrap="word")
+        self.help_text = tk.Text(b, height=3, width=28, wrap="word")
         self.help_text.grid(row=3, column=1, sticky="ew", padx=(6, 6), pady=3)
         ttk.Button(b, text="创建独立说明键", style="Small.TButton", command=lambda: self._fork_text("ヘルプ")).grid(
             row=3, column=2, sticky="ne", pady=3
@@ -784,20 +959,20 @@ class JobConfigEditorFrame(ttk.Frame):
             ttk.Label(m, text=f"{lbl} ({fname}):", style="Muted.TLabel").grid(row=r, column=c, sticky="w", pady=3, padx=(8 if c else 0, 0))
             v = tk.StringVar()
             self._basic_vars[fname] = v
-            cb = ttk.Combobox(m, textvariable=v, values=[f"{k}: {t}" for k, t in jc.ENUM_TABLES[fname].items()])
+            cb = ttk.Combobox(m, textvariable=v, width=13, values=[f"{k}: {t}" for k, t in jc.ENUM_TABLES[fname].items()])
             cb.grid(row=r, column=c + 1, sticky="ew", padx=(6, 0), pady=3)
             self._enum_combos[fname] = cb
 
         # Support group + shared preview
         ttk.Label(m, text="支援效果 (支援効果):", style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=3)
         self._basic_vars["支援効果"] = tk.StringVar()
-        self._support_cb = ttk.Combobox(m, textvariable=self._basic_vars["支援効果"])
+        self._support_cb = ttk.Combobox(m, textvariable=self._basic_vars["支援効果"], width=13)
         self._support_cb.grid(row=3, column=1, sticky="ew", padx=(6, 0), pady=3)
         self._support_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_support_hint())
 
         ttk.Label(m, text="难度差分 (難易度差分):", style="Muted.TLabel").grid(row=3, column=2, sticky="w", pady=3, padx=(8, 0))
         self._basic_vars["難易度差分"] = tk.StringVar()
-        ttk.Entry(m, textvariable=self._basic_vars["難易度差分"]).grid(row=3, column=3, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Entry(m, textvariable=self._basic_vars["難易度差分"], width=13).grid(row=3, column=3, sticky="ew", padx=(6, 0), pady=3)
 
         self._support_hint_lbl = ttk.Label(m, text="", style="Muted.TLabel")
         self._support_hint_lbl.grid(row=4, column=0, columnspan=4, sticky="w", pady=(2, 4))
@@ -814,7 +989,7 @@ class JobConfigEditorFrame(ttk.Frame):
             ttk.Label(m, text=f"{lbl} ({fname}):", style="Muted.TLabel").grid(row=r, column=c, sticky="w", pady=3, padx=(8 if c else 0, 0))
             v = tk.StringVar()
             self._basic_vars[fname] = v
-            ttk.Entry(m, textvariable=v).grid(row=r, column=c + 1, sticky="ew", padx=(6, 0), pady=3)
+            ttk.Entry(m, textvariable=v, width=13).grid(row=r, column=c + 1, sticky="ew", padx=(6, 0), pady=3)
 
     # ------------------------------------------------------------------
     # Tab 2: 能力与成长 (11 x 6 table)
@@ -824,42 +999,60 @@ class JobConfigEditorFrame(ttk.Frame):
         bar.pack(fill="x", pady=(0, 8))
         b = bar.content
 
-        ttk.Label(b, text="目标能力组:", style="Muted.TLabel").pack(side="left")
+        r1 = ttk.Frame(b, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 4))
+        ttk.Label(r1, text="目标能力组:", style="Muted.TLabel").pack(side="left")
         self._stat_op_group = tk.StringVar(value=f"{jc.STAT_GROUPS[0][1]}")
         cb = ttk.Combobox(
-            b, state="readonly", textvariable=self._stat_op_group, width=20,
+            r1, state="readonly", textvariable=self._stat_op_group, width=18,
             values=[g[1] for g in jc.STAT_GROUPS],
         )
-        cb.pack(side="left", padx=(6, 10))
-        ttk.Button(b, text="全项 +N", style="Small.TButton", command=lambda: self._quick_stat_op("add")).pack(side="left", padx=(0, 4))
-        ttk.Button(b, text="全项 ×倍率", style="Small.TButton", command=lambda: self._quick_stat_op("scale")).pack(side="left", padx=(0, 4))
-        ttk.Button(b, text="统一设值", style="Small.TButton", command=lambda: self._quick_stat_op("set")).pack(side="left", padx=(0, 8))
-        ttk.Button(b, text="从他兵种复制…", style="Small.TButton", command=lambda: self._copy_from_other_job(("stats",))).pack(side="left", padx=(0, 4))
-        ttk.Button(b, text="同步至对应下马/骑乘", style="Small.TButton", command=lambda: self._sync_dismount_sections(("stat_group:", "stat_group:#3", "stat_group:#4", "stat_group:#5"))).pack(side="left")
+        cb.pack(side="left", padx=(6, 8))
+        ttk.Button(r1, text="全项 +N", style="Small.TButton", command=lambda: self._quick_stat_op("add")).pack(side="left", padx=(0, 4))
+        ttk.Button(r1, text="全项 ×倍率", style="Small.TButton", command=lambda: self._quick_stat_op("scale")).pack(side="left", padx=(0, 4))
+        ttk.Button(r1, text="统一设值", style="Small.TButton", command=lambda: self._quick_stat_op("set")).pack(side="left")
 
-        card = SectionCard(parent, title="6 组能力与成长矩阵（注：第4组敌方成长率、第6组转职保底标为推断）")
+        r2 = ttk.Frame(b, style="Card.TFrame")
+        r2.pack(fill="x")
+        ttk.Button(r2, text="从他兵种复制…", style="Small.TButton", command=lambda: self._copy_from_other_job(("stats",))).pack(side="left", padx=(0, 6))
+        ttk.Button(r2, text="同步至对应下马/骑乘", style="Small.TButton", command=lambda: self._sync_dismount_sections(("stat_group:", "stat_group:#3", "stat_group:#4", "stat_group:#5"))).pack(side="left")
+
+        card = SectionCard(parent, title="6 组能力与成长矩阵（第4/6组标为推断）")
         card.pack(fill="x")
         g = card.content
-        ttk.Label(g, text="属性", style="SectionTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        for ci, (_suf, lbl, inf, _ft, _mn, _mx) in enumerate(jc.STAT_GROUPS, start=1):
-            g.columnconfigure(ci, weight=1)
-            ttk.Label(g, text=lbl, style="Muted.TLabel" if inf else "Card.TLabel").grid(
-                row=0, column=ci, sticky="ew", padx=4, pady=4
-            )
+        ttk.Label(g, text="属性", style="SectionTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
+        short_headers = {
+            "": "基础能力\n(s8)",
+            "#2": "能力补正\n(s8)",
+            "#3": "能力上限\n(u8)",
+            "#4": "敌方成长\n(推断)",
+            "#5": "成长率\n(u8)",
+            "#6": "转职保底\n(推断)",
+        }
+        for ci, (suf, lbl, inf, _ft, _mn, _mx) in enumerate(jc.STAT_GROUPS, start=1):
+            g.columnconfigure(ci, minsize=66)
+            ttk.Label(
+                g,
+                text=short_headers.get(suf, lbl),
+                style="Muted.TLabel" if inf else "Card.TLabel",
+                justify="center",
+            ).grid(row=0, column=ci, sticky="n", padx=3, pady=3)
         for ri, (jp, zh) in enumerate(jc.STAT_FIELDS, start=1):
-            ttk.Label(g, text=f"{zh} ({jp})", style="Card.TLabel").grid(row=ri, column=0, sticky="w", padx=(0, 8), pady=2)
+            ttk.Label(g, text=f"{zh} ({jp})", style="Card.TLabel").grid(row=ri, column=0, sticky="w", padx=(0, 8), pady=1)
             for ci, (suf, *_rest) in enumerate(jc.STAT_GROUPS, start=1):
                 uname = f"{jp}{suf}"
                 v = tk.StringVar()
                 self._stat_vars[uname] = v
-                ent = ttk.Entry(g, textvariable=v, width=7, justify="right")
-                ent.grid(row=ri, column=ci, sticky="ew", padx=4, pady=2)
+                ent = ttk.Entry(g, textvariable=v, width=6, justify="right", style="Stat.TEntry")
+                ent.grid(row=ri, column=ci, sticky="", padx=3, pady=1)
                 self._stat_entries[uname] = ent
 
         ttk.Label(
             parent,
-            text="提示：修改后点击右上角「应用当前修改」写入内存会话；第 1–3/5 组为已核实字段，第 4/6 组保留「推断」标注直至实机验证。",
+            text="提示：修改后点击「应用当前修改」写入会话；第 1–3/5 组为已核实字段，第 4/6 组保留「推断」标注。",
             style="Muted.TLabel",
+            wraplength=520,
+            justify="left",
         ).pack(anchor="w", pady=(6, 0))
 
     # ------------------------------------------------------------------
@@ -869,11 +1062,15 @@ class JobConfigEditorFrame(ttk.Frame):
         preset_card = SectionCard(parent, title="快捷预设与复制")
         preset_card.pack(fill="x", pady=(0, 8))
         pb = preset_card.content
-        ttk.Button(pb, text="开放全部物理武器", style="Small.TButton", command=lambda: self._apply_weapon_preset("phys")).pack(side="left", padx=(0, 6))
-        ttk.Button(pb, text="开放黑/白魔法", style="Small.TButton", command=lambda: self._apply_weapon_preset("magic")).pack(side="left", padx=(0, 6))
-        ttk.Button(pb, text="开放全部武器与魔法", style="Small.TButton", command=lambda: self._apply_weapon_preset("all")).pack(side="left", padx=(0, 6))
-        ttk.Button(pb, text="清空转职资质要求", style="Small.TButton", command=lambda: self._apply_weapon_preset("clear_cc")).pack(side="left", padx=(0, 6))
-        ttk.Button(pb, text="从他兵种复制…", style="Small.TButton", command=lambda: self._copy_from_other_job(("weapons",))).pack(side="left")
+        pr1 = ttk.Frame(pb, style="Card.TFrame")
+        pr1.pack(fill="x", pady=(0, 4))
+        ttk.Button(pr1, text="开放全部物理武器", style="Small.TButton", command=lambda: self._apply_weapon_preset("phys")).pack(side="left", padx=(0, 6))
+        ttk.Button(pr1, text="开放黑/白魔法", style="Small.TButton", command=lambda: self._apply_weapon_preset("magic")).pack(side="left", padx=(0, 6))
+        ttk.Button(pr1, text="开放全部武器与魔法", style="Small.TButton", command=lambda: self._apply_weapon_preset("all")).pack(side="left")
+        pr2 = ttk.Frame(pb, style="Card.TFrame")
+        pr2.pack(fill="x")
+        ttk.Button(pr2, text="清空转职资质要求", style="Small.TButton", command=lambda: self._apply_weapon_preset("clear_cc")).pack(side="left", padx=(0, 6))
+        ttk.Button(pr2, text="从他兵种复制…", style="Small.TButton", command=lambda: self._copy_from_other_job(("weapons",))).pack(side="left")
 
         wcard = SectionCard(parent, title="两组武器与兵种资质（左：可用性与技能经验加成 s8，-1=不可用；右：转职考试要求等级）")
         wcard.pack(fill="x", pady=(0, 8))
@@ -956,19 +1153,22 @@ class JobConfigEditorFrame(ttk.Frame):
         self._skill_cat_lbl = ttk.Label(bar, text="持有技能 (所持スキル)", style="SectionTitle.TLabel")
         self._skill_cat_lbl.pack(side="left")
 
-        ops = ttk.Frame(parent, style="Card.TFrame", padding=(8, 4))
+        ops = ttk.Frame(parent, style="Card.TFrame", padding=(8, 2))
         ops.pack(fill="x")
         ttk.Button(ops, text="添加技能…", style="Accent.TButton", command=self._add_skill).pack(side="left", padx=(0, 4))
         ttk.Button(ops, text="替换…", style="Small.TButton", command=self._replace_skill).pack(side="left", padx=(0, 4))
         ttk.Button(ops, text="删除", style="Small.TButton", command=self._remove_skill).pack(side="left", padx=(0, 4))
         ttk.Button(ops, text="上移", style="Small.TButton", command=lambda: self._move_skill(-1)).pack(side="left", padx=(0, 4))
         ttk.Button(ops, text="下移", style="Small.TButton", command=lambda: self._move_skill(1)).pack(side="left", padx=(0, 8))
-        ttk.Button(ops, text="清空本类", style="Small.TButton", command=self._clear_skill_cat).pack(side="left", padx=(0, 8))
-        ttk.Button(ops, text="我方→敌方", style="Small.TButton", command=lambda: self._copy_ally_enemy_skills(True)).pack(side="left", padx=(0, 4))
-        ttk.Button(ops, text="敌方→我方", style="Small.TButton", command=lambda: self._copy_ally_enemy_skills(False)).pack(side="left", padx=(0, 4))
-        ttk.Button(ops, text="从他兵种复制…", style="Small.TButton", command=lambda: self._copy_from_other_job(("skills",))).pack(side="left", padx=(0, 4))
-        ttk.Button(ops, text="同步下马/骑乘", style="Small.TButton", command=lambda: self._sync_dismount_sections(("skills",))).pack(side="left", padx=(0, 4))
-        ttk.Button(ops, text="跳转特技编辑器 →", style="Small.TButton", command=self._jump_selected_skill).pack(side="right")
+        ttk.Button(ops, text="清空本类", style="Small.TButton", command=self._clear_skill_cat).pack(side="left")
+
+        ops2 = ttk.Frame(parent, style="Card.TFrame", padding=(8, 2))
+        ops2.pack(fill="x")
+        ttk.Button(ops2, text="我方→敌方", style="Small.TButton", command=lambda: self._copy_ally_enemy_skills(True)).pack(side="left", padx=(0, 4))
+        ttk.Button(ops2, text="敌方→我方", style="Small.TButton", command=lambda: self._copy_ally_enemy_skills(False)).pack(side="left", padx=(0, 4))
+        ttk.Button(ops2, text="从他兵种复制…", style="Small.TButton", command=lambda: self._copy_from_other_job(("skills",))).pack(side="left", padx=(0, 4))
+        ttk.Button(ops2, text="同步下马/骑乘", style="Small.TButton", command=lambda: self._sync_dismount_sections(("skills",))).pack(side="left", padx=(0, 4))
+        ttk.Button(ops2, text="跳转特技编辑器 →", style="Small.TButton", command=self._jump_selected_skill).pack(side="right")
 
         swrap = ScrolledTreeview(parent, columns=("sid", "help"), show="tree headings", selectmode="browse")
         swrap.pack(fill="both", expand=True, padx=8, pady=(4, 8))
@@ -989,62 +1189,61 @@ class JobConfigEditorFrame(ttk.Frame):
         c1.pack(fill="x", pady=(0, 8))
         g = c1.content
         g.columnconfigure(1, weight=1)
-        g.columnconfigure(4, weight=1)
 
-        # 下級職 / 上級職
+        # 下級職 / 上級職 (full-width rows so nothing clips on narrower screens)
         for row_i, (rf, lbl) in enumerate((("下級職", "下级兵种"), ("上級職", "上级兵种"))):
             ttk.Label(g, text=f"{lbl} ({rf}):", style="Muted.TLabel").grid(row=row_i, column=0, sticky="w", pady=3)
             v = tk.StringVar()
             self._cc_vars[rf] = v
-            ttk.Entry(g, textvariable=v).grid(row=row_i, column=1, sticky="ew", padx=(6, 4), pady=3)
+            ttk.Entry(g, textvariable=v).grid(row=row_i, column=1, sticky="ew", padx=(6, 6), pady=3)
             bfrm = ttk.Frame(g, style="Card.TFrame")
-            bfrm.grid(row=row_i, column=2, sticky="w", pady=3)
+            bfrm.grid(row=row_i, column=2, sticky="e", pady=3)
             ttk.Button(bfrm, text="选择…", style="Small.TButton", command=lambda f=rf: self._pick_job_into(self._cc_vars, f)).pack(side="left", padx=(0, 4))
-            ttk.Button(bfrm, text="清空", style="Small.TButton", command=lambda f=rf: self._cc_vars[f].set("")).pack(side="left")
+            ttk.Button(bfrm, text="清空", style="Small.TButton", command=lambda f=rf: self._cc_vars[f].set("")).pack(side="left", padx=(0, 4))
+            ttk.Button(bfrm, text="→", width=3, style="Small.TButton", command=lambda f=rf: self._jump_job_var(self._cc_vars[f])).pack(side="left")
 
         # CC必要アイテム / CC表示武器
-        for row_i, (ifld, lbl) in enumerate((("CC必要アイテム", "转职必要道具"), ("CC表示武器", "转职展示武器"))):
-            ttk.Label(g, text=f"{lbl}:", style="Muted.TLabel").grid(row=row_i, column=3, sticky="w", pady=3, padx=(10, 0))
+        for row_i, (ifld, lbl) in enumerate((("CC必要アイテム", "转职必要道具"), ("CC表示武器", "转职展示武器")), start=2):
+            ttk.Label(g, text=f"{lbl}:", style="Muted.TLabel").grid(row=row_i, column=0, sticky="w", pady=3)
             v = tk.StringVar()
             self._cc_vars[ifld] = v
-            ttk.Entry(g, textvariable=v).grid(row=row_i, column=4, sticky="ew", padx=(6, 4), pady=3)
+            ttk.Entry(g, textvariable=v).grid(row=row_i, column=1, sticky="ew", padx=(6, 6), pady=3)
             bfrm = ttk.Frame(g, style="Card.TFrame")
-            bfrm.grid(row=row_i, column=5, sticky="w", pady=3)
+            bfrm.grid(row=row_i, column=2, sticky="e", pady=3)
             ttk.Button(bfrm, text="选择…", style="Small.TButton", command=lambda f=ifld: self._pick_item_into(self._cc_vars, f)).pack(side="left", padx=(0, 4))
             ttk.Button(bfrm, text="清空", style="Small.TButton", command=lambda f=ifld: self._cc_vars[f].set("")).pack(side="left", padx=(0, 4))
             ttk.Button(bfrm, text="→", width=3, style="Small.TButton", command=lambda f=ifld: self._jump_item_var(self._cc_vars[f])).pack(side="left")
 
-        # 不合格係数 / 返還試験
-        ttk.Label(g, text="不合格系数（推断, s8）:", style="Muted.TLabel").grid(row=2, column=0, sticky="w", pady=3)
+        # 不合格係数 / 返還試験 on one compact row
+        p_row = ttk.Frame(g, style="Card.TFrame")
+        p_row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 2))
+        ttk.Label(p_row, text="不合格系数（推断, s8）:", style="Muted.TLabel").pack(side="left")
         self._cc_vars["不合格係数"] = tk.StringVar()
-        ttk.Entry(g, textvariable=self._cc_vars["不合格係数"], width=10).grid(row=2, column=1, sticky="w", padx=(6, 0), pady=3)
-
-        ttk.Label(g, text="返还考试（推断）:", style="Muted.TLabel").grid(row=2, column=3, sticky="w", pady=3, padx=(10, 0))
+        ttk.Entry(p_row, textvariable=self._cc_vars["不合格係数"], width=8).pack(side="left", padx=(6, 16))
+        ttk.Label(p_row, text="返还考试（推断）:", style="Muted.TLabel").pack(side="left")
         self._cc_vars["返還試験"] = tk.StringVar()
         ttk.Combobox(
-            g, textvariable=self._cc_vars["返還試験"],
+            p_row, textvariable=self._cc_vars["返還試験"], width=22,
             values=[f"{k}: {v}" for k, v in jc.REFUND_EXAM_LABELS.items()],
-        ).grid(row=2, column=4, sticky="ew", padx=(6, 0), pady=3)
+        ).pack(side="left", padx=(6, 0))
 
         # Quick CC actions
         qbar = ttk.Frame(g, style="Card.TFrame")
-        qbar.grid(row=3, column=0, columnspan=6, sticky="w", pady=(6, 0))
+        qbar.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
         ttk.Button(qbar, text="解除性别限制", style="Small.TButton", command=lambda: self._quick_cc_clear("sex")).pack(side="left", padx=(0, 6))
         ttk.Button(qbar, text="取消转职道具需求", style="Small.TButton", command=lambda: self._cc_vars["CC必要アイテム"].set("")).pack(side="left", padx=(0, 6))
         ttk.Button(qbar, text="清空禁止角色", style="Small.TButton", command=lambda: self._quick_cc_clear("banned")).pack(side="left", padx=(0, 6))
         ttk.Button(qbar, text="清空必要条件", style="Small.TButton", command=lambda: self._quick_cc_clear("CC必要条件")).pack(side="left", padx=(0, 6))
         ttk.Button(qbar, text="清空隐藏条件", style="Small.TButton", command=lambda: self._quick_cc_clear("CC秘匿条件")).pack(side="left")
 
-        # Nested Condition Editors: CC必要条件 & CC秘匿条件
+        # Nested Condition Editors: stacked vertically so neither table clips on narrower screens
         c2 = SectionCard(parent, title="转职条件组（外层数组为条件组，内层为组内条件项；保留原始字符串结构）")
         c2.pack(fill="x", pady=(0, 8))
         cb = c2.content
-        cb.columnconfigure(0, weight=1)
-        cb.columnconfigure(1, weight=1)
         self._cond_trees: dict[str, ttk.Treeview] = {}
         for ci, (cfld, clbl) in enumerate((("CC必要条件", "转职必要条件 (CC必要条件)"), ("CC秘匿条件", "转职隐藏条件 (CC秘匿条件)"))):
             box = ttk.Frame(cb, style="Card.TFrame")
-            box.grid(row=0, column=ci, sticky="nsew", padx=(0 if ci == 0 else 8, 0))
+            box.pack(fill="x", pady=(0 if ci == 0 else 8, 0))
             ttk.Label(box, text=clbl, style="Card.TLabel").pack(anchor="w")
             tbar = ttk.Frame(box, style="Card.TFrame")
             tbar.pack(fill="x", pady=(2, 4))
@@ -1053,12 +1252,12 @@ class JobConfigEditorFrame(ttk.Frame):
             ttk.Button(tbar, text="删除组", style="Small.TButton", command=lambda f=cfld: self._del_cond_group(f)).pack(side="left", padx=(0, 4))
             ttk.Button(tbar, text="恢复原版", style="Small.TButton", command=lambda f=cfld: self._restore_single_field(f)).pack(side="left")
             tw = ScrolledTreeview(box, columns=("conds",), show="tree headings")
-            tw.pack(fill="both", expand=True)
-            tw.tree.configure(height=4)
+            tw.pack(fill="x")
+            tw.tree.configure(height=3)
             tw.tree.heading("#0", text="组#", anchor="w")
             tw.tree.heading("conds", text="组内条件", anchor="w")
-            tw.tree.column("#0", width=48, stretch=False)
-            tw.tree.column("conds", width=240)
+            tw.tree.column("#0", width=52, stretch=False)
+            tw.tree.column("conds", width=360)
             tw.tree.bind("<Double-1>", lambda _e, f=cfld: self._edit_cond_group(f))
             self._cond_trees[cfld] = tw.tree
 
@@ -1104,39 +1303,38 @@ class JobConfigEditorFrame(ttk.Frame):
         c1.pack(fill="x", pady=(0, 8))
         g = c1.content
         g.columnconfigure(1, weight=1)
-        g.columnconfigure(3, weight=1)
 
         ttk.Label(g, text="默认坐骑 (乗り物):", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=3)
         self._mount_vars["乗り物"] = tk.StringVar()
         self._ride_cb = ttk.Combobox(g, textvariable=self._mount_vars["乗り物"])
-        self._ride_cb.grid(row=0, column=1, sticky="ew", padx=(6, 8), pady=3)
+        self._ride_cb.grid(row=0, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
         self._ride_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_mount_detail())
 
-        ttk.Label(g, text="下马形态 (下馬先 ref):", style="Muted.TLabel").grid(row=0, column=2, sticky="w", pady=3)
-        dm_frm = ttk.Frame(g, style="Card.TFrame")
-        dm_frm.grid(row=0, column=3, sticky="ew", padx=(6, 0), pady=3)
-        dm_frm.columnconfigure(0, weight=1)
+        ttk.Label(g, text="下马形态 (下馬先 ref):", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=3)
         self._mount_vars["下馬先"] = tk.StringVar()
-        ttk.Entry(dm_frm, textvariable=self._mount_vars["下馬先"]).grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        ttk.Button(dm_frm, text="选择…", style="Small.TButton", command=lambda: self._pick_job_into(self._mount_vars, "下馬先")).grid(row=0, column=1, padx=(0, 4))
-        ttk.Button(dm_frm, text="清空", style="Small.TButton", command=lambda: self._mount_vars["下馬先"].set("")).grid(row=0, column=2)
+        ttk.Entry(g, textvariable=self._mount_vars["下馬先"]).grid(row=1, column=1, sticky="ew", padx=(6, 6), pady=3)
+        dm_btns = ttk.Frame(g, style="Card.TFrame")
+        dm_btns.grid(row=1, column=2, sticky="e", pady=3)
+        ttk.Button(dm_btns, text="选择…", style="Small.TButton", command=lambda: self._pick_job_into(self._mount_vars, "下馬先")).pack(side="left", padx=(0, 4))
+        ttk.Button(dm_btns, text="清空", style="Small.TButton", command=lambda: self._mount_vars["下馬先"].set("")).pack(side="left")
 
+        num_grid = ttk.Frame(g, style="Card.TFrame")
+        num_grid.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         for ri, (f1, l1, f2, l2) in enumerate(
             (
                 ("占有サイズ", "占用尺寸", "継続ターン", "持续回合（推断）"),
                 ("戦闘範囲小", "小战斗范围", "戦闘範囲大", "大战斗范围"),
             ),
-            start=1,
         ):
-            ttk.Label(g, text=f"{l1}:", style="Muted.TLabel").grid(row=ri, column=0, sticky="w", pady=3)
+            ttk.Label(num_grid, text=f"{l1}:", style="Muted.TLabel").grid(row=ri, column=0, sticky="w", pady=3)
             self._mount_vars[f1] = tk.StringVar()
-            ttk.Entry(g, textvariable=self._mount_vars[f1], width=10).grid(row=ri, column=1, sticky="w", padx=(6, 8), pady=3)
-            ttk.Label(g, text=f"{l2}:", style="Muted.TLabel").grid(row=ri, column=2, sticky="w", pady=3)
+            ttk.Entry(num_grid, textvariable=self._mount_vars[f1], width=10).grid(row=ri, column=1, sticky="w", padx=(6, 18), pady=3)
+            ttk.Label(num_grid, text=f"{l2}:", style="Muted.TLabel").grid(row=ri, column=2, sticky="w", pady=3)
             self._mount_vars[f2] = tk.StringVar()
-            ttk.Entry(g, textvariable=self._mount_vars[f2], width=10).grid(row=ri, column=3, sticky="w", padx=(6, 0), pady=3)
+            ttk.Entry(num_grid, textvariable=self._mount_vars[f2], width=10).grid(row=ri, column=3, sticky="w", padx=(6, 0), pady=3)
 
         pbar = ttk.Frame(g, style="Card.TFrame")
-        pbar.grid(row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        pbar.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self._dismount_status_lbl = ttk.Label(pbar, text="", style="Muted.TLabel")
         self._dismount_status_lbl.pack(side="left", padx=(0, 10))
         ttk.Button(pbar, text="切换至对应下马/骑乘形态 →", style="Small.TButton", command=self._switch_to_dismount_partner).pack(side="left", padx=(0, 6))
@@ -1147,12 +1345,12 @@ class JobConfigEditorFrame(ttk.Frame):
 
         c2 = SectionCard(parent, title="坐骑详细信息（读取自 Job.bin :: 乗り物 与坐骑目录）")
         c2.pack(fill="x", pady=(0, 8))
-        self.mount_detail_text = tk.Text(c2.content, height=6, wrap="word", state="disabled")
+        self.mount_detail_text = tk.Text(c2.content, height=6, width=28, wrap="word", state="disabled")
         self.mount_detail_text.pack(fill="x")
 
         c3 = SectionCard(parent, title="骑乘与下马形态属性差异对比")
         c3.pack(fill="x")
-        self.dismount_diff_text = tk.Text(c3.content, height=6, wrap="word", state="disabled")
+        self.dismount_diff_text = tk.Text(c3.content, height=6, width=28, wrap="word", state="disabled")
         self.dismount_diff_text.pack(fill="x")
 
     # ------------------------------------------------------------------
@@ -1169,7 +1367,7 @@ class JobConfigEditorFrame(ttk.Frame):
         bar.pack(fill="x", pady=(0, 4))
         ttk.Label(bar, text="全部 134 字段:", style="SectionTitle.TLabel").pack(side="left")
         ttk.Entry(bar, textvariable=self._raw_search, width=22).pack(side="left", padx=(8, 6))
-        self._raw_search.trace_add("write", lambda *_a: self._refresh_raw_tree())
+        self._raw_search.trace_add("write", lambda *_a: self._schedule_raw_search_refresh())
         ttk.Checkbutton(bar, text="仅显示修改字段", variable=self._raw_only_changed, command=self._refresh_raw_tree).pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="编辑选中字段…", style="Small.TButton", command=self._edit_selected_raw_field).pack(side="left", padx=(0, 4))
         ttk.Button(bar, text="单字段恢复原版", style="Small.TButton", command=self._restore_selected_raw_field).pack(side="left")
@@ -1218,11 +1416,44 @@ class JobConfigEditorFrame(ttk.Frame):
     # ------------------------------------------------------------------
     # Refresh & populate helpers
     # ------------------------------------------------------------------
+    def _fmt_job_ref(self, jid: str) -> str:
+        jid = jid.strip()
+        if not jid or not self.session:
+            return jid
+        return f"{self.session.job_name(jid)} ({jid})"
+
+    def _fmt_item_ref(self, iid: str) -> str:
+        iid = iid.strip()
+        if not iid or not self.session:
+            return iid
+        return f"{self.session.item_name(iid)} ({iid})"
+
+    def _fmt_ride_ref(self, rid: str) -> str:
+        rid = rid.strip()
+        if not rid or not self.session:
+            return rid
+        return f"{self.session.ride_name(rid)} ({rid})"
+
+    @staticmethod
+    def _parse_ref_id(raw: str) -> str:
+        s = raw.strip()
+        if not s:
+            return ""
+        # Support legacy "RID_xxx (马)" / "JID_xxx (名称)" prefix style as well as "中文名 (JID_xxx)"
+        for prefix in ("JID_", "IID_", "RID_", "SID_", "PID_"):
+            if s.startswith(prefix):
+                return s.split(" ", 1)[0].strip()
+        if "(" in s and s.endswith(")"):
+            inner = s.rsplit("(", 1)[1][:-1].strip()
+            if inner:
+                return inner
+        return s
+
     def _refresh_static_comboboxes(self) -> None:
         if not self.session:
             return
         self._support_cb.configure(values=self.session.support_group_names())
-        ride_vals = [""] + [f"{rid} ({self.session.ride_name(rid)})" for rid in self.session.all_ride_ids()]
+        ride_vals = [""] + [self._fmt_ride_ref(rid) for rid in self.session.all_ride_ids()]
         self._ride_cb.configure(values=ride_vals)
 
     def _update_dirty_lbl(self) -> None:
@@ -1237,9 +1468,43 @@ class JobConfigEditorFrame(ttk.Frame):
         else:
             self.dirty_lbl.configure(text="无未保存修改")
 
+    def _schedule_filter_refresh(self) -> None:
+        if self._suppress_filter_trace or not self.session:
+            return
+        if self._filter_after_id is not None:
+            try:
+                self.after_cancel(self._filter_after_id)
+            except Exception:
+                pass
+        self._filter_after_id = self.after(80, self._run_scheduled_filter_refresh)
+
+    def _run_scheduled_filter_refresh(self) -> None:
+        self._filter_after_id = None
+        self._refresh_job_list(keep_jid=self._cur_jid)
+
+    def _schedule_raw_search_refresh(self) -> None:
+        if not self.session:
+            return
+        if self._raw_search_after_id is not None:
+            try:
+                self.after_cancel(self._raw_search_after_id)
+            except Exception:
+                pass
+        self._raw_search_after_id = self.after(80, self._run_scheduled_raw_search_refresh)
+
+    def _run_scheduled_raw_search_refresh(self) -> None:
+        self._raw_search_after_id = None
+        self._refresh_raw_tree()
+
     def _refresh_job_list(self, keep_jid: str | None = None) -> None:
         if not self.session:
             return
+        if self._filter_after_id is not None:
+            try:
+                self.after_cancel(self._filter_after_id)
+            except Exception:
+                pass
+            self._filter_after_id = None
         q = self._search_var.get().strip().lower()
         f_rank = self._filter_rank.get()
         f_sex = self._filter_sex.get()
@@ -1251,6 +1516,10 @@ class JobConfigEditorFrame(ttk.Frame):
         show_en = self._show_enemy.get()
 
         wp_field = f_wp.split(" ", 1)[0] if f_wp != "全部" else ""
+        rank_val = jc.parse_enum_choice(f_rank) if f_rank != "全部" else None
+        sex_val = jc.parse_enum_choice(f_sex) if f_sex != "全部" else None
+        mv_val = jc.parse_enum_choice(f_mv) if f_mv != "全部" else None
+        skill_name_cache: dict[str, str] = {}
 
         statuses = self.session.all_job_statuses()
         self.job_tree.delete(*self.job_tree.get_children())
@@ -1262,24 +1531,34 @@ class JobConfigEditorFrame(ttk.Frame):
                 continue
             if only_mod and st.origin_status == "vanilla":
                 continue
-            if f_rank != "全部" and st.rank != jc.parse_enum_choice(f_rank):
+            if rank_val is not None and st.rank != rank_val:
                 continue
-            if f_sex != "全部" and st.sex != jc.parse_enum_choice(f_sex):
+            if sex_val is not None and st.sex != sex_val:
                 continue
-            if f_mv != "全部" and st.move_type != jc.parse_enum_choice(f_mv):
+            if mv_val is not None and st.move_type != mv_val:
                 continue
-            row = self.session.find_job_row(st.jid)
-            assert row is not None
-            if wp_field and int(row.values.get(wp_field, -1)) < 0:
-                continue
-            if f_sk:
-                all_sids = [
-                    sid for sf, _ in jc.SKILL_ARRAY_FIELDS for sid in (row.values.get(sf, []) or [])
-                ]
-                if not any(f_sk in f"{sid} {self.session.skill_name(sid)}".lower() for sid in all_sids):
-                    continue
             if q and q not in f"{st.zh_name} {st.jid} {st.mount_name}".lower():
                 continue
+            if wp_field or f_sk:
+                row = self.session.find_job_row(st.jid)
+                assert row is not None
+                if wp_field and int(row.values.get(wp_field, -1)) < 0:
+                    continue
+                if f_sk:
+                    matched_sk = False
+                    for sf, _ in jc.SKILL_ARRAY_FIELDS:
+                        for sid in (row.values.get(sf, []) or []):
+                            sn = skill_name_cache.get(sid)
+                            if sn is None:
+                                sn = self.session.skill_name(sid)
+                                skill_name_cache[sid] = sn
+                            if f_sk in f"{sid} {sn}".lower():
+                                matched_sk = True
+                                break
+                        if matched_sk:
+                            break
+                    if not matched_sk:
+                        continue
 
             origin_lbl = {
                 "vanilla": "原版",
@@ -1397,10 +1676,10 @@ class JobConfigEditorFrame(ttk.Frame):
             self._refresh_skill_tree()
 
             # Tab 5: CC & limits
-            self._cc_vars["下級職"].set(str(row.values.get("下級職", "") or ""))
-            self._cc_vars["上級職"].set(str(row.values.get("上級職", "") or ""))
-            self._cc_vars["CC必要アイテム"].set(str(row.values.get("CC必要アイテム", "") or ""))
-            self._cc_vars["CC表示武器"].set(str(row.values.get("CC表示武器", "") or ""))
+            self._cc_vars["下級職"].set(self._fmt_job_ref(str(row.values.get("下級職", "") or "")))
+            self._cc_vars["上級職"].set(self._fmt_job_ref(str(row.values.get("上級職", "") or "")))
+            self._cc_vars["CC必要アイテム"].set(self._fmt_item_ref(str(row.values.get("CC必要アイテム", "") or "")))
+            self._cc_vars["CC表示武器"].set(self._fmt_item_ref(str(row.values.get("CC表示武器", "") or "")))
             self._cc_vars["不合格係数"].set(str(row.values.get("不合格係数", 0)))
             self._cc_vars["返還試験"].set(jc.format_enum_value("返還試験", int(row.values.get("返還試験", 0))))
             self._refresh_cond_trees()
@@ -1409,8 +1688,8 @@ class JobConfigEditorFrame(ttk.Frame):
 
             # Tab 6: Mount & dismount
             rid = str(row.values.get("乗り物", "") or "")
-            self._mount_vars["乗り物"].set(f"{rid} ({self.session.ride_name(rid)})" if rid else "")
-            self._mount_vars["下馬先"].set(str(row.values.get("下馬先", "") or ""))
+            self._mount_vars["乗り物"].set(self._fmt_ride_ref(rid))
+            self._mount_vars["下馬先"].set(self._fmt_job_ref(str(row.values.get("下馬先", "") or "")))
             for f in ("占有サイズ", "継続ターン", "戦闘範囲小", "戦闘範囲大"):
                 self._mount_vars[f].set(str(row.values.get(f, 0)))
             self._refresh_mount_detail()
@@ -1491,17 +1770,16 @@ class JobConfigEditorFrame(ttk.Frame):
                 changes[sf] = jc.parse_enum_choice(v.get())
 
             # CC
-            changes["下級職"] = self._cc_vars["下級職"].get().strip()
-            changes["上級職"] = self._cc_vars["上級職"].get().strip()
-            changes["CC必要アイテム"] = self._cc_vars["CC必要アイテム"].get().strip()
-            changes["CC表示武器"] = self._cc_vars["CC表示武器"].get().strip()
+            changes["下級職"] = self._parse_ref_id(self._cc_vars["下級職"].get())
+            changes["上級職"] = self._parse_ref_id(self._cc_vars["上級職"].get())
+            changes["CC必要アイテム"] = self._parse_ref_id(self._cc_vars["CC必要アイテム"].get())
+            changes["CC表示武器"] = self._parse_ref_id(self._cc_vars["CC表示武器"].get())
             changes["不合格係数"] = self._cc_vars["不合格係数"].get().strip()
             changes["返還試験"] = jc.parse_enum_choice(self._cc_vars["返還試験"].get())
 
             # Mount & footprint
-            rid_raw = self._mount_vars["乗り物"].get().strip()
-            changes["乗り物"] = rid_raw.split(" ", 1)[0].strip() if rid_raw else ""
-            changes["下馬先"] = self._mount_vars["下馬先"].get().strip()
+            changes["乗り物"] = self._parse_ref_id(self._mount_vars["乗り物"].get())
+            changes["下馬先"] = self._parse_ref_id(self._mount_vars["下馬先"].get())
             for f in ("占有サイズ", "戦闘範囲小", "戦闘範囲大"):
                 changes[f] = self._mount_vars[f].get().strip()
             # 継続ターン exists in both Basic & Mount tab; prefer whichever differs from current row
@@ -1921,21 +2199,34 @@ class JobConfigEditorFrame(ttk.Frame):
             return
         _names, meta = self.session.job_meta_for_person_editor()
         entries = sorted(meta.values(), key=lambda e: (e["rank"], e["is_dismount"], e["jid"]))
-        dlg = JobPickerDialog(self, f"选择兵种 ({field})", entries, self.p, initial_jid=target_vars[field].get())
+        init_jid = self._parse_ref_id(target_vars[field].get()) or None
+        dlg = JobPickerDialog(self, f"选择兵种 ({field})", entries, self.p, initial_value=init_jid)
         self.wait_window(dlg)
-        if dlg.result:
-            target_vars[field].set(dlg.result)
+        if dlg.result is not None:
+            target_vars[field].set(self._fmt_job_ref(dlg.result) if dlg.result else "")
 
     def _pick_item_into(self, target_vars: dict[str, tk.StringVar], field: str) -> None:
         if not self.session:
             return
-        dlg = ItemPickerDialog(self, f"选择道具 ({field})", self.session.item_picker_entries(), self.p)
+        init_iid = self._parse_ref_id(target_vars[field].get()) or None
+        dlg = ItemPickerDialog(
+            self,
+            f"选择道具 ({field})",
+            self.session.item_picker_entries(),
+            self.p,
+            initial_value=init_iid,
+        )
         self.wait_window(dlg)
-        if dlg.result:
-            target_vars[field].set(dlg.result)
+        if dlg.result is not None:
+            target_vars[field].set(self._fmt_item_ref(dlg.result) if dlg.result else "")
+
+    def _jump_job_var(self, var: tk.StringVar) -> None:
+        jid = self._parse_ref_id(var.get())
+        if jid:
+            self.select_job_by_id(jid)
 
     def _jump_item_var(self, var: tk.StringVar) -> None:
-        iid = var.get().strip()
+        iid = self._parse_ref_id(var.get())
         if iid and self._on_open_item is not None:
             self._on_open_item(iid)
 
@@ -1970,21 +2261,27 @@ class JobConfigEditorFrame(ttk.Frame):
         for cfld, tree in self._cond_trees.items():
             tree.delete(*tree.get_children())
             for gi, grp in enumerate(row.values.get(cfld, []) or []):
-                tree.insert("", "end", iid=f"CG:{gi}", text=f"组 {gi + 1}", values=(" , ".join(grp),))
+                pretty = " , ".join(self.session.cc_condition_display(tok) for tok in grp)
+                tree.insert("", "end", iid=f"CG:{gi}", text=f"组 {gi + 1}", values=(pretty,))
 
     def _add_cond_group(self, cfld: str) -> None:
         if not self.session or not self._cur_jid:
             return
-        raw = simpledialog.askstring("新增条件组", f"请输入 {cfld} 组内条件（多个条件用英文逗号分隔）：", parent=self)
-        if not raw:
-            return
-        items = [s.strip() for s in raw.replace("，", ",").split(",") if s.strip()]
-        if not items:
+        dlg = _ConditionGroupDialog(
+            self,
+            f"新增条件组 ({cfld})",
+            self.session.cc_condition_options(cfld),
+            self.session.cc_condition_label,
+            self.p,
+            allow_empty=False,
+        )
+        self.wait_window(dlg)
+        if not dlg.result:
             return
         row = self.session.find_job_row(self._cur_jid)
         assert row is not None
         cur = [list(g) for g in (row.values.get(cfld, []) or [])]
-        cur.append(items)
+        cur.append(dlg.result)
         self.session.update_job_fields(self._cur_jid, {cfld: cur})
         self._refresh_cond_trees()
         self._refresh_raw_tab_if_active(force=True)
@@ -2001,15 +2298,20 @@ class JobConfigEditorFrame(ttk.Frame):
         row = self.session.find_job_row(self._cur_jid)
         assert row is not None
         cur = [list(g) for g in (row.values.get(cfld, []) or [])]
-        raw = simpledialog.askstring(
-            "编辑条件组", f"编辑 {cfld} 组 {gi + 1}（英文逗号分隔）：",
-            initialvalue=", ".join(cur[gi]), parent=self,
+        dlg = _ConditionGroupDialog(
+            self,
+            f"编辑条件组 ({cfld} 组 {gi + 1})",
+            self.session.cc_condition_options(cfld),
+            self.session.cc_condition_label,
+            self.p,
+            initial_items=cur[gi],
+            allow_empty=True,
         )
-        if raw is None:
+        self.wait_window(dlg)
+        if dlg.result is None:
             return
-        items = [s.strip() for s in raw.replace("，", ",").split(",") if s.strip()]
-        if items:
-            cur[gi] = items
+        if dlg.result:
+            cur[gi] = dlg.result
         else:
             cur.pop(gi)
         self.session.update_job_fields(self._cur_jid, {cfld: cur})
@@ -2128,14 +2430,13 @@ class JobConfigEditorFrame(ttk.Frame):
         self.mount_detail_text.configure(state="normal")
         self.mount_detail_text.delete("1.0", "end")
         if self.session:
-            rid_raw = self._mount_vars["乗り物"].get().strip()
-            rid = rid_raw.split(" ", 1)[0].strip() if rid_raw else ""
+            rid = self._parse_ref_id(self._mount_vars["乗り物"].get())
             info = self.session.ride_info(rid)
             if info:
                 lines = [
                     f"坐骑: {info['name']} ({info['rid']}) · 类型: {info['type']} · 固有={info['innate']} / 成长={info['growth']}",
                     f"说明: {info['description'] or '无'}",
-                    f"1阶段技能: {', '.join(info['skills_lv1']) or '无'} | 2阶段技能: {', '.join(info['skills_lv2']) or '无'}",
+                    f"1阶段技能: {', '.join(f'{self.session.skill_name(s)}({s})' for s in info['skills_lv1']) or '无'} | 2阶段技能: {', '.join(f'{self.session.skill_name(s)}({s})' for s in info['skills_lv2']) or '无'}",
                     f"同坐骑兵种 ({len(info['users'])}): {', '.join(f'{self.session.job_name(u)}({u})' for u in info['users'][:8])}",
                 ]
                 self.mount_detail_text.insert("1.0", "\n".join(lines))

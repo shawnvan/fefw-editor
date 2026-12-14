@@ -425,6 +425,7 @@ def apply_mod_theme(root: tk.Misc, theme_key: str = "light", font_preset: str = 
             background=[("active", p["border"])],
         )
     style.map("TCombobox", selectbackground=[("readonly", p["entry"])], selectforeground=[("readonly", p["text"])])
+    style.configure("Stat.TEntry", padding=(4, 2))
 
     root.option_add("*TCombobox*Listbox.background", p["card"])
     root.option_add("*TCombobox*Listbox.foreground", p["text"])
@@ -566,6 +567,7 @@ class ScrollablePanel(ttk.Frame):
         self._style = style
         bg_key = "bg" if style == "TFrame" else "surface"
         bg = (palette or {}).get(bg_key) or ttk.Style(self).lookup(style, "background") or "#f2f4f8"
+        self._bg = bg
 
         self.canvas = tk.Canvas(
             self,
@@ -589,7 +591,11 @@ class ScrollablePanel(ttk.Frame):
         self._win_id = self.canvas.create_window(0, 0, anchor="nw", window=self.body)
 
         self._pending: str | None = None
+        self._repaint_after: str | None = None
         self._wired: set[str] = set()
+        self._last_size: tuple[int, int] | None = None
+        self._hbar_shown: bool = False
+        self._last_body_children: int = -1
         self._tag = f"ModScroll:{id(self)}"
 
         for seq, cb in (
@@ -601,18 +607,67 @@ class ScrollablePanel(ttk.Frame):
             self.bind_class(self._tag, seq, cb)
             self.canvas.bind(seq, cb)
 
-        self.body.bind("<Configure>", self._schedule, add="+")
+        self.body.bind("<Configure>", self._on_body_configure, add="+")
         self.canvas.bind("<Configure>", self._schedule, add="+")
+        self.bind("<Map>", self._on_map, add="+")
         self.bind("<Destroy>", self._on_destroy, add="+")
         self._schedule()
 
     def apply_theme(self, palette: dict[str, str]) -> None:
         bg_key = "bg" if self._style == "TFrame" else "surface"
         bg = palette.get(bg_key) or ttk.Style(self).lookup(self._style, "background") or "#f2f4f8"
+        self._bg = bg
         try:
             self.canvas.configure(bg=bg)
         except tk.TclError:
             pass
+
+    def on_shown(self) -> None:
+        """Called when this panel becomes the visible tab (e.g. inside ModernTabs)."""
+        self._last_size = None
+        self._schedule()
+        self._schedule_darwin_repaint()
+
+    def _on_map(self, _event=None) -> None:
+        self._last_size = None
+        self._schedule()
+        self._schedule_darwin_repaint()
+
+    def _schedule_darwin_repaint(self) -> None:
+        # Work around macOS Tk 8.6 Cocoa CALayer occasionally leaving an unpainted light
+        # backing rect when a Canvas with many ttk.Entry children is mapped via tab switch.
+        if sys.platform != "darwin" or self._repaint_after is not None:
+            return
+        try:
+            self._repaint_after = self.after(25, self._darwin_nudge_repaint)
+        except tk.TclError:
+            self._repaint_after = None
+
+    def _darwin_nudge_repaint(self) -> None:
+        self._repaint_after = None
+        try:
+            if not self.winfo_exists() or not self.winfo_ismapped():
+                return
+            self.canvas.configure(bg=self._bg)
+            self.body.lift()
+        except tk.TclError:
+            pass
+
+    def _on_body_configure(self, _event=None) -> None:
+        # Ignore redundant <Configure> feedback when req size & child count have not changed
+        try:
+            n_ch = len(self.body.winfo_children())
+            if self._last_size is not None and n_ch == self._last_body_children:
+                vw = self.canvas.winfo_width()
+                vh = self.canvas.winfo_height()
+                if vw > 1 and vh > 1:
+                    cw = max(vw, self.body.winfo_reqwidth())
+                    ch = max(vh, self.body.winfo_reqheight())
+                    if (cw, ch) == self._last_size:
+                        return
+        except tk.TclError:
+            return
+        self._schedule()
 
     def _schedule(self, _event=None) -> None:
         if self._pending is None:
@@ -621,20 +676,31 @@ class ScrollablePanel(ttk.Frame):
     def _layout(self) -> None:
         self._pending = None
         try:
-            vw = max(1, self.canvas.winfo_width())
-            vh = max(1, self.canvas.winfo_height())
+            if not self.winfo_manager():
+                return
+            vw = self.canvas.winfo_width()
+            vh = self.canvas.winfo_height()
+            if vw <= 1 or vh <= 1:
+                return
             req_w = self.body.winfo_reqwidth()
             req_h = self.body.winfo_reqheight()
             cw = max(vw, req_w)
             ch = max(vh, req_h)
-            self.canvas.itemconfigure(self._win_id, width=cw, height=ch)
-            self.canvas.configure(scrollregion=(0, 0, cw, ch))
-            if req_w > vw + 2:
+            if self._last_size != (cw, ch):
+                self._last_size = (cw, ch)
+                self.canvas.itemconfigure(self._win_id, width=cw, height=ch)
+                self.canvas.configure(scrollregion=(0, 0, cw, ch))
+            if not self._hbar_shown and req_w > vw + 4:
+                self._hbar_shown = True
                 self.hbar.grid()
-            else:
+            elif self._hbar_shown and req_w <= vw:
+                self._hbar_shown = False
                 self.hbar.grid_remove()
                 self.canvas.xview_moveto(0)
-            self._wire(self.body)
+            n_ch = len(self.body.winfo_children())
+            if n_ch != self._last_body_children:
+                self._last_body_children = n_ch
+                self._wire(self.body)
         except tk.TclError:
             pass
 
@@ -681,6 +747,13 @@ class ScrollablePanel(ttk.Frame):
                 self.after_cancel(self._pending)
             except tk.TclError:
                 pass
+            self._pending = None
+        if self._repaint_after is not None:
+            try:
+                self.after_cancel(self._repaint_after)
+            except tk.TclError:
+                pass
+            self._repaint_after = None
         for seq in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>"):
             try:
                 self.unbind_class(self._tag, seq)
@@ -779,18 +852,48 @@ class SegmentedBar(ttk.Frame):
 
 
 class ModernTabs(ttk.Frame):
-    """Uniformly aligned segmented tab container compatible with ttk.Notebook's key API."""
+    """Uniformly aligned segmented tab container compatible with ttk.Notebook's key API.
+
+    Automatically wraps tab buttons across multiple rows when the available width
+    cannot fit all tabs on one line, so tabs are never clipped off-screen.
+    """
 
     def __init__(self, master: tk.Misc, *, style: str = "Card.TFrame"):
         super().__init__(master, style=style)
-        self._bar = ttk.Frame(self, style=style, padding=(0, 0, 0, 6))
+        self._style = style
+        # pack_propagate(False) + width=1 decouples tab-bar reqwidth from parent PanedWindow
+        # so multi-row wrapping can NEVER oscillate pane widths.
+        self._bar = ttk.Frame(self, style=style, width=1, height=36)
+        self._bar.pack_propagate(False)
         self._bar.pack(fill="x")
         ttk.Separator(self, orient="horizontal").pack(fill="x")
         self._stack = ttk.Frame(self, style=style)
         self._stack.pack(fill="both", expand=True, pady=(6, 0))
         self._tabs: list[ttk.Frame] = []
         self._buttons: list[ttk.Button] = []
+        self._last_layout_sig: tuple[int, tuple[tuple[int, int], ...]] | None = None
+        self._last_bar_h: int = 36
+        self._reflow_after: str | None = None
         self._current: int = 0
+        self._bar.bind("<Configure>", self._on_bar_configure, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def apply_theme(self, _palette: dict[str, str], _fonts: FontPack | None = None) -> None:
+        if self._reflow_after is None:
+            try:
+                self._reflow_after = self.after_idle(lambda: self._run_scheduled_reflow(force=True))
+            except tk.TclError:
+                pass
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is not self:
+            return
+        if self._reflow_after is not None:
+            try:
+                self.after_cancel(self._reflow_after)
+            except tk.TclError:
+                pass
+            self._reflow_after = None
 
     def add(self, child: ttk.Frame, *, text: str = "") -> None:
         idx = len(self._tabs)
@@ -801,10 +904,65 @@ class ModernTabs(ttk.Frame):
             style="TabActive.TButton" if idx == 0 else "Tab.TButton",
             command=lambda i=idx: self.select(i),
         )
-        btn.pack(side="left", padx=(0, 6))
         self._buttons.append(btn)
         if idx == 0:
             child.pack(in_=self._stack, fill="both", expand=True)
+            child.lift(self._stack)
+        self._reflow_buttons(force=True)
+
+    def _on_bar_configure(self, event: tk.Event) -> None:
+        if event.width > 1 and self._reflow_after is None:
+            self._reflow_after = self.after_idle(self._run_scheduled_reflow)
+
+    def _run_scheduled_reflow(self, *, force: bool = False) -> None:
+        self._reflow_after = None
+        try:
+            if self.winfo_exists():
+                self._reflow_buttons(force=force)
+        except tk.TclError:
+            pass
+
+    def _reflow_buttons(self, *, avail_width: int | None = None, force: bool = False) -> None:
+        if not self._buttons:
+            return
+        w = avail_width if avail_width is not None else self._bar.winfo_width()
+        gap_x = 6
+        gap_y = 4
+        row_h = max((btn.winfo_reqheight() for btn in self._buttons), default=30)
+        coords: list[tuple[int, int]] = []
+        if w <= 1:
+            x = 0
+            for btn in self._buttons:
+                bw = max(btn.winfo_reqwidth(), 48)
+                coords.append((x, 0))
+                x += bw + gap_x
+            n_rows = 1
+        else:
+            x = 0
+            y = 0
+            n_rows = 1
+            for btn in self._buttons:
+                bw = max(btn.winfo_reqwidth(), 48)
+                if x > 0 and (x + bw > w):
+                    x = 0
+                    y += row_h + gap_y
+                    n_rows += 1
+                coords.append((x, y))
+                x += bw + gap_x
+
+        bar_h = n_rows * row_h + max(0, n_rows - 1) * gap_y + 4
+        sig = (n_rows, tuple(coords))
+        if not force and sig == self._last_layout_sig:
+            if bar_h != self._last_bar_h:
+                self._last_bar_h = bar_h
+                self._bar.configure(height=bar_h)
+            return
+        self._last_layout_sig = sig
+        self._last_bar_h = bar_h
+        self._bar.configure(height=bar_h)
+        for btn, (bx, by) in zip(self._buttons, coords):
+            btn.place(x=bx, y=by, height=row_h)
+            btn.lift()
 
     def tabs(self) -> tuple[str, ...]:
         return tuple(str(t) for t in self._tabs)
@@ -826,13 +984,18 @@ class ModernTabs(ttk.Frame):
         idx = self.index(tab_id)
         if not (0 <= idx < len(self._tabs)):
             return None
+        target = self._tabs[idx]
+        if idx == self._current and target.winfo_manager() == "pack":
+            return None
         for i, t in enumerate(self._tabs):
-            if i == idx:
-                t.pack(in_=self._stack, fill="both", expand=True)
-            else:
+            if i != idx and t.winfo_manager() == "pack":
                 t.pack_forget()
+        target.pack(in_=self._stack, fill="both", expand=True)
+        target.lift(self._stack)
         self._current = idx
         for i, btn in enumerate(self._buttons):
             btn.configure(style="TabActive.TButton" if i == idx else "Tab.TButton")
+        if hasattr(target, "on_shown"):
+            target.on_shown()
         self.event_generate("<<NotebookTabChanged>>")
         return None
