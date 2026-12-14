@@ -10,8 +10,6 @@ from typing import Any
 import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
-from item_config_ui import SkillPickerDialog, _format_code_combo, _parse_code_combo
-from map_config_ui import ItemPickerDialog
 from mod_ui_theme import (
     ModernTabs,
     ScrollablePanel,
@@ -21,13 +19,24 @@ from mod_ui_theme import (
     build_fonts,
     style_text_widget,
 )
+from mod_ui_widgets import (
+    BaseModEditorFrame,
+    ItemPickerDialog,
+    SkillPickerDialog,
+    TreeThumbHydrator,
+    format_code_combo as _format_code_combo,
+    parse_code_combo as _parse_code_combo,
+    render_icon_preview,
+)
 import skill_config as skc
 
 _INTERNAL_SKILL_RE = re.compile(r"(^SID_\[e\]|^SID_>|^SID_SC\d+|_SC\d+|^SID_テスト)")
 
 
-class SkillConfigEditorFrame(ttk.Frame):
+class SkillConfigEditorFrame(BaseModEditorFrame):
     """Full Skill.bin + Skill.msbt.zst browser and editor embedded inside ModViewerApp."""
+
+    _managed_after_attrs = ("_skill_search_after_id",)
 
     def __init__(
         self,
@@ -39,11 +48,13 @@ class SkillConfigEditorFrame(ttk.Frame):
         romfs_dir: Path | None = None,
         on_romfs_change=None,
     ):
-        super().__init__(master)
-        self.p = palette
-        self._set_status = status_cb
-        self._on_session_saved = on_session_saved
-        self._on_romfs_change = on_romfs_change
+        super().__init__(
+            master,
+            palette,
+            status_cb,
+            on_session_saved=on_session_saved,
+            on_romfs_change=on_romfs_change,
+        )
         self.session: ic.ItemConfigSession | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
@@ -56,9 +67,17 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._suppress_icon_trace = False
         self._rendered_rev: int = -1
         self._skill_search_after_id: str | None = None
-        self._skill_thumb_after_id: str | None = None
-        self._skill_thumb_queue: list[tuple[str, str, str, str, str]] = []
-        self._skill_thumb_refs: dict[str, tk.PhotoImage] = {}
+        self._thumb_hydrator = self._register_hydrator(
+            TreeThumbHydrator(
+                self,
+                lambda: self.skill_tree,
+                lambda e: self._load_skill_tree_thumb(e[2], e[3], e[4]),
+                is_active=lambda: self.session is not None,
+                batch_size=32,
+                delay_ms=14,
+            )
+        )
+        self._skill_thumb_refs = self._thumb_hydrator.refs
         self._skill_icon_photo: tk.PhotoImage | None = None
         self._disp_icon_combo: ttk.Combobox | None = None
         self._suppress_search_trace = False
@@ -69,17 +88,6 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._s_raw_q.trace_add("write", lambda *_a: self._filter_skill_raw_fields())
 
         self._build_ui()
-
-    def destroy(self) -> None:
-        for attr in ("_skill_search_after_id", "_skill_thumb_after_id"):
-            aid = getattr(self, attr, None)
-            if aid is not None:
-                try:
-                    self.after_cancel(aid)
-                except tk.TclError:
-                    pass
-                setattr(self, attr, None)
-        super().destroy()
 
     def set_romfs_dir(self, romfs_dir: Path | None, *, notify_parent: bool = True) -> None:
         norm = ga.resolve_romfs_root(romfs_dir)
@@ -217,13 +225,7 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._build_dlc_pane()
         self._skills_pane.pack(fill="both", expand=True)
 
-        exp = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
-        exp.pack(fill="x", pady=(8, 0))
-        self.dirty_lbl = ttk.Label(exp, text="未改动", style="Muted.TLabel")
-        self.dirty_lbl.pack(side="left")
-        ttk.Button(exp, text="导出 romfs/ Mod…", style="Accent.TButton", command=self._export_romfs).pack(side="right")
-        ttk.Button(exp, text="保存补丁工程…", command=self._export_project).pack(side="right", padx=(0, 8))
-        ttk.Button(exp, text="保存回当前 Mod 目录…", command=self._save_to_mod).pack(side="right", padx=(0, 8))
+        self._build_export_bar()
 
     def _on_subview_change(self) -> None:
         for pane in (self._skills_pane, self._ranges_pane, self._blessings_pane, self._dlc_pane):
@@ -980,47 +982,27 @@ class SkillConfigEditorFrame(ttk.Frame):
 
     def apply_theme(self, palette: dict[str, str], _fonts=None) -> None:
         self.p = palette
-        try:
-            self.range_canvas.configure(
-                bg=self.p.get("canvas_bg", self.p["card"]),
-                highlightbackground=self.p["border"],
-            )
-            if self._cur_range_grid:
-                self._draw_range_canvas()
-        except tk.TclError:
-            pass
-        if hasattr(self, "_skill_icon_canvas"):
+        self._restyle_canvases(
+            getattr(self, "range_canvas", None),
+            getattr(self, "_skill_icon_canvas", None),
+        )
+        if self._cur_range_grid:
             try:
-                self._skill_icon_canvas.configure(
-                    bg=self.p.get("canvas_bg", self.p["card"]),
-                    highlightbackground=self.p["border"],
-                )
+                self._draw_range_canvas()
             except tk.TclError:
                 pass
-            if self._cur_skill_idx is not None:
-                self._render_skill_icon_preview()
+        if hasattr(self, "_skill_icon_canvas") and self._cur_skill_idx is not None:
+            self._render_skill_icon_preview()
 
     # ------------------------------------------------------------------ Game Icon Previews
     def _pick_romfs_dir(self) -> None:
-        picked = filedialog.askdirectory(
-            title="选择游戏完整 RomFS 目录（含 Layout/Textures/Icon_Skill.arc.zst 等）",
-            parent=self,
-        )
-        if not picked:
-            return
-        self.set_romfs_dir(Path(picked))
-        self._set_status(f"已设置素材 RomFS: {picked}")
+        self._pick_romfs_dir_dialog("选择游戏完整 RomFS 目录（含 Layout/Textures/Icon_Skill.arc.zst 等）")
 
     def _refresh_icon_combo_values(self) -> None:
         if self._disp_icon_combo is None:
             return
         names = self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL)
         self._disp_icon_combo.configure(values=names)
-
-    def _draw_icon_checkerboard(self, canvas: tk.Canvas, w: int = 48, h: int = 48, cell: int = 8) -> None:
-        canvas.delete("all")
-        bg = self.p.get("raised", self.p.get("canvas_bg", self.p["card"]))
-        canvas.create_rectangle(0, 0, w, h, fill=bg, outline="")
 
     def _on_skill_icon_field_changed(self) -> None:
         if self._suppress_icon_trace or self._cur_skill_idx is None:
@@ -1036,73 +1018,25 @@ class SkillConfigEditorFrame(ttk.Frame):
         row = tbl.rows[self._cur_skill_idx]
         disp = self._svar("表示アイコン").get().strip()
         state = self._svar("状態アイコン").get().strip()
-        self._draw_icon_checkerboard(self._skill_icon_canvas, 48, 48)
         res = self.asset_resolver.load_skill_icon(row.key, disp_icon=disp, state_icon=state)
-        if res is not None and res.pil_image is not None:
-            photo = ga.pil_to_tk_photo(res.pil_image, 42, 42)
-            self._skill_icon_photo = photo
-            self._skill_icon_canvas.create_image(24, 24, image=photo, anchor="center")
-            if res.match_mode == "explicit_fallback":
-                self._skill_icon_meta_lbl.configure(
-                    text=f"⚠ 指定图标「{res.missing_explicit}」不存在，当前显示默认图标: {res.note} ({res.width}×{res.height})",
-                    foreground=self.p["modified"],
-                )
-            else:
-                src_tag = "显式指定" if res.match_mode == "explicit" else "自动匹配"
-                self._skill_icon_meta_lbl.configure(
-                    text=f"游戏内图标: {res.note} ({res.width}×{res.height} · {src_tag} · {res.source_label})",
-                    foreground=self.p["muted"],
-                )
-        else:
-            self._skill_icon_photo = None
-            self._skill_icon_canvas.create_text(24, 24, text="—", fill=self.p["faint"])
-            if not ga.can_decode_bntx():
-                self._skill_icon_meta_lbl.configure(
-                    text=f"游戏内图标: 缺少解码库 ({', '.join(ga.missing_decode_deps())})",
-                    foreground=self.p["muted"],
-                )
-            elif not self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL):
-                self._skill_icon_meta_lbl.configure(
-                    text="游戏内图标: 未找到 Icon_Skill.arc.zst（可点右侧「指定 RomFS…」）",
-                    foreground=self.p["muted"],
-                )
-            elif disp:
-                self._skill_icon_meta_lbl.configure(
-                    text=f"⚠ 指定图标「{disp}」不存在且无默认回退图标",
-                    foreground=self.p["danger"],
-                )
-            else:
-                self._skill_icon_meta_lbl.configure(
-                    text=f"游戏内图标: 无匹配贴图 ({row.key})",
-                    foreground=self.p["muted"],
-                )
+        self._skill_icon_photo = render_icon_preview(
+            self._skill_icon_canvas,
+            self._skill_icon_meta_lbl,
+            self.p,
+            res,
+            arc_available=bool(self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL)),
+            arc_filename="Icon_Skill.arc.zst",
+            explicit_name=disp,
+            row_key=row.key,
+            auto_tag="自动匹配",
+        )
 
     def _load_skill_tree_thumb(self, sid: str, disp: str, state: str) -> tk.PhotoImage | None:
         key = f"{sid}|{disp}|{state}"
-        if key in self._skill_thumb_refs:
-            return self._skill_thumb_refs[key]
-        img = self.asset_resolver.load_skill_icon_tk(sid, disp_icon=disp, state_icon=state, size=20)
-        if img is not None:
-            self._skill_thumb_refs[key] = img
-        return img
-
-    def _hydrate_skill_thumbs_step(self) -> None:
-        self._skill_thumb_after_id = None
-        if not self.session or not self._skill_thumb_queue:
-            return
-        batch = self._skill_thumb_queue[:32]
-        del self._skill_thumb_queue[:32]
-        for iid, disp_name, sid, disp, state in batch:
-            if not self.skill_tree.exists(iid):
-                continue
-            thumb = self._load_skill_tree_thumb(sid, disp, state)
-            if thumb is not None:
-                try:
-                    self.skill_tree.item(iid, image=thumb, text=f" {disp_name}")
-                except tk.TclError:
-                    pass
-        if self._skill_thumb_queue:
-            self._skill_thumb_after_id = self.after(14, self._hydrate_skill_thumbs_step)
+        return self._thumb_hydrator.get_or_load(
+            key,
+            lambda: self.asset_resolver.load_skill_icon_tk(sid, disp_icon=disp, state_icon=state, size=20),
+        )
 
     # ------------------------------------------------------------------ Skills Actions
     def _schedule_skill_refresh(self) -> None:
@@ -1113,19 +1047,8 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._skill_search_after_id = self.after(90, self._refresh_skill_list)
 
     def _refresh_skill_list(self, keep_iid: str | None = None) -> None:
-        if self._skill_search_after_id is not None:
-            try:
-                self.after_cancel(self._skill_search_after_id)
-            except tk.TclError:
-                pass
-            self._skill_search_after_id = None
-        if self._skill_thumb_after_id is not None:
-            try:
-                self.after_cancel(self._skill_thumb_after_id)
-            except tk.TclError:
-                pass
-            self._skill_thumb_after_id = None
-        self._skill_thumb_queue.clear()
+        self._cancel_after_attr("_skill_search_after_id")
+        self._thumb_hydrator.cancel()
         self.skill_tree.delete(*self.skill_tree.get_children())
         if not self.session:
             return
@@ -1209,8 +1132,7 @@ class SkillConfigEditorFrame(ttk.Frame):
             self.skill_tree.selection_set(keep_iid)
             self.skill_tree.see(keep_iid)
         if pending_thumbs:
-            self._skill_thumb_queue = pending_thumbs
-            self._skill_thumb_after_id = self.after(14, self._hydrate_skill_thumbs_step)
+            self._thumb_hydrator.enqueue(pending_thumbs)
 
     def _on_skill_select(self, _e=None) -> None:
         sel = self.skill_tree.selection()
@@ -1912,69 +1834,36 @@ class SkillConfigEditorFrame(ttk.Frame):
         self.dirty_lbl.configure(text=f"{status} · 相对原版 Skill.bin 共有 {diff_tables} 张表有差异")
 
     def _save_to_mod(self) -> None:
-        if not self.session:
-            return
-        if self.session.mod_data_root is None:
-            messagebox.showinfo("提示", "当前未加载 Mod 目录，请使用「导出 romfs/ Mod…」。", parent=self)
-            return
-        target = self.session.mod_data_root
-        g0_note = "\n（将同步更新 .plan、resources.bin 与 resource-manifest.json，并自动生成 .bak 备份）" if self.session.is_g0_mod() else "\n（将自动生成 .bak 备份）"
-        if not messagebox.askyesno("确认保存回 Mod 目录", f"将保存修改到：\n{target}{g0_note}", parent=self):
-            return
-        try:
-            res = self.session.save_to_mod_dir()
-        except Exception as exc:
-            messagebox.showerror("保存失败", str(exc), parent=self)
-            return
-        self.refresh_all_views()
-        if self._on_session_saved:
-            self._on_session_saved()
-        self._set_status(f"已保存到 {target}")
-        messagebox.showinfo(
-            "保存成功",
-            "已保存文件：\n" + "\n".join(res["files"]) + (
+        def _after_save(_res: dict[str, Any]) -> None:
+            self.refresh_all_views()
+            if self._on_session_saved:
+                self._on_session_saved()
+
+        self._run_save_to_mod(
+            require_mod_root=True,
+            confirm_note_fn=lambda: (
+                "\n（将同步更新 .plan、resources.bin 与 resource-manifest.json，并自动生成 .bak 备份）"
+                if self.session.is_g0_mod()
+                else "\n（将自动生成 .bak 备份）"
+            ),
+            on_saved=_after_save,
+            status_msg_fn=lambda _res: f"已保存到 {self.session.mod_data_root}",
+            format_msg=lambda res: "已保存文件：\n" + "\n".join(res["files"]) + (
                 "\n已同步更新 G0 .plan 与 SHA256 校验。" if res.get("g0_synced") else ""
             ),
-            parent=self,
         )
 
     def _export_project(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择补丁工程保存目录")
-        if not dest:
-            return
-        try:
-            manifest = self.session.export_project(Path(dest))
-        except Exception as exc:
-            self._set_status(f"导出补丁工程失败：{exc}")
-            messagebox.showerror("导出补丁工程失败", str(exc), parent=self)
-            return
-        self._set_status(f"已导出补丁工程 -> {dest}")
-        messagebox.showinfo(
-            "导出成功",
-            f"已生成补丁工程：\nGameData 补丁：{manifest['gamedata_patches']}\nMsg 补丁：{manifest['msg_patches']}",
-            parent=self,
+        self._run_export_project(
+            format_msg=lambda manifest, _dest: (
+                f"已生成补丁工程：\nGameData 补丁：{manifest['gamedata_patches']}\nMsg 补丁：{manifest['msg_patches']}"
+            ),
         )
 
     def _export_romfs(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择导出 romfs/ Mod 目录")
-        if not dest:
-            return
-        out_dir = Path(dest)
-        if out_dir.name != "romfs":
-            out_dir = out_dir / "romfs"
-        try:
-            counts = self.session.export_romfs(out_dir, include_base_mod=False)
-        except Exception as exc:
-            self._set_status(f"导出 romfs Mod 失败：{exc}")
-            messagebox.showerror("导出 romfs Mod 失败", str(exc), parent=self)
-            return
-        self._set_status(f"已导出 romfs Mod -> {out_dir}")
-        messagebox.showinfo(
-            "导出成功",
-            f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\nMsg：{counts['msg']} 个",
-            parent=self,
+        self._run_export_romfs(
+            export_kwargs={"include_base_mod": False},
+            format_msg=lambda counts, out_dir: (
+                f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\nMsg：{counts['msg']} 个"
+            ),
         )

@@ -20,11 +20,15 @@ from typing import Any, Callable
 
 import g0_plan
 import game_assets as ga
-from item_config_ui import SkillPickerDialog
 import job_config as jc
-from map_config_ui import ItemPickerDialog
 from mod_ui_theme import ModernTabs, ScrollablePanel, ScrolledTreeview, SectionCard, style_text_widget
-from person_config_ui import JobPickerDialog
+from mod_ui_widgets import (
+    BaseModEditorFrame,
+    ItemPickerDialog,
+    JobPickerDialog,
+    SimpleListPickerDialog,
+    SkillPickerDialog,
+)
 
 
 def _fmt_short(val: Any) -> str:
@@ -35,65 +39,8 @@ def _fmt_short(val: Any) -> str:
     return str(val)
 
 
-class _SimpleListPickerDialog(tk.Toplevel):
+class _SimpleListPickerDialog(SimpleListPickerDialog):
     """Generic searchable picker for PID_* characters or JID_* jobs."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        title: str,
-        entries: list[tuple[str, str]],
-        palette: dict[str, str],
-    ) -> None:
-        super().__init__(parent)
-        self.title(title)
-        self.geometry("620x480")
-        self.minsize(480, 360)
-        self.configure(bg=palette["bg"])
-        self.transient(parent)
-        self.grab_set()
-        self.result: str | None = None
-        self._entries = entries
-
-        top = ttk.Frame(self, style="Card.TFrame", padding=10)
-        top.pack(fill="x")
-        ttk.Label(top, text="搜索名称 / ID:", style="Card.TLabel").pack(side="left")
-        self._q = tk.StringVar()
-        self._q.trace_add("write", lambda *_a: self._refresh())
-        ent = ttk.Entry(top, textvariable=self._q)
-        ent.pack(side="left", fill="x", expand=True, padx=(8, 0))
-        ent.focus_set()
-
-        wrap = ScrolledTreeview(self, columns=("id",), show="tree headings", selectmode="browse")
-        wrap.pack(fill="both", expand=True, padx=10, pady=(0, 8))
-        self.tree = wrap.tree
-        self.tree.heading("#0", text="名称", anchor="w")
-        self.tree.heading("id", text="内部编号", anchor="w")
-        self.tree.column("#0", width=260, minwidth=140)
-        self.tree.column("id", width=260, minwidth=140)
-        self.tree.bind("<Double-1>", lambda _e: self._confirm())
-
-        btns = ttk.Frame(self, style="Card.TFrame", padding=(10, 6))
-        btns.pack(fill="x")
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
-
-        self._refresh()
-
-    def _refresh(self) -> None:
-        q = self._q.get().strip().lower()
-        self.tree.delete(*self.tree.get_children())
-        for key, name in self._entries:
-            if q and q not in f"{name} {key}".lower():
-                continue
-            self.tree.insert("", "end", iid=key, text=name, values=(key,))
-
-    def _confirm(self) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        self.result = sel[0]
-        self.destroy()
 
 
 class _ConditionGroupDialog(tk.Toplevel):
@@ -243,8 +190,10 @@ class _ConditionGroupDialog(tk.Toplevel):
         self.destroy()
 
 
-class JobConfigEditorFrame(ttk.Frame):
+class JobConfigEditorFrame(BaseModEditorFrame):
     """Main Tkinter editor panel for `Job.bin` & `Job.msbt.zst`."""
+
+    _managed_after_attrs = ("_filter_after_id", "_raw_search_after_id")
 
     def __init__(
         self,
@@ -258,9 +207,7 @@ class JobConfigEditorFrame(ttk.Frame):
         on_job_changed: Callable[[], None] | None = None,
         romfs_dir: Path | None = None,
     ) -> None:
-        super().__init__(parent)
-        self.p = palette
-        self._set_status = set_status
+        super().__init__(parent, palette, set_status)
         self._on_open_skill = on_open_skill
         self._on_open_item = on_open_item
         self._on_open_person = on_open_person
@@ -2584,66 +2531,49 @@ class JobConfigEditorFrame(ttk.Frame):
     # ------------------------------------------------------------------
     # Save & Export actions
     # ------------------------------------------------------------------
+    def _ensure_form_applied(self) -> bool:
+        return (not self._cur_jid) or bool(self._apply_current_form())
+
     def _save_to_mod(self) -> None:
-        if not self.session:
-            return
-        if self._cur_jid:
-            if not self._apply_current_form():
-                return
-        if not self.session.has_unsaved_changes():
-            messagebox.showinfo("提示", "当前没有未保存的兵种修改。", parent=self)
-            return
-        try:
-            rep = self.session.save_to_mod_dir()
+        def _after_save(_rep: dict[str, Any]) -> None:
             self._refresh_job_list(keep_jid=self._cur_jid)
             self._notify_changed()
+
+        def _fmt(rep: dict[str, Any]) -> str:
             msg = f"已保存 {len(rep['files'])} 个文件到当前 Mod 目录。"
             if rep["g0_synced"]:
                 msg += "\n已同步更新 G0 .plan 与 resources.bin。"
-            messagebox.showinfo("保存成功", msg, parent=self)
-            self._set_status("兵种修改已保存回当前 Mod 目录")
-        except g0_plan.G0NativeCompatibilityError as exc:
-            messagebox.showwarning("G0 原生 DLL 兼容性拦截", str(exc), parent=self)
-        except Exception as exc:
-            messagebox.showerror("保存失败", str(exc), parent=self)
+            return msg
+
+        self._run_save_to_mod(
+            pre_check=self._ensure_form_applied,
+            require_unsaved_msg="当前没有未保存的兵种修改。",
+            on_saved=_after_save,
+            status_msg_fn=lambda _rep: "兵种修改已保存回当前 Mod 目录",
+            warn_exc_types=((g0_plan.G0NativeCompatibilityError, "G0 原生 DLL 兼容性拦截"),),
+            format_msg=_fmt,
+        )
 
     def _export_project(self) -> None:
-        if not self.session:
-            return
-        if self._cur_jid:
-            if not self._apply_current_form():
-                return
-        dest = filedialog.askdirectory(title="选择补丁工程输出目录", parent=self)
-        if not dest:
-            return
-        try:
-            man = self.session.export_project(Path(dest))
-            messagebox.showinfo(
-                "补丁工程导出成功",
-                f"已导出补丁工程 '{man['name']}' 到:\n{dest}",
-                parent=self,
-            )
-            self._set_status(f"已导出兵种补丁工程 -> {dest}")
-        except Exception as exc:
-            messagebox.showerror("导出补丁工程失败", str(exc), parent=self)
+        self._run_export_project(
+            pre_check=self._ensure_form_applied,
+            dialog_title="选择补丁工程输出目录",
+            ok_title="补丁工程导出成功",
+            status_prefix="已导出兵种补丁工程",
+            format_msg=lambda man, dest: f"已导出补丁工程 '{man['name']}' 到:\n{dest}",
+        )
 
     def _export_romfs(self) -> None:
-        if not self.session:
-            return
-        if self._cur_jid:
-            if not self._apply_current_form():
-                return
-        dest = filedialog.askdirectory(title="选择 RomFS Mod 输出目录", parent=self)
-        if not dest:
-            return
-        try:
-            counts = self.session.export_romfs(Path(dest))
+        def _fmt(counts: dict[str, Any], dest: Path) -> str:
             rm_note = f", 已清理={counts['removed']}" if counts.get("removed") else ""
-            messagebox.showinfo(
-                "RomFS Mod 导出成功",
-                f"已导出 RomFS Mod 到:\n{dest}\nGameData={counts['gamedata']}, Msg={counts['msg']}{rm_note}",
-                parent=self,
-            )
-            self._set_status(f"已导出兵种 RomFS Mod -> {dest}")
-        except Exception as exc:
-            messagebox.showerror("导出 RomFS Mod 失败", str(exc), parent=self)
+            return f"已导出 RomFS Mod 到:\n{dest}\nGameData={counts['gamedata']}, Msg={counts['msg']}{rm_note}"
+
+        self._run_export_romfs(
+            pre_check=self._ensure_form_applied,
+            dialog_title="选择 RomFS Mod 输出目录",
+            append_romfs=False,
+            ok_title="RomFS Mod 导出成功",
+            err_title="导出 RomFS Mod 失败",
+            status_prefix="已导出兵种 RomFS Mod",
+            format_msg=_fmt,
+        )

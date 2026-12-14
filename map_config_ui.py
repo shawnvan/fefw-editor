@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import re
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -11,188 +10,14 @@ import gamedata_bin as gb
 from map_canvas import MapCanvasFrame
 import map_config as mc
 from mod_ui_theme import ModernTabs, ScrollablePanel, ScrolledTreeview, SectionCard, SegmentedBar
-
-_DERIVED_ITEM_RE = re.compile(r"(＋[０-９0-9]+|_チュートリアル|_SC\d+|_SCXX)")
-ITEM_FILTER_OPTIONS = (
-    "常用战斗道具",
-    "全部",
-    "剑",
-    "枪",
-    "斧",
-    "弓",
-    "拳套",
-    "黑魔法",
-    "白魔法",
-    "盾牌/饰品",
-    "消耗品/钥匙/金块",
-    "炼成材料",
-    "魔物/特殊",
-    "食材/礼物/任务",
-)
-_COMMON_COMBAT_GROUPS = {
-    "剑", "枪", "斧", "弓", "拳套", "黑魔法", "白魔法", "盾牌/饰品", "消耗品/钥匙/金块",
-}
+from mod_ui_widgets import BaseModEditorFrame, ITEM_FILTER_OPTIONS, ItemPickerDialog
 
 
-class ItemPickerDialog(tk.Toplevel):
-    """Searchable & filterable modal picker for IID_* items."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        title: str,
-        entries: list[tuple[str, str, str, str]],
-        palette: dict[str, str],
-        *,
-        initial_value: str | None = None,
-    ):
-        super().__init__(parent)
-        self.title(title)
-        self.geometry("760x580")
-        self.minsize(600, 440)
-        self.configure(bg=palette["bg"])
-        self.transient(parent)
-        self.grab_set()
-        self.result: str | None = None
-        self._entries = entries
-
-        init_key = initial_value.strip() if initial_value else ""
-        matched_entry = next((e for e in entries if e[0] == init_key), None)
-        self._target_iid: str | None = init_key if matched_entry is not None else None
-        self._initial_locate = self._target_iid is not None
-        self._locate_after_id: str | None = None
-
-        init_cat = "常用战斗道具"
-        init_hide_derived = True
-        if matched_entry is not None:
-            key, _zh, fg, _kl = matched_entry
-            if _DERIVED_ITEM_RE.search(key):
-                init_hide_derived = False
-            if fg not in _COMMON_COMBAT_GROUPS:
-                init_cat = fg if fg in ITEM_FILTER_OPTIONS else "全部"
-
-        top = ttk.Frame(self, style="Card.TFrame", padding=12)
-        top.pack(fill="x")
-
-        r1 = ttk.Frame(top, style="Card.TFrame")
-        r1.pack(fill="x")
-        ttk.Label(r1, text="搜索名称或编号:", style="Card.TLabel").pack(side="left")
-        self._q = tk.StringVar()
-        self._q.trace_add("write", lambda *_a: self._refresh())
-        ent = ttk.Entry(r1, textvariable=self._q)
-        ent.pack(side="left", fill="x", expand=True, padx=(8, 12))
-        ent.focus_set()
-
-        ttk.Label(r1, text="分类:", style="Card.TLabel").pack(side="left")
-        self._cat = tk.StringVar(value=init_cat)
-        cb = ttk.Combobox(r1, textvariable=self._cat, state="readonly", width=16, values=ITEM_FILTER_OPTIONS)
-        cb.pack(side="left", padx=(6, 0))
-        cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh())
-
-        r2 = ttk.Frame(top, style="Card.TFrame")
-        r2.pack(fill="x", pady=(8, 0))
-        self._hide_derived = tk.BooleanVar(value=init_hide_derived)
-        ttk.Checkbutton(
-            r2, text="隐藏锻造(+1~+9)、教程与关卡衍生条目",
-            variable=self._hide_derived, command=self._refresh,
-        ).pack(side="left")
-        self._count_lbl = ttk.Label(r2, text="", style="Muted.TLabel")
-        self._count_lbl.pack(side="right")
-
-        wrap = ScrolledTreeview(self, columns=("cat", "key"), show="tree headings", selectmode="browse")
-        wrap.pack(fill="both", expand=True, padx=12, pady=(8, 4))
-        self.tree = wrap.tree
-        self.tree.heading("#0", text="道具名称", anchor="w")
-        self.tree.heading("cat", text="类型", anchor="w")
-        self.tree.heading("key", text="内部编号 (IID)", anchor="w")
-        self.tree.column("#0", width=240, minwidth=140)
-        self.tree.column("cat", width=105, minwidth=75, stretch=False)
-        self.tree.column("key", width=310, minwidth=160)
-        self.tree.bind("<Double-1>", lambda _e: self._accept())
-
-        btns = ttk.Frame(self, style="Card.TFrame", padding=12)
-        btns.pack(fill="x")
-        ttk.Button(btns, text="清空槽位", command=self._clear).pack(side="left")
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="确定", style="Accent.TButton", command=self._accept).pack(side="right")
-
-        self._refresh()
-
-    def _cancel_pending_locate(self) -> None:
-        if self._locate_after_id is not None:
-            try:
-                self.after_cancel(self._locate_after_id)
-            except tk.TclError:
-                pass
-            self._locate_after_id = None
-
-    def destroy(self) -> None:
-        self._cancel_pending_locate()
-        super().destroy()
-
-    def _scroll_to_iid(self, iid: str) -> None:
-        self._locate_after_id = None
-        try:
-            if self.winfo_exists() and self.tree.winfo_exists() and self.tree.exists(iid):
-                self.tree.selection_set(iid)
-                self.tree.focus(iid)
-                self.tree.see(iid)
-        except tk.TclError:
-            pass
-
-    def _refresh(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        q = self._q.get().strip().lower()
-        want_cat = self._cat.get()
-        hide_derived = self._hide_derived.get()
-        filtered: list[tuple[str, str, str]] = []
-        target_pos: int | None = None
-        for key, zh, fg, kl in self._entries:
-            if hide_derived and _DERIVED_ITEM_RE.search(key):
-                continue
-            if want_cat == "常用战斗道具":
-                if fg not in _COMMON_COMBAT_GROUPS:
-                    continue
-            elif want_cat != "全部" and fg != want_cat:
-                continue
-            if q and q not in key.lower() and q not in zh.lower() and q not in kl.lower():
-                continue
-            if self._target_iid and key == self._target_iid:
-                target_pos = len(filtered)
-            filtered.append((key, zh, kl))
-
-        matched = len(filtered)
-        limit = max(500, target_pos + 80) if (self._initial_locate and target_pos is not None) else 500
-        for key, zh, kl in filtered[:limit]:
-            self.tree.insert("", "end", iid=key, text=zh, values=(kl, key))
-        suffix = f"（仅显示前 {limit} 条）" if matched > limit else ""
-        self._count_lbl.configure(text=f"共 {matched} 项{suffix}")
-
-        if self._initial_locate and self._target_iid and self.tree.exists(self._target_iid):
-            self._initial_locate = False
-            self._scroll_to_iid(self._target_iid)
-            self._cancel_pending_locate()
-            self._locate_after_id = self.after(30, lambda iid=self._target_iid: self._scroll_to_iid(iid))
-
-    def _clear(self) -> None:
-        self.result = ""
-        self.destroy()
-
-    def _accept(self) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        self.result = sel[0]
-        self.destroy()
-
-
-class MapConfigEditorFrame(ttk.Frame):
+class MapConfigEditorFrame(BaseModEditorFrame):
     """Full 3-pane map configuration editor embedded inside ModViewerApp."""
 
     def __init__(self, master: tk.Misc, palette: dict[str, str], status_cb):
-        super().__init__(master)
-        self.p = palette
-        self._set_status = status_cb
+        super().__init__(master, palette, status_cb)
         self.session: mc.MapConfigSession | None = None
         self._stages: list[mc.StageInfo] = []
         self._stage_map: dict[str, mc.StageInfo] = {}
@@ -400,12 +225,14 @@ class MapConfigEditorFrame(ttk.Frame):
         self._build_chest_tab()
 
         # Bottom export bar
-        exp = ttk.Frame(right, style="Card.TFrame", padding=(4, 10, 4, 0))
-        exp.pack(fill="x")
-        self.dirty_lbl = ttk.Label(exp, text="未改动", style="Muted.TLabel")
-        self.dirty_lbl.pack(side="left")
-        ttk.Button(exp, text="导出 romfs/ Mod…", style="Accent.TButton", command=self._export_romfs).pack(side="right")
-        ttk.Button(exp, text="保存补丁工程…", style="Small.TButton", command=self._export_project).pack(side="right", padx=(0, 8))
+        self._build_export_bar(
+            right,
+            style="Card.TFrame",
+            padding=(4, 10, 4, 0),
+            pack_pady=0,
+            include_save=False,
+            project_btn_style="Small.TButton",
+        )
 
     def _init_map_sash(self, event: tk.Event) -> None:
         if not self._map_sash_set and event.width > 800:
@@ -1048,42 +875,17 @@ class MapConfigEditorFrame(ttk.Frame):
         self.dirty_lbl.configure(text=f"待导出改动：{nb} 个 .bin 表 · {nt} 个地形文件")
 
     def _export_project(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择补丁工程保存目录")
-        if not dest:
-            return
-        try:
-            manifest = self.session.export_project(Path(dest))
-        except Exception as exc:
-            self._set_status(f"导出补丁工程失败：{exc}")
-            messagebox.showerror("导出补丁工程失败", str(exc), parent=self)
-            return
-        self._set_status(f"已导出补丁工程 -> {dest}")
-        messagebox.showinfo(
-            "导出成功",
-            f"已生成补丁工程：\nGameData 补丁：{len(manifest['gamedata_patches'])} 个\n地形补丁：{len(manifest['terrain_patches'])} 个",
-            parent=self,
+        self._run_export_project(
+            format_msg=lambda manifest, _dest: (
+                f"已生成补丁工程：\nGameData 补丁：{len(manifest['gamedata_patches'])} 个\n"
+                f"地形补丁：{len(manifest['terrain_patches'])} 个"
+            ),
         )
 
     def _export_romfs(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择导出 romfs/ Mod 目录")
-        if not dest:
-            return
-        out_dir = Path(dest)
-        if out_dir.name != "romfs":
-            out_dir = out_dir / "romfs"
-        try:
-            counts = self.session.export_romfs(out_dir)
-        except Exception as exc:
-            self._set_status(f"导出 romfs Mod 失败：{exc}")
-            messagebox.showerror("导出 romfs Mod 失败", str(exc), parent=self)
-            return
-        self._set_status(f"已导出 romfs Mod -> {out_dir}")
-        messagebox.showinfo(
-            "导出成功",
-            f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\n地形：{counts['terrains']} 个\n基础 Mod 文件：{counts.get('copied_mod_files', 0)} 个",
-            parent=self,
+        self._run_export_romfs(
+            format_msg=lambda counts, out_dir: (
+                f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\n"
+                f"地形：{counts['terrains']} 个\n基础 Mod 文件：{counts.get('copied_mod_files', 0)} 个"
+            ),
         )

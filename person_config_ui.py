@@ -8,14 +8,19 @@ from typing import Any
 
 import game_assets as ga
 import gamedata_bin as gb
-from item_config_ui import SkillPickerDialog
-from map_config_ui import ItemPickerDialog
 import merge_adapters as ma
 from mod_ui_theme import (
     ModernTabs,
     ScrollablePanel,
     ScrolledTreeview,
     SectionCard,
+)
+from mod_ui_widgets import (
+    BaseModEditorFrame,
+    ItemPickerDialog,
+    JobPickerDialog,
+    SkillPickerDialog,
+    TreeThumbHydrator,
 )
 import person_config as pc
 
@@ -181,181 +186,6 @@ class _ClonePersonDialog(tk.Toplevel):
 _SEX_LABELS: dict[int, str] = {0: "通用", 1: "仅男", 2: "仅女"}
 
 
-class JobPickerDialog(tk.Toplevel):
-    """Searchable & rank-filterable modal picker for JID_* jobs."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        title: str,
-        entries: list[dict[str, Any]],
-        palette: dict[str, str],
-        *,
-        initial_value: str | None = None,
-        show_dismount_option: bool = False,
-    ) -> None:
-        super().__init__(parent)
-        self.title(title)
-        self.geometry("820x580")
-        self.minsize(640, 440)
-        self.configure(bg=palette["bg"])
-        self.transient(parent)
-        self.grab_set()
-        self.result: str | None = None
-        self.include_dismount: bool = False
-        self._entries = entries
-
-        init_jid = ""
-        if initial_value:
-            cand = initial_value.split(" — ", 1)[0].strip()
-            init_jid = cand if cand.startswith("JID_") else f"JID_{cand}"
-        matched = next((e for e in entries if e["jid"] == init_jid), None)
-        self._target_jid: str | None = init_jid if matched is not None else None
-        self._initial_locate = self._target_jid is not None
-        self._locate_after_id: str | None = None
-
-        init_hide_extra = True
-        if matched is not None and (matched["is_dismount"] or (matched["rank"] == 0 and matched["jid"] not in ("JID_無職", "JID_無し"))):
-            init_hide_extra = False
-
-        top = ttk.Frame(self, style="Card.TFrame", padding=12)
-        top.pack(fill="x")
-
-        r1 = ttk.Frame(top, style="Card.TFrame")
-        r1.pack(fill="x")
-        ttk.Label(r1, text="搜索兵种名称 / JID:", style="Card.TLabel").pack(side="left")
-        self._q = tk.StringVar()
-        self._q.trace_add("write", lambda *_a: self._refresh())
-        ent = ttk.Entry(r1, textvariable=self._q)
-        ent.pack(side="left", fill="x", expand=True, padx=(8, 12))
-        ent.focus_set()
-
-        ttk.Label(r1, text="阶位:", style="Card.TLabel").pack(side="left")
-        self._rank_var = tk.StringVar(value="全部阶位")
-        rank_opts = ["全部阶位"] + [pc.JOB_RANK_LABELS[k] for k in sorted(pc.JOB_RANK_LABELS)]
-        rcb = ttk.Combobox(r1, textvariable=self._rank_var, state="readonly", width=13, values=rank_opts)
-        rcb.pack(side="left", padx=(6, 0))
-        rcb.bind("<<ComboboxSelected>>", lambda _e: self._refresh())
-
-        r2 = ttk.Frame(top, style="Card.TFrame")
-        r2.pack(fill="x", pady=(8, 0))
-        self._hide_extra = tk.BooleanVar(value=init_hide_extra)
-        ttk.Checkbutton(
-            r2,
-            text="隐藏魔兽/敌人专用与「下馬」衍生条目",
-            variable=self._hide_extra,
-            command=self._refresh,
-        ).pack(side="left")
-        self._count_lbl = ttk.Label(r2, text="", style="Muted.TLabel")
-        self._count_lbl.pack(side="right")
-
-        wrap = ScrolledTreeview(self, columns=("rank", "sex", "mount", "jid"), show="tree headings", selectmode="browse")
-        wrap.pack(fill="both", expand=True, padx=12, pady=(8, 4))
-        self.tree = wrap.tree
-        self.tree.heading("#0", text="兵种名称", anchor="w")
-        self.tree.heading("rank", text="阶位", anchor="w")
-        self.tree.heading("sex", text="性别", anchor="w")
-        self.tree.heading("mount", text="坐骑/下马形态", anchor="w")
-        self.tree.heading("jid", text="内部编号 (JID)", anchor="w")
-        self.tree.column("#0", width=180, minwidth=110)
-        self.tree.column("rank", width=95, minwidth=70, stretch=False)
-        self.tree.column("sex", width=65, minwidth=50, stretch=False)
-        self.tree.column("mount", width=170, minwidth=110)
-        self.tree.column("jid", width=210, minwidth=130)
-        self.tree.bind("<Double-1>", lambda _e: self._accept())
-
-        btns = ttk.Frame(self, style="Card.TFrame", padding=12)
-        btns.pack(fill="x")
-        self._add_dismount_var = tk.BooleanVar(value=True)
-        if show_dismount_option:
-            ttk.Checkbutton(
-                btns,
-                text="若含骑乘/飞行形态，自动附带对应「下馬」兵种",
-                variable=self._add_dismount_var,
-            ).pack(side="left")
-        else:
-            ttk.Button(btns, text="清空", command=self._clear).pack(side="left")
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="确定", style="Accent.TButton", command=self._accept).pack(side="right")
-
-        self._refresh()
-
-    def _cancel_pending_locate(self) -> None:
-        if self._locate_after_id is not None:
-            try:
-                self.after_cancel(self._locate_after_id)
-            except tk.TclError:
-                pass
-            self._locate_after_id = None
-
-    def destroy(self) -> None:
-        self._cancel_pending_locate()
-        super().destroy()
-
-    def _scroll_to_jid(self, jid: str) -> None:
-        self._locate_after_id = None
-        try:
-            if self.winfo_exists() and self.tree.winfo_exists() and self.tree.exists(jid):
-                self.tree.selection_set(jid)
-                self.tree.focus(jid)
-                self.tree.see(jid)
-        except tk.TclError:
-            pass
-
-    def _refresh(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        q = self._q.get().strip().lower()
-        want_rank_lbl = self._rank_var.get()
-        want_rank: int | None = None
-        for rk, lbl in pc.JOB_RANK_LABELS.items():
-            if lbl == want_rank_lbl:
-                want_rank = rk
-                break
-        hide_extra = self._hide_extra.get()
-        shown = 0
-        for e in self._entries:
-            jid = e["jid"]
-            if hide_extra:
-                if e["is_dismount"]:
-                    continue
-                if e["rank"] == 0 and jid not in ("JID_無職", "JID_無し"):
-                    continue
-            if want_rank is not None and e["rank"] != want_rank:
-                continue
-            if q and q not in jid.lower() and q not in e["name"].lower():
-                continue
-            rk_lbl = pc.JOB_RANK_LABELS.get(e["rank"], str(e["rank"]))
-            sx_lbl = _SEX_LABELS.get(e["sex"], str(e["sex"]))
-            if e["dismount_jid"]:
-                m_lbl = f"有下马 ({e['dismount_jid'].removeprefix('JID_')})"
-            elif e["is_dismount"]:
-                m_lbl = "下马形态"
-            elif e["mount"]:
-                m_lbl = e["mount"]
-            else:
-                m_lbl = "-"
-            self.tree.insert("", "end", iid=jid, text=e["name"], values=(rk_lbl, sx_lbl, m_lbl, jid))
-            shown += 1
-        self._count_lbl.configure(text=f"显示 {shown} / {len(self._entries)} 个兵种")
-        if self._initial_locate and self._target_jid and self.tree.exists(self._target_jid):
-            self._initial_locate = False
-            self._cancel_pending_locate()
-            self._locate_after_id = self.after_idle(lambda j=self._target_jid: self._scroll_to_jid(j))
-
-    def _clear(self) -> None:
-        self.result = ""
-        self.include_dismount = False
-        self.destroy()
-
-    def _accept(self) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        self.result = sel[0]
-        self.include_dismount = bool(self._add_dismount_var.get())
-        self.destroy()
-
-
 class GrowthListStepDialog(tk.Toplevel):
     """Modal editor for adding/updating one level entry in Growth.bin -> 成長リスト."""
 
@@ -515,8 +345,10 @@ class GrowthListStepDialog(tk.Toplevel):
         self.destroy()
 
 
-class PersonConfigEditorFrame(ttk.Frame):
+class PersonConfigEditorFrame(BaseModEditorFrame):
     """Route B character editor frame embedded inside ModViewerApp."""
+
+    _managed_after_attrs = ("_search_after_id",)
 
     def __init__(
         self,
@@ -527,18 +359,23 @@ class PersonConfigEditorFrame(ttk.Frame):
         romfs_dir: Path | None = None,
         on_romfs_change=None,
     ) -> None:
-        super().__init__(master)
-        self.p = palette
-        self._set_status = status_cb
-        self._on_romfs_change = on_romfs_change
+        super().__init__(master, palette, status_cb, on_romfs_change=on_romfs_change)
         self.session: pc.PersonConfigSession | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
         self._cur_pid: str | None = None
         self._rendered_rev: int = -1
         self._search_after_id: str | None = None
-        self._thumb_hydrate_after_id: str | None = None
-        self._thumb_hydrate_queue: list[tuple[str, str, str]] = []
+        self._thumb_hydrator = self._register_hydrator(
+            TreeThumbHydrator(
+                self,
+                lambda: self.person_tree,
+                lambda e: self._load_tree_thumb(e[0], e[1], e[2]),
+                is_active=lambda: self.session is not None,
+                batch_size=24,
+                delay_ms=16,
+            )
+        )
         self._suppress_trace = False
         self._suppress_auto_sync = False
         self._suppress_preview_trace = False
@@ -565,26 +402,12 @@ class PersonConfigEditorFrame(ttk.Frame):
         self._face_preview_photo: tk.PhotoImage | None = None
         self._spine_preview_photo: tk.PhotoImage | None = None
         self._proto_photos: dict[str, tk.PhotoImage | None] = {}
-        self._tree_thumb_refs: dict[tuple[str, str], tk.PhotoImage] = {}
+        self._tree_thumb_refs: dict[tuple[str, str], tk.PhotoImage] = self._thumb_hydrator.refs
         self._color_swatches: dict[str, tk.Canvas] = {}
         self._expr_buttons: dict[str, ttk.Button] = {}
         self._proto_widgets: dict[str, tuple[tk.Label, ttk.Label, ttk.Label]] = {}
 
         self._build_ui()
-
-    def destroy(self) -> None:
-        self._cancel_pending_timers()
-        super().destroy()
-
-    def _cancel_pending_timers(self) -> None:
-        for attr in ("_search_after_id", "_thumb_hydrate_after_id"):
-            aid = getattr(self, attr, None)
-            if aid is not None:
-                try:
-                    self.after_cancel(aid)
-                except tk.TclError:
-                    pass
-                setattr(self, attr, None)
 
     def set_romfs_dir(self, romfs_dir: Path | None, *, notify_parent: bool = True) -> None:
         norm = ga.resolve_romfs_root(romfs_dir)
@@ -722,10 +545,7 @@ class PersonConfigEditorFrame(ttk.Frame):
             self.growth_tree.tag_configure("item", foreground=self.p["text"])
         if hasattr(self, "_header_avatar_lbl"):
             self._header_avatar_lbl.configure(bg=self.p["card"], fg=self.p["muted"])
-        for canvas_attr in ("_face_canvas", "_spine_canvas"):
-            c = getattr(self, canvas_attr, None)
-            if c is not None:
-                c.configure(bg=self.p["canvas_bg"], highlightbackground=self.p["border"])
+        self._restyle_canvases(getattr(self, "_face_canvas", None), getattr(self, "_spine_canvas", None))
         for img_lbl, _code_lbl, _own_lbl in self._proto_widgets.values():
             img_lbl.configure(bg=self.p["raised"], fg=self.p["muted"])
         self._refresh_all_color_swatches()
@@ -834,14 +654,7 @@ class PersonConfigEditorFrame(ttk.Frame):
         self._build_raw_tab()
 
         # Bottom Export & Merge Bar
-        exp = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
-        exp.pack(fill="x", pady=(8, 0))
-        self.dirty_lbl = ttk.Label(exp, text="未改动", style="Muted.TLabel")
-        self.dirty_lbl.pack(side="left")
-        ttk.Button(exp, text="导出 romfs/ Mod…", style="Accent.TButton", command=self._export_romfs).pack(side="right")
-        ttk.Button(exp, text="保存补丁工程…", command=self._export_project).pack(side="right", padx=(0, 8))
-        ttk.Button(exp, text="保存回当前 Mod 目录…", command=self._save_to_mod).pack(side="right", padx=(0, 8))
-        ttk.Button(exp, text="三路合并其他 Mod…", command=self._merge_other_mod).pack(side="right", padx=(0, 8))
+        self._build_export_bar(extra_buttons=(("三路合并其他 Mod…", self._merge_other_mod),))
 
     def _init_sash(self, event: tk.Event) -> None:
         if not self._sash_set and event.width > 600:
@@ -1442,19 +1255,8 @@ class PersonConfigEditorFrame(ttk.Frame):
         self._search_after_id = self.after(120, self._refresh_person_list)
 
     def _refresh_person_list(self, keep_pid: str | None = None) -> None:
-        if self._search_after_id is not None:
-            try:
-                self.after_cancel(self._search_after_id)
-            except tk.TclError:
-                pass
-            self._search_after_id = None
-        if self._thumb_hydrate_after_id is not None:
-            try:
-                self.after_cancel(self._thumb_hydrate_after_id)
-            except tk.TclError:
-                pass
-            self._thumb_hydrate_after_id = None
-        self._thumb_hydrate_queue.clear()
+        self._cancel_after_attr("_search_after_id")
+        self._thumb_hydrator.cancel()
         if not self.session:
             return
         entries = self.session.person_picker_entries(self._filter_cat.get(), self._search_var.get())
@@ -1489,43 +1291,21 @@ class PersonConfigEditorFrame(ttk.Frame):
             self.person_tree.selection_set(target)
             self.person_tree.see(target)
         if pending:
-            self._thumb_hydrate_queue = pending
-            self._thumb_hydrate_after_id = self.after(16, self._hydrate_tree_thumbs_step)
+            self._thumb_hydrator.enqueue(pending)
 
     def _load_tree_thumb(self, pid: str, name_zh: str, fid_key: str) -> tk.PhotoImage | None:
         fallback_fid = self.session.resolve_face_arc_fallback_fid(pid, fid_key) if self.session else ""
-        cache_key = (pid, fid_key)
-        if cache_key in self._tree_thumb_refs:
-            return self._tree_thumb_refs[cache_key]
-        img = self.asset_resolver.load_unit_thumb_tk(
-            pid=pid,
-            fid_key=fid_key,
-            fallback_fid=fallback_fid,
-            name_zh=name_zh,
-            size=20,
-            prefer_game_arc=True,
+        return self._thumb_hydrator.get_or_load(
+            (pid, fid_key),
+            lambda: self.asset_resolver.load_unit_thumb_tk(
+                pid=pid,
+                fid_key=fid_key,
+                fallback_fid=fallback_fid,
+                name_zh=name_zh,
+                size=20,
+                prefer_game_arc=True,
+            ),
         )
-        if img is not None:
-            self._tree_thumb_refs[cache_key] = img
-        return img
-
-    def _hydrate_tree_thumbs_step(self) -> None:
-        self._thumb_hydrate_after_id = None
-        if not self.session or not self._thumb_hydrate_queue:
-            return
-        batch = self._thumb_hydrate_queue[:24]
-        del self._thumb_hydrate_queue[:24]
-        for pid, name_zh, fid_key in batch:
-            if not self.person_tree.exists(pid):
-                continue
-            thumb = self._load_tree_thumb(pid, name_zh, fid_key)
-            if thumb is not None:
-                try:
-                    self.person_tree.item(pid, image=thumb, text=f" {name_zh}")
-                except tk.TclError:
-                    pass
-        if self._thumb_hydrate_queue:
-            self._thumb_hydrate_after_id = self.after(16, self._hydrate_tree_thumbs_step)
 
     def _on_person_select(self, _e: tk.Event) -> None:
         sel = self.person_tree.selection()
@@ -1777,14 +1557,7 @@ class PersonConfigEditorFrame(ttk.Frame):
             self._clear_romfs_btn.configure(state=state)
 
     def _pick_romfs_dir(self) -> None:
-        picked = filedialog.askdirectory(
-            title="选择游戏完整 RomFS 目录（含 Layout/Textures、UI/Face 等）",
-            parent=self,
-        )
-        if not picked:
-            return
-        self.set_romfs_dir(Path(picked))
-        self._set_status(f"已设置素材 RomFS: {picked}")
+        self._pick_romfs_dir_dialog("选择游戏完整 RomFS 目录（含 Layout/Textures、UI/Face 等）")
 
     def _clear_romfs_dir(self) -> None:
         self.set_romfs_dir(None)
@@ -2786,10 +2559,7 @@ class PersonConfigEditorFrame(ttk.Frame):
             messagebox.showerror("删除失败", str(exc), parent=self)
 
     def _save_to_mod(self) -> None:
-        if not self.session:
-            return
-        try:
-            res = self.session.save_to_mod_dir()
+        def _after_save(_res: dict[str, Any]) -> None:
             self.asset_resolver.update_staged_portraits(self.session.staged_portraits)
             self.asset_resolver.clear_caches()
             self._rendered_rev = self.session._session_rev
@@ -2798,29 +2568,20 @@ class PersonConfigEditorFrame(ttk.Frame):
             if self._cur_pid:
                 self._refresh_visual_previews()
             self._update_dirty_lbl()
+
+        def _fmt(res: dict[str, Any]) -> str:
             msg = (
                 f"已保存 {len(res['files'])} 个文件。\n"
                 f"G0 增量同步: {'是' if res['g0_synced'] else '否'}"
             )
             if res.get("face_arcs"):
                 msg += f"\n补齐头像包 (Face*.arc): {res['face_arcs']} 个"
-            warns = res.get("warnings") or []
-            if warns:
-                msg += "\n\n⚠ 注意：\n" + "\n".join(f"• {w}" for w in warns[:6])
-                messagebox.showwarning("保存完成（含素材提示）", msg, parent=self)
-            else:
-                messagebox.showinfo("保存完成", msg, parent=self)
-        except Exception as exc:
-            messagebox.showerror("保存失败", str(exc), parent=self)
+            return msg
+
+        self._run_save_to_mod(on_saved=_after_save, ok_title="保存完成", format_msg=_fmt)
 
     def _export_project(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择补丁工程保存目录", parent=self)
-        if not dest:
-            return
-        try:
-            man = self.session.export_project(Path(dest))
+        def _fmt(man: dict[str, Any], _dest: Path) -> str:
             msg = (
                 f"工程 '{man['name']}' 已导出：\n"
                 f"• GameData 补丁: {len(man['gamedata_patches'])} 个\n"
@@ -2829,23 +2590,12 @@ class PersonConfigEditorFrame(ttk.Frame):
             )
             if man.get("face_arcs"):
                 msg += f"\n• 补齐/保留头像包 (Face*.arc): {man['face_arcs']} 个"
-            warns = man.get("warnings") or []
-            if warns:
-                msg += "\n\n⚠ 注意：\n" + "\n".join(f"• {w}" for w in warns[:6])
-                messagebox.showwarning("导出完成（含素材提示）", msg, parent=self)
-            else:
-                messagebox.showinfo("导出完成", msg, parent=self)
-        except Exception as exc:
-            messagebox.showerror("导出工程失败", str(exc), parent=self)
+            return msg
+
+        self._run_export_project(ok_title="导出完成", err_title="导出工程失败", format_msg=_fmt)
 
     def _export_romfs(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择导出 romfs/ 输出目录", parent=self)
-        if not dest:
-            return
-        try:
-            cnt = self.session.export_romfs(Path(dest))
+        def _fmt(cnt: dict[str, Any], dest: Path) -> str:
             msg = (
                 f"已导出 romfs/ 到 {dest}：\n"
                 f"• GameData: {cnt['gamedata']} 个\n"
@@ -2854,14 +2604,15 @@ class PersonConfigEditorFrame(ttk.Frame):
             )
             if cnt.get("face_arcs"):
                 msg += f"\n• 补齐头像包 (Face*.arc): {cnt['face_arcs']} 个"
-            warns = cnt.get("warnings") or []
-            if warns:
-                msg += "\n\n⚠ 注意：\n" + "\n".join(f"• {w}" for w in warns[:6])
-                messagebox.showwarning("导出完成（含素材提示）", msg, parent=self)
-            else:
-                messagebox.showinfo("导出完成", msg, parent=self)
-        except Exception as exc:
-            messagebox.showerror("导出 romfs 失败", str(exc), parent=self)
+            return msg
+
+        self._run_export_romfs(
+            dialog_title="选择导出 romfs/ 输出目录",
+            append_romfs=False,
+            ok_title="导出完成",
+            err_title="导出 romfs 失败",
+            format_msg=_fmt,
+        )
 
     def _merge_other_mod(self) -> None:
         if not self.session:

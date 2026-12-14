@@ -10,7 +10,6 @@ from typing import Any
 import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
-from map_config_ui import ItemPickerDialog
 from mod_ui_theme import (
     ModernTabs,
     ScrollablePanel,
@@ -20,203 +19,20 @@ from mod_ui_theme import (
     build_fonts,
     style_text_widget,
 )
+from mod_ui_widgets import (
+    BaseModEditorFrame,
+    ItemPickerDialog,
+    SkillPickerDialog,
+    TreeThumbHydrator,
+    format_code_combo as _format_code_combo,
+    parse_code_combo as _parse_code_combo,
+    render_icon_preview,
+)
 
 _DERIVED_ITEM_RE = re.compile(r"(＋[０-９0-9]+|_チュートリアル|_SC\d+|_SCXX|_P\d+$)")
 
 
-_INTERNAL_PICKER_SKILL_RE = re.compile(r"(^SID_\[e\]|^SID_>|^SID_SC\d+|_SC\d+|^SID_テスト)")
-
-
-class SkillPickerDialog(tk.Toplevel):
-    """Searchable modal picker for SID_* skills with Chinese names & effect details."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        title: str,
-        skills: list[tuple[str, str, str]],
-        palette: dict[str, str],
-        *,
-        initial_value: str | None = None,
-    ):
-        super().__init__(parent)
-        self.title(title)
-        self.geometry("940x640")
-        self.minsize(720, 480)
-        self.configure(bg=palette["bg"])
-        self.transient(parent)
-        self.grab_set()
-        self.result: str | None = None
-        self._skills = skills
-        valid_sids = {sid for sid, _zh, _sm in skills}
-        self._target_sid: str | None = None
-        if initial_value:
-            for tok in re.split(r"[,，&]+", initial_value):
-                t = tok.strip()
-                if t in valid_sids:
-                    self._target_sid = t
-                    break
-        self._initial_locate = self._target_sid is not None
-        self._locate_after_id: str | None = None
-
-        init_hide_internal = True
-        if self._target_sid:
-            tgt_entry = next((s for s in skills if s[0] == self._target_sid), None)
-            if tgt_entry and self._is_internal_or_empty(*tgt_entry):
-                init_hide_internal = False
-
-        top = ttk.Frame(self, style="Card.TFrame", padding=12)
-        top.pack(fill="x")
-        r1 = ttk.Frame(top, style="Card.TFrame")
-        r1.pack(fill="x")
-        ttk.Label(r1, text="搜索特技名称 / 效果 / 编号:", style="Card.TLabel").pack(side="left")
-        self._q = tk.StringVar()
-        self._q.trace_add("write", lambda *_a: self._refresh())
-        ent = ttk.Entry(r1, textvariable=self._q)
-        ent.pack(side="left", fill="x", expand=True, padx=(8, 10))
-        ent.focus_set()
-        self._count_lbl = ttk.Label(r1, text="", style="Muted.TLabel")
-        self._count_lbl.pack(side="right")
-
-        r2 = ttk.Frame(top, style="Card.TFrame")
-        r2.pack(fill="x", pady=(6, 0))
-        self._hide_internal = tk.BooleanVar(value=init_hide_internal)
-        ttk.Checkbutton(
-            r2,
-            text="隐藏内部演出([e])/无效果说明标记",
-            variable=self._hide_internal,
-            command=self._refresh,
-        ).pack(side="left")
-
-        wrap = ScrolledTreeview(self, columns=("summary", "sid"), show="tree headings", selectmode="browse")
-        wrap.pack(fill="both", expand=True, padx=12, pady=(8, 4))
-        self.tree = wrap.tree
-        self.tree.heading("#0", text="特技名称", anchor="w")
-        self.tree.heading("summary", text="效果与数值说明", anchor="w")
-        self.tree.heading("sid", text="内部编号", anchor="w")
-        self.tree.column("#0", width=190, minwidth=120)
-        self.tree.column("summary", width=450, minwidth=180)
-        self.tree.column("sid", width=230, minwidth=140)
-        self.tree.bind("<Double-1>", lambda _e: self._accept())
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-
-        detail_box = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
-        detail_box.pack(fill="x", padx=12, pady=(0, 4))
-        self._detail_lbl = ttk.Label(
-            detail_box,
-            text="请在上方列表中选择一个特技以查看完整效果说明",
-            style="Muted.TLabel",
-            wraplength=880,
-            justify="left",
-        )
-        self._detail_lbl.pack(anchor="w")
-
-        btns = ttk.Frame(self, style="Card.TFrame", padding=12)
-        btns.pack(fill="x")
-        ttk.Button(btns, text="清空", command=self._clear).pack(side="left")
-        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="确定", style="Accent.TButton", command=self._accept).pack(side="right")
-
-        self._skill_by_sid = {sid: (zh, summary) for sid, zh, summary in skills}
-        self._refresh()
-
-    @staticmethod
-    def _is_internal_or_empty(sid: str, zh: str, summary: str) -> bool:
-        if _INTERNAL_PICKER_SKILL_RE.search(sid):
-            return True
-        return not summary or summary == "武器/特技内部条件标记"
-
-    def _on_select(self, _e: tk.Event) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        sid = sel[0]
-        zh, summary = self._skill_by_sid.get(sid, (sid, ""))
-        self._detail_lbl.configure(text=f"{zh} ({sid})：{summary or '无额外效果说明'}")
-
-    def _cancel_pending_locate(self) -> None:
-        if self._locate_after_id is not None:
-            try:
-                self.after_cancel(self._locate_after_id)
-            except tk.TclError:
-                pass
-            self._locate_after_id = None
-
-    def destroy(self) -> None:
-        self._cancel_pending_locate()
-        super().destroy()
-
-    def _scroll_to_sid(self, sid: str) -> None:
-        self._locate_after_id = None
-        try:
-            if self.winfo_exists() and self.tree.winfo_exists() and self.tree.exists(sid):
-                self.tree.selection_set(sid)
-                self.tree.focus(sid)
-                self.tree.see(sid)
-                self._on_select(tk.Event())
-        except tk.TclError:
-            pass
-
-    def _refresh(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        q = self._q.get().strip().lower()
-        hide_int = bool(self._hide_internal.get())
-        filtered: list[tuple[str, str, str]] = []
-        for sid, zh, summary in self._skills:
-            if hide_int and self._is_internal_or_empty(sid, zh, summary):
-                continue
-            if q and q not in sid.lower() and q not in zh.lower() and q not in summary.lower():
-                continue
-            filtered.append((sid, zh, summary))
-
-        # Prioritize entries that have real CJK names and rich effect descriptions
-        filtered.sort(
-            key=lambda item: (
-                1 if self._is_internal_or_empty(*item) else 0,
-                0 if ic._has_cjk(item[1]) else 1,
-            )
-        )
-
-        target_pos: int | None = None
-        if self._target_sid:
-            target_pos = next((i for i, item in enumerate(filtered) if item[0] == self._target_sid), None)
-
-        matched = len(filtered)
-        limit = max(500, target_pos + 80) if (self._initial_locate and target_pos is not None) else 500
-        for sid, zh, summary in filtered[:limit]:
-            self.tree.insert("", "end", iid=sid, text=zh, values=(summary, sid))
-        suffix = f"（仅显示前 {limit} 条）" if matched > limit else ""
-        self._count_lbl.configure(text=f"{matched} 项{suffix}")
-
-        if self._initial_locate and self._target_sid and self.tree.exists(self._target_sid):
-            self._initial_locate = False
-            self._scroll_to_sid(self._target_sid)
-            self._cancel_pending_locate()
-            self._locate_after_id = self.after(30, lambda sid=self._target_sid: self._scroll_to_sid(sid))
-
-    def _clear(self) -> None:
-        self.result = ""
-        self.destroy()
-
-    def _accept(self) -> None:
-        sel = self.tree.selection()
-        if not sel:
-            return
-        self.result = sel[0]
-        self.destroy()
-
-
-def _parse_code_combo(val: str) -> int:
-    head = val.strip().split(" - ", 1)[0].strip()
-    return int(head, 0)
-
-
-def _format_code_combo(code: int, mapping: dict[int, str]) -> str:
-    label = mapping.get(code)
-    return f"{code} - {label}" if label else str(code)
-
-
-class ItemConfigEditorFrame(ttk.Frame):
+class ItemConfigEditorFrame(BaseModEditorFrame):
     """Full Item.bin browser and editor embedded inside ModViewerApp."""
 
     def __init__(
@@ -230,12 +46,14 @@ class ItemConfigEditorFrame(ttk.Frame):
         romfs_dir: Path | None = None,
         on_romfs_change=None,
     ):
-        super().__init__(master)
-        self.p = palette
-        self._set_status = status_cb
+        super().__init__(
+            master,
+            palette,
+            status_cb,
+            on_session_saved=on_session_saved,
+            on_romfs_change=on_romfs_change,
+        )
         self._on_open_skill = on_open_skill
-        self._on_session_saved = on_session_saved
-        self._on_romfs_change = on_romfs_change
         self.session: ic.ItemConfigSession | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
@@ -250,24 +68,23 @@ class ItemConfigEditorFrame(ttk.Frame):
         self._syncing_flags = False
         self._suppress_icon_trace = False
         self._rendered_rev: int = -1
-        self._item_thumb_after_id: str | None = None
-        self._item_thumb_queue: list[tuple[str, str, str, str, int, int, int, int]] = []
-        self._item_thumb_refs: dict[str, tk.PhotoImage] = {}
+        self._thumb_hydrator = self._register_hydrator(
+            TreeThumbHydrator(
+                self,
+                lambda: self.item_tree,
+                lambda e: self._load_item_tree_thumb(e[2], e[3], e[4], e[5], e[6], e[7]),
+                is_active=lambda: self.session is not None,
+                batch_size=32,
+                delay_ms=14,
+            )
+        )
+        self._item_thumb_refs = self._thumb_hydrator.refs
         self._item_icon_photo: tk.PhotoImage | None = None
         self._item_icon_combo: ttk.Combobox | None = None
         self._raw_cache: list[tuple[str, str, str, str, bool]] = []
         self._raw_q = tk.StringVar()
         self._raw_q.trace_add("write", lambda *_a: self._filter_raw_fields())
         self._build_ui()
-
-    def destroy(self) -> None:
-        if self._item_thumb_after_id is not None:
-            try:
-                self.after_cancel(self._item_thumb_after_id)
-            except tk.TclError:
-                pass
-            self._item_thumb_after_id = None
-        super().destroy()
 
     def set_romfs_dir(self, romfs_dir: Path | None, *, notify_parent: bool = True) -> None:
         norm = ga.resolve_romfs_root(romfs_dir)
@@ -291,16 +108,9 @@ class ItemConfigEditorFrame(ttk.Frame):
 
     def apply_theme(self, palette: dict[str, str]) -> None:
         self.p = palette
-        if hasattr(self, "_item_icon_canvas"):
-            try:
-                self._item_icon_canvas.configure(
-                    bg=self.p.get("canvas_bg", self.p["card"]),
-                    highlightbackground=self.p["border"],
-                )
-            except tk.TclError:
-                pass
-            if self._cur_item_idx is not None:
-                self._render_item_icon_preview()
+        self._restyle_canvases(getattr(self, "_item_icon_canvas", None))
+        if hasattr(self, "_item_icon_canvas") and self._cur_item_idx is not None:
+            self._render_item_icon_preview()
 
     def set_session(self, session: ic.ItemConfigSession) -> None:
         self.session = session
@@ -413,13 +223,7 @@ class ItemConfigEditorFrame(ttk.Frame):
         self._items_pane.pack(fill="both", expand=True)
 
         # Bottom export bar
-        exp = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
-        exp.pack(fill="x", pady=(8, 0))
-        self.dirty_lbl = ttk.Label(exp, text="未改动", style="Muted.TLabel")
-        self.dirty_lbl.pack(side="left")
-        ttk.Button(exp, text="导出 romfs/ Mod…", style="Accent.TButton", command=self._export_romfs).pack(side="right")
-        ttk.Button(exp, text="保存补丁工程…", command=self._export_project).pack(side="right", padx=(0, 8))
-        ttk.Button(exp, text="保存回当前 Mod 目录…", command=self._save_to_mod).pack(side="right", padx=(0, 8))
+        self._build_export_bar()
 
     def _on_subview_change(self) -> None:
         for pane in (self._items_pane, self._shops_pane, self._lottery_pane, self._meta_pane):
@@ -1216,25 +1020,13 @@ class ItemConfigEditorFrame(ttk.Frame):
 
     # ------------------------------------------------------------------ Game Icon Previews
     def _pick_romfs_dir(self) -> None:
-        picked = filedialog.askdirectory(
-            title="选择游戏完整 RomFS 目录（含 Layout/Textures/Icon_Item.arc.zst 等）",
-            parent=self,
-        )
-        if not picked:
-            return
-        self.set_romfs_dir(Path(picked))
-        self._set_status(f"已设置素材 RomFS: {picked}")
+        self._pick_romfs_dir_dialog("选择游戏完整 RomFS 目录（含 Layout/Textures/Icon_Item.arc.zst 等）")
 
     def _refresh_item_icon_combo_values(self) -> None:
         if self._item_icon_combo is None:
             return
         names = self.asset_resolver.list_arc_texture_names(ga.ICON_ITEM_ARC_REL)
         self._item_icon_combo.configure(values=names)
-
-    def _draw_icon_checkerboard(self, canvas: tk.Canvas, w: int = 48, h: int = 48, cell: int = 8) -> None:
-        canvas.delete("all")
-        bg = self.p.get("raised", self.p.get("canvas_bg", self.p["card"]))
-        canvas.create_rectangle(0, 0, w, h, fill=bg, outline="")
 
     def _on_item_icon_field_changed(self) -> None:
         if self._suppress_icon_trace or self._cur_item_idx is None:
@@ -1265,48 +1057,20 @@ class ItemConfigEditorFrame(ttk.Frame):
         cat = _safe_int(self._var("カテゴリ").get(), _row_int("カテゴリ", 0))
         rarity = _safe_int(self._var("レア度").get(), _row_int("レア度", 0))
 
-        self._draw_icon_checkerboard(self._item_icon_canvas, 48, 48)
         res = self.asset_resolver.load_item_icon(
             row.key, icon_name=icon_name, kind=kind, use=use, category=cat, rarity=rarity
         )
-        if res is not None and res.pil_image is not None:
-            photo = ga.pil_to_tk_photo(res.pil_image, 42, 42)
-            self._item_icon_photo = photo
-            self._item_icon_canvas.create_image(24, 24, image=photo, anchor="center")
-            if res.match_mode == "explicit_fallback":
-                self._item_icon_meta_lbl.configure(
-                    text=f"⚠ 指定图标「{res.missing_explicit}」不存在，当前显示默认图标: {res.note} ({res.width}×{res.height})",
-                    foreground=self.p["modified"],
-                )
-            else:
-                src_tag = "显式指定" if res.match_mode == "explicit" else "按分类自动映射"
-                self._item_icon_meta_lbl.configure(
-                    text=f"游戏内图标: {res.note} ({res.width}×{res.height} · {src_tag} · {res.source_label})",
-                    foreground=self.p["muted"],
-                )
-        else:
-            self._item_icon_photo = None
-            self._item_icon_canvas.create_text(24, 24, text="—", fill=self.p["faint"])
-            if not ga.can_decode_bntx():
-                self._item_icon_meta_lbl.configure(
-                    text=f"游戏内图标: 缺少解码库 ({', '.join(ga.missing_decode_deps())})",
-                    foreground=self.p["muted"],
-                )
-            elif not self.asset_resolver.list_arc_texture_names(ga.ICON_ITEM_ARC_REL):
-                self._item_icon_meta_lbl.configure(
-                    text="游戏内图标: 未找到 Icon_Item.arc.zst（可点右侧「指定 RomFS…」）",
-                    foreground=self.p["muted"],
-                )
-            elif icon_name:
-                self._item_icon_meta_lbl.configure(
-                    text=f"⚠ 指定图标「{icon_name}」不存在且无默认回退图标",
-                    foreground=self.p["danger"],
-                )
-            else:
-                self._item_icon_meta_lbl.configure(
-                    text=f"游戏内图标: 无匹配贴图 ({row.key})",
-                    foreground=self.p["muted"],
-                )
+        self._item_icon_photo = render_icon_preview(
+            self._item_icon_canvas,
+            self._item_icon_meta_lbl,
+            self.p,
+            res,
+            arc_available=bool(self.asset_resolver.list_arc_texture_names(ga.ICON_ITEM_ARC_REL)),
+            arc_filename="Icon_Item.arc.zst",
+            explicit_name=icon_name,
+            row_key=row.key,
+            auto_tag="按分类自动映射",
+        )
 
     def _load_item_tree_thumb(
         self, iid_key: str, icon_name: str, kind: int, use: int, cat: int, rarity: int
@@ -1316,42 +1080,16 @@ class ItemConfigEditorFrame(ttk.Frame):
         )
         if not tex:
             return None
-        if tex in self._item_thumb_refs:
-            return self._item_thumb_refs[tex]
-        img = self.asset_resolver.load_item_icon_tk(
-            iid_key, icon_name=icon_name, kind=kind, use=use, category=cat, rarity=rarity, size=20
+        return self._thumb_hydrator.get_or_load(
+            tex,
+            lambda: self.asset_resolver.load_item_icon_tk(
+                iid_key, icon_name=icon_name, kind=kind, use=use, category=cat, rarity=rarity, size=20
+            ),
         )
-        if img is not None:
-            self._item_thumb_refs[tex] = img
-        return img
-
-    def _hydrate_item_thumbs_step(self) -> None:
-        self._item_thumb_after_id = None
-        if not self.session or not self._item_thumb_queue:
-            return
-        batch = self._item_thumb_queue[:32]
-        del self._item_thumb_queue[:32]
-        for tree_iid, disp_name, iid_key, icon_name, kind, use, cat, rarity in batch:
-            if not self.item_tree.exists(tree_iid):
-                continue
-            thumb = self._load_item_tree_thumb(iid_key, icon_name, kind, use, cat, rarity)
-            if thumb is not None:
-                try:
-                    self.item_tree.item(tree_iid, image=thumb, text=f" {disp_name}")
-                except tk.TclError:
-                    pass
-        if self._item_thumb_queue:
-            self._item_thumb_after_id = self.after(14, self._hydrate_item_thumbs_step)
 
     # ------------------------------------------------------------------ Items Refresh & Actions
     def _refresh_item_list(self, keep_iid: str | None = None) -> None:
-        if self._item_thumb_after_id is not None:
-            try:
-                self.after_cancel(self._item_thumb_after_id)
-            except tk.TclError:
-                pass
-            self._item_thumb_after_id = None
-        self._item_thumb_queue.clear()
+        self._thumb_hydrator.cancel()
         self.item_tree.delete(*self.item_tree.get_children())
         if not self.session:
             return
@@ -1432,8 +1170,7 @@ class ItemConfigEditorFrame(ttk.Frame):
             self.item_tree.selection_set(keep_iid)
             self.item_tree.see(keep_iid)
         if pending_thumbs:
-            self._item_thumb_queue = pending_thumbs
-            self._item_thumb_after_id = self.after(14, self._hydrate_item_thumbs_step)
+            self._thumb_hydrator.enqueue(pending_thumbs)
 
     def _on_item_select(self, _e=None) -> None:
         sel = self.item_tree.selection()
@@ -2236,69 +1973,37 @@ class ItemConfigEditorFrame(ttk.Frame):
         self.dirty_lbl.configure(text=f"{status} · 相对原版 Item.bin 共有 {diff_tables} 张表有差异")
 
     def _save_to_mod(self) -> None:
-        if not self.session:
-            return
-        if self.session.mod_data_root is None:
-            messagebox.showinfo("提示", "当前未加载 Mod 目录，请使用「导出 romfs/ Mod…」。")
-            return
-        target = self.session.mod_data_root
-        g0_note = "\n（将同步更新 Item.bin.plan、resources.bin 与 resource-manifest.json，并自动生成 .bak 备份）" if self.session.is_g0_mod() else "\n（将自动生成 .bak 备份）"
-        if not messagebox.askyesno("确认保存回 Mod 目录", f"将保存修改到：\n{target}{g0_note}"):
-            return
-        try:
-            res = self.session.save_to_mod_dir()
-        except Exception as exc:
-            messagebox.showerror("保存失败", str(exc))
-            return
-        self._refresh_item_list(keep_iid=f"I:{self._cur_item_idx}" if self._cur_item_idx is not None else None)
-        self._update_dirty_lbl()
-        if self._on_session_saved:
-            self._on_session_saved()
-        self._set_status(f"已保存到 {target}")
-        messagebox.showinfo(
-            "保存成功",
-            "已保存文件：\n" + "\n".join(res["files"]) + (
+        def _after_save(_res: dict[str, Any]) -> None:
+            self._refresh_item_list(keep_iid=f"I:{self._cur_item_idx}" if self._cur_item_idx is not None else None)
+            self._update_dirty_lbl()
+            if self._on_session_saved:
+                self._on_session_saved()
+
+        self._run_save_to_mod(
+            require_mod_root=True,
+            confirm_note_fn=lambda: (
+                "\n（将同步更新 Item.bin.plan、resources.bin 与 resource-manifest.json，并自动生成 .bak 备份）"
+                if self.session.is_g0_mod()
+                else "\n（将自动生成 .bak 备份）"
+            ),
+            on_saved=_after_save,
+            status_msg_fn=lambda _res: f"已保存到 {self.session.mod_data_root}",
+            format_msg=lambda res: "已保存文件：\n" + "\n".join(res["files"]) + (
                 "\n已同步更新 G0 .plan 与 SHA256 校验。" if res.get("g0_synced") else ""
             ),
         )
 
     def _export_project(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择补丁工程保存目录")
-        if not dest:
-            return
-        try:
-            manifest = self.session.export_project(Path(dest))
-        except Exception as exc:
-            self._set_status(f"导出补丁工程失败：{exc}")
-            messagebox.showerror("导出补丁工程失败", str(exc), parent=self)
-            return
-        self._set_status(f"已导出补丁工程 -> {dest}")
-        messagebox.showinfo(
-            "导出成功",
-            f"已生成补丁工程：\nGameData 补丁：{manifest['gamedata_patches']}\nMsg 补丁：{manifest['msg_patches']}",
-            parent=self,
+        self._run_export_project(
+            format_msg=lambda manifest, _dest: (
+                f"已生成补丁工程：\nGameData 补丁：{manifest['gamedata_patches']}\nMsg 补丁：{manifest['msg_patches']}"
+            ),
         )
 
     def _export_romfs(self) -> None:
-        if not self.session:
-            return
-        dest = filedialog.askdirectory(title="选择导出 romfs/ Mod 目录")
-        if not dest:
-            return
-        out_dir = Path(dest)
-        if out_dir.name != "romfs":
-            out_dir = out_dir / "romfs"
-        try:
-            counts = self.session.export_romfs(out_dir, include_base_mod=False)
-        except Exception as exc:
-            self._set_status(f"导出 romfs Mod 失败：{exc}")
-            messagebox.showerror("导出 romfs Mod 失败", str(exc), parent=self)
-            return
-        self._set_status(f"已导出 romfs Mod -> {out_dir}")
-        messagebox.showinfo(
-            "导出成功",
-            f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\nMsg：{counts['msg']} 个",
-            parent=self,
+        self._run_export_romfs(
+            export_kwargs={"include_base_mod": False},
+            format_msg=lambda counts, out_dir: (
+                f"已导出到：{out_dir}\nGameData：{counts['gamedata']} 个\nMsg：{counts['msg']} 个"
+            ),
         )
