@@ -57,14 +57,25 @@
 
 ---
 
-### 阶段 3：拆分巨型文件与表单数据驱动（⬜ 待开始，按需推进）
+### 阶段 3：拆分巨型文件与表单数据驱动（✅ 已完成）
 
-- [ ] **3.1 拆分 `item_config.py`（3,600 行）**
-  - 将 `Skill.bin` / 攻击范围 / 神像加护的写入与会话逻辑迁回 `skill_config.py`，让 `SkillConfigEditorFrame` 不再寄生在 `ItemConfigSession` 上。
-- [ ] **3.2 拆分 `person_config.py`（3,964 行）**
-  - 将 `Face*.arc` / Spine 2D 立绘打包与素材校验逻辑（如 `_build_forked_face_arc_writes` 等）拆至独立资产打包模块。
-- [ ] **3.3 轻量数据驱动表单（FieldSpec）**
-  - 针对 150–260 行的重复表单页签（基础属性表、成长表、通用原始字段页）引入轻量字段描述表，减少手工控件创建与读写绑定样板。
+- [x] **3.1 拆分 `item_config.py`（3,406 → 2,510 行）**
+  - 将 `SKILL_RANGE_ZH`、`_BUILTIN_SKILL_ZH`、`CREST_CONDITION_MAP`、`_ARG_TAG_RE`、`_decode_arg_text`、`_has_cjk`、`format_help_preview`、`coerce_field_value` 及 `SkillSessionMixin`（含 `Skill.bin` / 攻击范围 / 神像加护的读写、克隆、引用检索、删除阻塞检查等全部特技会话逻辑）迁回 `skill_config.py`（`+906` 行，共 1,893 行）。
+  - `ItemConfigSession` 改为继承 `skc.SkillSessionMixin`，并在 `item_config.py` 保留上述常量与辅助函数重导出以兼容现有调用与测试；`item_config.py` 变动 `+9 / -905`（净减 896 行）。
+- [x] **3.2 拆分 `person_config.py`（3,719 → 3,284 行）**
+  - 新增 `person_assets.py`（425 行），拆出 `FACE_ARC_RELS`、`SharedSpinePortraitError`、`_collect_unique_romfs_roots` 与 `PersonPortraitAssetMixin`（覆盖 `Face*.arc` 检索/回退/派生打包以及 Spine 2D 立绘校验、共享前缀拦截与导入流程）。
+  - `PersonConfigSession` 改为继承 `PersonPortraitAssetMixin` 并保留 `SharedSpinePortraitError` 重导出；`person_config.py` 变动 `+2 / -437`（净减 435 行）。
+- [x] **3.3 轻量声明式 UI 表单与原始字段助手**
+  - 在 `mod_ui_widgets.py` 新增 `build_entry_grid`、`build_ref_and_raw_tab`、`filter_raw_fields_tree`（`+112 / -1`，共 1,060 行）。
+  - 迁移 `item_config_ui.py`（`+16 / -81`，净减 65 行）、`skill_config_ui.py`（`+29 / -79`，净减 50 行）与 `person_config_ui.py`（`+2 / -14`，净减 12 行），3 个 UI 面板合计净减 127 行。
+
+**阶段 3 验证记录（2026-12-15）：**
+- 语法编译与依赖检查：全部 14 个核心 Mod 模块 `py_compile` 通过；AST 跨 UI 导入检查保持 `0` 交叉导入；`build_flag_names.py --check-labels` 通过。
+- 后端拆分端到端实测：
+  - `ItemConfigSession` / `SkillSessionMixin` 全部重导出恒等校验、`describe_skill`、`skill_row_status`、`find_skill_references`、`clone_skill_row` → `update_skill_row` → `export_project` / `export_romfs` → `delete_added_skill_row` → `revert_skill_row` 全部通过。
+  - `PersonConfigSession` / `PersonPortraitAssetMixin` 的 `set_romfs_root`、`resolve_face_arc_fallback_fid`、`find_persons_using_face_prefix`、`detect_spine_dir_face_id`、共享前缀触发 `SharedSpinePortraitError`、新立绘导入及 `export_project`（生成补丁与 zstd 压缩 Spine 素材）全部通过。
+- 真实 Tk GUI 冒烟：`ModViewerApp` 依次切换全部 5 个模式，实测 `item_edit`（80→2）、`skill_edit`（157→2，含延迟加载页签）、`person_edit`（143→1）原始字段过滤与清空恢复、`light`/`slate` 主题切换与 `destroy()` 清理均通过。
+- 已有回归套件：`test_job_ref_phase0.py`、路径保护与目录校验用例、`test_pid_fnv1_hash_and_serial_slots`、`test_picker_close_cancels_pending_locate_callback` **20/20 运行通过（1 skipped，因本地无 `myMod`）**。
 
 ---
 

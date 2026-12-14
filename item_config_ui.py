@@ -24,6 +24,9 @@ from mod_ui_widgets import (
     ItemPickerDialog,
     SkillPickerDialog,
     TreeThumbHydrator,
+    build_entry_grid,
+    build_ref_and_raw_tab,
+    filter_raw_fields_tree,
     format_code_combo as _format_code_combo,
     parse_code_combo as _parse_code_combo,
     render_icon_preview,
@@ -447,16 +450,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
         ttk.Separator(combat_in, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(combat_in, text="核心战斗数值", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
-        core_g = ttk.Frame(combat_in, style="Card.TFrame")
-        core_g.pack(fill="x")
-        for idx, (fname, lbl, _ft) in enumerate(ic.CORE_WEAPON_FIELDS):
-            r, c = divmod(idx, 3)
-            ttk.Label(core_g, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=4)
-            ttk.Entry(core_g, textvariable=self._var(fname), width=7).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=4
-            )
-        for col_i in (1, 3, 5):
-            core_g.columnconfigure(col_i, weight=1)
+        build_entry_grid(combat_in, ic.CORE_WEAPON_FIELDS, self._var, cols=3, entry_width=7, pad_x=(4, 10), pady=4)
 
         # Card 3: 装备补正与熟练度
         c_bonus = SectionCard(body, "装备补正与熟练度", subtitle="持有能力补正 (s16) & 武器魔法熟练度 (u8)")
@@ -464,29 +458,13 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         bonus_in = c_bonus.content
 
         ttk.Label(bonus_in, text="装备 / 持有能力补正 (s16)", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
-        bon_g = ttk.Frame(bonus_in, style="Card.TFrame")
-        bon_g.pack(fill="x", pady=(0, 8))
-        for idx, (fname, lbl) in enumerate(ic.EQUIP_BONUS_FIELDS):
-            r, c = divmod(idx, 3)
-            ttk.Label(bon_g, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=4)
-            ttk.Entry(bon_g, textvariable=self._var(fname), width=7).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=4
-            )
-        for col_i in (1, 3, 5):
-            bon_g.columnconfigure(col_i, weight=1)
+        build_entry_grid(
+            bonus_in, ic.EQUIP_BONUS_FIELDS, self._var, cols=3, entry_width=7, pad_x=(4, 10), pady=4, pack_pady=(0, 8)
+        )
 
         ttk.Separator(bonus_in, orient="horizontal").pack(fill="x", pady=8)
         ttk.Label(bonus_in, text="所需武器 / 魔法熟练度 (u8)", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
-        prof_g = ttk.Frame(bonus_in, style="Card.TFrame")
-        prof_g.pack(fill="x")
-        for idx, (fname, lbl) in enumerate(ic.PROF_FIELDS):
-            r, c = divmod(idx, 4)
-            ttk.Label(prof_g, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=4)
-            ttk.Entry(prof_g, textvariable=self._var(fname), width=6).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 8), pady=4
-            )
-        for col_i in (1, 3, 5, 7):
-            prof_g.columnconfigure(col_i, weight=1)
+        build_entry_grid(bonus_in, ic.PROF_FIELDS, self._var, cols=4, entry_width=6, pad_x=(4, 8), pady=4)
 
         # Card 4: 特技 / 锻造 / 标志位 / 资源
         c_skill = SectionCard(body, "特技、锻造、标志位与资源", subtitle="战技 / 修理炼成 / 32位标志 / 特效")
@@ -761,48 +739,14 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         sb.grid(row=0, column=1, sticky="ns")
 
     def _build_item_raw_tab(self) -> None:
-        tab = ttk.Frame(self.i_nb, style="TFrame", padding=8)
-        self.i_nb.add(tab, text="全部字段 & 关联引用")
-
-        pw = ttk.PanedWindow(tab, orient="vertical")
-        pw.pack(fill="both", expand=True)
-
-        ref_card = SectionCard(pw, "跨表关联引用", subtitle="商店 / 抽奖池 / 炼成 / 修理 / 转换")
-        pw.add(ref_card, weight=1)
-        ref_in = ref_card.content
-        ref_in.columnconfigure(0, weight=1)
-        ref_in.rowconfigure(0, weight=1)
-        fonts = build_fonts()
-        self.ref_text = tk.Text(ref_in, height=5, width=20, wrap="word")
-        style_text_widget(self.ref_text, self.p, fonts.small)
-        rsb = ttk.Scrollbar(ref_in, orient="vertical", command=self.ref_text.yview)
-        self.ref_text.configure(yscrollcommand=rsb.set)
-        self.ref_text.grid(row=0, column=0, sticky="nsew")
-        rsb.grid(row=0, column=1, sticky="ns")
-
-        fld_card = SectionCard(pw, "全部原始字段", subtitle="支持按字段名或数值过滤")
-        pw.add(fld_card, weight=3)
-        fld_in = fld_card.content
-
-        fbar = ttk.Frame(fld_in, style="Card.TFrame")
-        fbar.pack(fill="x", pady=(0, 6))
-        ttk.Label(fbar, text="过滤字段:", style="Muted.TLabel").pack(side="left")
-        ttk.Entry(fbar, textvariable=self._raw_q).pack(side="left", fill="x", expand=True, padx=(6, 0))
-
-        raw_wrap = ScrolledTreeview(
-            fld_in, columns=("ftype", "vanilla", "current"), show="tree headings", selectmode="browse"
+        self.ref_text, self.raw_field_tree = build_ref_and_raw_tab(
+            self.i_nb,
+            "全部字段 & 关联引用",
+            self.p,
+            self._raw_q,
+            ref_subtitle="商店 / 抽奖池 / 炼成 / 修理 / 转换",
+            raw_title="全部原始字段",
         )
-        raw_wrap.pack(fill="both", expand=True)
-        self.raw_field_tree = raw_wrap.tree
-        self.raw_field_tree.heading("#0", text="字段名", anchor="w")
-        self.raw_field_tree.heading("ftype", text="类型", anchor="w")
-        self.raw_field_tree.heading("vanilla", text="原版值", anchor="w")
-        self.raw_field_tree.heading("current", text="当前值", anchor="w")
-        self.raw_field_tree.column("#0", width=180, minwidth=120)
-        self.raw_field_tree.column("ftype", width=78, minwidth=60, stretch=False)
-        self.raw_field_tree.column("vanilla", width=220, minwidth=120)
-        self.raw_field_tree.column("current", width=240, minwidth=140)
-        self.raw_field_tree.tag_configure("changed", foreground=self.p["modified"])
 
     # ------------------------------------------------------------------ Shops Pane
     def _build_shops_pane(self) -> None:
@@ -1260,16 +1204,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._filter_raw_fields()
 
     def _filter_raw_fields(self) -> None:
-        self.raw_field_tree.delete(*self.raw_field_tree.get_children())
-        q = self._raw_q.get().strip().lower()
-        for flabel, ftype, vv, cv, changed in self._raw_cache:
-            if q and q not in flabel.lower() and q not in vv.lower() and q not in cv.lower():
-                continue
-            self.raw_field_tree.insert(
-                "", "end", text=flabel,
-                values=(ftype, vv, cv),
-                tags=("changed",) if changed else (),
-            )
+        filter_raw_fields_tree(self.raw_field_tree, self._raw_q, self._raw_cache)
 
     def _refresh_item_skill_and_ref_labels(self) -> None:
         if not self.session:

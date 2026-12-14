@@ -24,6 +24,9 @@ from mod_ui_widgets import (
     ItemPickerDialog,
     SkillPickerDialog,
     TreeThumbHydrator,
+    build_entry_grid,
+    build_ref_and_raw_tab,
+    filter_raw_fields_tree,
     format_code_combo as _format_code_combo,
     parse_code_combo as _parse_code_combo,
     render_icon_preview,
@@ -532,8 +535,6 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         eg0.columnconfigure(3, weight=1)
         eg0.columnconfigure(5, weight=1)
 
-        eg = ttk.Frame(t_in, style="Card.TFrame")
-        eg.pack(fill="x")
         num_specs = [
             ("使用次数:", "回数"), ("耐久消耗:", "耐久消費"), ("HP消耗:", "HP消費"),
             ("冥炎污染:", "汚染値"), ("支援点数:", "支援値"), ("最小射程:", "内射程"),
@@ -541,14 +542,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             ("基础经验:", "基礎経験"), ("固定经验:", "固定経験"), ("持续回合:", "寿命"),
             ("变化类型:", "変化"), ("周期:", "周期"),
         ]
-        for idx, (lbl, fname) in enumerate(num_specs):
-            r, c = divmod(idx, 3)
-            ttk.Label(eg, text=lbl, style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=3)
-            ttk.Entry(eg, textvariable=self._svar(fname), width=8).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 8), pady=3
-            )
-        for col_i in (1, 3, 5):
-            eg.columnconfigure(col_i, weight=1)
+        build_entry_grid(t_in, num_specs, self._svar, cols=3, entry_width=8, pad_x=(4, 8), pady=3, label_first=True)
 
         # Card 3: 战斗数值与能力补正
         c_stats = SectionCard(body, "战斗数值与能力补正", subtitle="固定值 (s16) / 倍率 (float) / 成长补正")
@@ -678,24 +672,23 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         sg.columnconfigure(1, weight=1)
         sg.columnconfigure(4, weight=1)
 
-        exg = ttk.Frame(l_in, style="Card.TFrame")
-        exg.pack(fill="x")
-        for idx, (fname, lbl) in enumerate([
-            ("バースト閾値", "爆发:"),
-            ("素材数", "强化数:"),
-            ("素材数#2", "传授数:"),
-            ("範囲近", "近:"),
-            ("範囲遠", "远:"),
-            ("配置確率", "地形%:"),
-            ("召喚人数", "召唤:"),
-        ]):
-            r, c = divmod(idx, 3)
-            ttk.Label(exg, text=lbl, style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=3)
-            ttk.Entry(exg, textvariable=self._svar(fname), width=7).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
-            )
-        for col_i in (1, 3, 5):
-            exg.columnconfigure(col_i, weight=1)
+        build_entry_grid(
+            l_in,
+            [
+                ("バースト閾値", "爆发:"),
+                ("素材数", "强化数:"),
+                ("素材数#2", "传授数:"),
+                ("範囲近", "近:"),
+                ("範囲遠", "远:"),
+                ("配置確率", "地形%:"),
+                ("召喚人数", "召唤:"),
+            ],
+            self._svar,
+            cols=3,
+            entry_width=7,
+            pad_x=(4, 10),
+            pady=3,
+        )
 
         # Card 2: 实时关联解析预览
         c_prev = SectionCard(body, "关联特技与范围实时预览")
@@ -770,48 +763,14 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             ).pack(side="left", padx=(0, 6))
 
     def _build_skill_raw_tab(self) -> None:
-        tab = ttk.Frame(self.s_nb, style="TFrame", padding=8)
-        self.s_nb.add(tab, text="全部 157 字段 & 关联引用")
-
-        pw = ttk.PanedWindow(tab, orient="vertical")
-        pw.pack(fill="both", expand=True)
-
-        ref_card = SectionCard(pw, "跨表关联引用", subtitle="道具 / 军团 / 角色 / 特技 / 加护")
-        pw.add(ref_card, weight=1)
-        ref_in = ref_card.content
-        ref_in.columnconfigure(0, weight=1)
-        ref_in.rowconfigure(0, weight=1)
-        fonts = build_fonts()
-        self.s_ref_text = tk.Text(ref_in, height=5, width=20, wrap="word")
-        style_text_widget(self.s_ref_text, self.p, fonts.small)
-        rsb = ttk.Scrollbar(ref_in, orient="vertical", command=self.s_ref_text.yview)
-        self.s_ref_text.configure(yscrollcommand=rsb.set)
-        self.s_ref_text.grid(row=0, column=0, sticky="nsew")
-        rsb.grid(row=0, column=1, sticky="ns")
-
-        fld_card = SectionCard(pw, "全部 157 字段明细", subtitle="支持按字段名或数值过滤")
-        pw.add(fld_card, weight=3)
-        fld_in = fld_card.content
-
-        fbar = ttk.Frame(fld_in, style="Card.TFrame")
-        fbar.pack(fill="x", pady=(0, 6))
-        ttk.Label(fbar, text="过滤字段:", style="Muted.TLabel").pack(side="left")
-        ttk.Entry(fbar, textvariable=self._s_raw_q).pack(side="left", fill="x", expand=True, padx=(6, 0))
-
-        sw = ScrolledTreeview(
-            fld_in, columns=("ftype", "vanilla", "current"), show="tree headings", selectmode="browse"
+        self.s_ref_text, self.s_raw_tree = build_ref_and_raw_tab(
+            self.s_nb,
+            "全部 157 字段 & 关联引用",
+            self.p,
+            self._s_raw_q,
+            ref_subtitle="道具 / 军团 / 角色 / 特技 / 加护",
+            raw_title="全部 157 字段明细",
         )
-        sw.pack(fill="both", expand=True)
-        self.s_raw_tree = sw.tree
-        self.s_raw_tree.heading("#0", text="字段名", anchor="w")
-        self.s_raw_tree.heading("ftype", text="类型", anchor="w")
-        self.s_raw_tree.heading("vanilla", text="原版值", anchor="w")
-        self.s_raw_tree.heading("current", text="当前值", anchor="w")
-        self.s_raw_tree.column("#0", width=180, minwidth=120)
-        self.s_raw_tree.column("ftype", width=78, minwidth=60, stretch=False)
-        self.s_raw_tree.column("vanilla", width=220, minwidth=120)
-        self.s_raw_tree.column("current", width=240, minwidth=140)
-        self.s_raw_tree.tag_configure("changed", foreground=self.p["modified"])
 
     # ------------------------------------------------------------------ Ranges Pane
     def _build_ranges_pane(self) -> None:
@@ -1270,17 +1229,8 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._filter_skill_raw_fields()
 
     def _filter_skill_raw_fields(self) -> None:
-        self.s_raw_tree.delete(*self.s_raw_tree.get_children())
         self._raw_row_iids.clear()
-        q = self._s_raw_q.get().strip().lower()
-        for flabel, ftype, vv, cv, changed in self._s_raw_cache:
-            if q and q not in flabel.lower() and q not in vv.lower() and q not in cv.lower():
-                continue
-            self.s_raw_tree.insert(
-                "", "end", text=flabel,
-                values=(ftype, vv, cv),
-                tags=("changed",) if changed else (),
-            )
+        filter_raw_fields_tree(self.s_raw_tree, self._s_raw_q, self._s_raw_cache)
 
     def _refresh_skill_link_labels(self) -> None:
         if not self.session:

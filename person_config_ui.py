@@ -7,7 +7,6 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
 import game_assets as ga
-import gamedata_bin as gb
 import merge_adapters as ma
 from mod_ui_theme import (
     ModernTabs,
@@ -21,6 +20,7 @@ from mod_ui_widgets import (
     JobPickerDialog,
     SkillPickerDialog,
     TreeThumbHydrator,
+    filter_raw_fields_tree,
 )
 import person_config as pc
 
@@ -1831,19 +1831,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             )
 
     def _filter_raw_fields(self) -> None:
-        q = self._raw_q.get().strip().lower()
-        self.raw_tree.delete(*self.raw_tree.get_children())
-        for fname, ftype, val_str, hint, changed in self._raw_cache:
-            if q and q not in fname.lower() and q not in val_str.lower() and q not in hint.lower():
-                continue
-            self.raw_tree.insert(
-                "",
-                "end",
-                iid=fname,
-                text=fname,
-                values=(ftype, val_str, hint),
-                tags=("changed",) if changed else (),
-            )
+        filter_raw_fields_tree(self.raw_tree, self._raw_q, self._raw_cache, use_key_as_iid=True)
 
     def _update_dirty_lbl(self) -> None:
         if not self.session:

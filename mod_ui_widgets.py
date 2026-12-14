@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 import game_assets as ga
-from mod_ui_theme import ScrolledTreeview
+from mod_ui_theme import ScrolledTreeview, SectionCard, build_fonts, style_text_widget
 
 _DERIVED_ITEM_RE = re.compile(r"(＋[０-９0-9]+|_チュートリアル|_SC\d+|_SCXX)")
 _INTERNAL_PICKER_SKILL_RE = re.compile(r"(^SID_\[e\]|^SID_>|^SID_SC\d+|_SC\d+|^SID_テスト)")
@@ -947,3 +947,114 @@ class BaseModEditorFrame(ttk.Frame):
             return
         self._set_status(f"{status_prefix} -> {out_dir}")
         self._show_result_modal(ok_title, warn_title, format_msg(counts, out_dir), counts.get("warnings"))
+
+
+# ---------------------------------------------------------------------------
+# Lightweight declarative form & raw-fields UI helpers
+# ---------------------------------------------------------------------------
+
+def build_entry_grid(
+    parent: tk.Misc,
+    specs: list[tuple[Any, ...]] | tuple[tuple[Any, ...], ...],
+    var_fn: Callable[[str], tk.StringVar],
+    *,
+    cols: int = 3,
+    entry_width: int = 7,
+    pad_x: tuple[int, int] = (4, 10),
+    pady: int = 4,
+    pack_pady: tuple[int, int] | int = 0,
+    label_first: bool = False,
+) -> ttk.Frame:
+    """Build a responsive multi-column Label+Entry grid from `(field_name, label, ...)` specs."""
+    grid = ttk.Frame(parent, style="Card.TFrame")
+    grid.pack(fill="x", pady=pack_pady)
+    for idx, spec in enumerate(specs):
+        lbl_raw, fname = (spec[0], spec[1]) if label_first else (spec[1], spec[0])
+        lbl_txt = lbl_raw if str(lbl_raw).endswith((":", "：")) else f"{lbl_raw}:"
+        r, c = divmod(idx, cols)
+        ttk.Label(grid, text=lbl_txt, style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=pady)
+        ttk.Entry(grid, textvariable=var_fn(fname), width=entry_width).grid(
+            row=r, column=c * 2 + 1, sticky="we", padx=pad_x, pady=pady
+        )
+    for c in range(cols):
+        grid.columnconfigure(c * 2 + 1, weight=1)
+    return grid
+
+
+def build_ref_and_raw_tab(
+    notebook: Any,
+    tab_title: str,
+    palette: dict[str, str],
+    raw_q_var: tk.StringVar,
+    *,
+    ref_subtitle: str,
+    raw_title: str,
+    raw_subtitle: str = "支持按字段名或数值过滤",
+) -> tuple[tk.Text, ttk.Treeview]:
+    """Build a standard split tab with cross-reference preview text + filterable raw-fields Treeview."""
+    tab = ttk.Frame(notebook, style="TFrame", padding=8)
+    notebook.add(tab, text=tab_title)
+
+    pw = ttk.PanedWindow(tab, orient="vertical")
+    pw.pack(fill="both", expand=True)
+
+    ref_card = SectionCard(pw, "跨表关联引用", subtitle=ref_subtitle)
+    pw.add(ref_card, weight=1)
+    ref_in = ref_card.content
+    ref_in.columnconfigure(0, weight=1)
+    ref_in.rowconfigure(0, weight=1)
+    fonts = build_fonts()
+    ref_text = tk.Text(ref_in, height=5, width=20, wrap="word")
+    style_text_widget(ref_text, palette, fonts.small)
+    rsb = ttk.Scrollbar(ref_in, orient="vertical", command=ref_text.yview)
+    ref_text.configure(yscrollcommand=rsb.set)
+    ref_text.grid(row=0, column=0, sticky="nsew")
+    rsb.grid(row=0, column=1, sticky="ns")
+
+    fld_card = SectionCard(pw, raw_title, subtitle=raw_subtitle)
+    pw.add(fld_card, weight=3)
+    fld_in = fld_card.content
+
+    fbar = ttk.Frame(fld_in, style="Card.TFrame")
+    fbar.pack(fill="x", pady=(0, 6))
+    ttk.Label(fbar, text="过滤字段:", style="Muted.TLabel").pack(side="left")
+    ttk.Entry(fbar, textvariable=raw_q_var).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    raw_wrap = ScrolledTreeview(
+        fld_in, columns=("ftype", "vanilla", "current"), show="tree headings", selectmode="browse"
+    )
+    raw_wrap.pack(fill="both", expand=True)
+    raw_tree = raw_wrap.tree
+    raw_tree.heading("#0", text="字段名", anchor="w")
+    raw_tree.heading("ftype", text="类型", anchor="w")
+    raw_tree.heading("vanilla", text="原版值", anchor="w")
+    raw_tree.heading("current", text="当前值", anchor="w")
+    raw_tree.column("#0", width=180, minwidth=120)
+    raw_tree.column("ftype", width=78, minwidth=60, stretch=False)
+    raw_tree.column("vanilla", width=220, minwidth=120)
+    raw_tree.column("current", width=240, minwidth=140)
+    raw_tree.tag_configure("changed", foreground=palette["modified"])
+    return ref_text, raw_tree
+
+
+def filter_raw_fields_tree(
+    tree: ttk.Treeview,
+    query_var: tk.StringVar,
+    cache: list[tuple[str, str, str, str, bool]],
+    *,
+    use_key_as_iid: bool = False,
+) -> None:
+    """Populate a 4-column raw-fields Treeview from `(label, ftype, col2, col3, changed)` cache."""
+    tree.delete(*tree.get_children())
+    q = query_var.get().strip().lower()
+    for flabel, ftype, col2, col3, changed in cache:
+        if q and q not in flabel.lower() and q not in col2.lower() and q not in col3.lower():
+            continue
+        kw: dict[str, Any] = {
+            "text": flabel,
+            "values": (ftype, col2, col3),
+            "tags": ("changed",) if changed else (),
+        }
+        if use_key_as_iid:
+            kw["iid"] = flabel
+        tree.insert("", "end", **kw)
