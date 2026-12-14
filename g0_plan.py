@@ -31,6 +31,10 @@ def _u64(data: bytes, at: int) -> int:
     return struct.unpack_from("<Q", data, at)[0]
 
 
+class G0NativeCompatibilityError(ValueError):
+    """Raised when a G0 table plan contains edits/additions unsupported by the native DLL merger."""
+
+
 def _require(value: Any, message: str) -> None:
     if not value:
         raise ValueError(message)
@@ -75,9 +79,10 @@ def _read_table_string(data: bytes, pointer: int) -> str:
 
 
 class _MergeTable:
-    def __init__(self, data: bytes, at: int, bound: int):
+    def __init__(self, data: bytes, at: int, bound: int, relocs: set[int] | None = None):
         self.data = data
         self.metadata = at
+        self.relocs = relocs
         self.format, self.name = (
             struct.unpack_from("<I", data, at + 4)[0],
             self.string(_u64(data, at + 8)),
@@ -126,17 +131,76 @@ class _MergeTable:
                 }
                 self.rows.append(row)
                 g["rows"].append(row)
+        self.row_by_offset: dict[int, dict[str, Any]] = {r["offset"]: r for r in self.rows}
 
     def string(self, pointer: int) -> str:
         return _read_table_string(self.data, pointer)
+
+    def ref_target_id(self, at: int, pointer: int) -> str:
+        if pointer == 0:
+            if self.relocs is not None and at in self.relocs:
+                raise ValueError(
+                    f"Null ref pointer at 0x{at:x} is unexpectedly registered in relocs in table {self.name!r}"
+                )
+            return ""
+        if self.relocs is not None and at not in self.relocs:
+            raise ValueError(f"Unrelocated ref pointer at 0x{at:x} in table {self.name!r}")
+        target_off = pointer + 32
+        row = self.row_by_offset.get(target_off)
+        if row is None or not row["id"]:
+            raise ValueError(
+                f"Invalid ref target 0x{pointer:x} (not a same-table row start) in table {self.name!r}"
+            )
+        return row["id"]
+
+    def validate_refs(self) -> None:
+        if self.name == "兵種":
+            seen_ids: set[str] = set()
+            for row in self.rows:
+                rid = row["id"]
+                if not rid:
+                    raise ValueError(f"Empty row ID at index {row['index']} in table {self.name!r}")
+                if rid in seen_ids:
+                    raise ValueError(f"Duplicate row ID {rid!r} in table {self.name!r}")
+                seen_ids.add(rid)
+        ref_fields = [f for f in self.fields if f["type"] == "ref"]
+        if not ref_fields:
+            return
+        for row in self.rows:
+            base_off = row["offset"]
+            for f in ref_fields:
+                at = base_off + f["offset"]
+                self.ref_target_id(at, _u64(self.data, at))
+
+
+def _validate_tables_refs(tables: dict[str, _MergeTable]) -> None:
+    for tab in tables.values():
+        tab.validate_refs()
+
+
+def _find_conflicted_ref(
+    src: _MergeTable,
+    ours: bytes,
+    src_row: dict[str, Any],
+    ref_fields: list[dict[str, Any]],
+    conflicted_ids: set[str],
+) -> tuple[str, str] | None:
+    for f in ref_fields:
+        at = src_row["offset"] + f["offset"]
+        tgt = src.ref_target_id(at, _u64(ours, at))
+        if tgt and tgt in conflicted_ids:
+            return (f["name"], tgt)
+    return None
 
 
 def _tables(data: bytes) -> dict[str, _MergeTable]:
     result: list[_MergeTable] = []
     at = 0x20
-    bound = parse_container(data)["pointer_at"]
+    c = parse_container(data)
+    bound = c["pointer_at"]
+    relocs = {p + 32 for p in c["pointers"]}
     while (at := data.find(MARKER, at, bound)) >= 0:
-        result.append(_MergeTable(data, at, bound))
+        result.append(_MergeTable(data, at, bound, relocs=relocs))
         at += 4
     return {t.name: t for t in result}
 
@@ -153,7 +217,10 @@ def _canonical(t: _MergeTable, at: int, kind: str, size: int) -> bytes:
         return b"A" + struct.pack("<I", count) + b"".join(
             _canonical(t, begin + i * stride, elem, stride) for i in range(count)
         )
-    if kind in ("string", "data", "ref"):
+    if kind == "ref":
+        value = t.ref_target_id(at, _u64(t.data, at)).encode("utf-8")
+        return b"R" + struct.pack("<I", len(value)) + value + t.data[at + 8:at + size]
+    if kind in ("string", "data"):
         value = t.string(_u64(t.data, at)).encode("utf-8")
         return b"S" + struct.pack("<I", len(value)) + value + t.data[at + 8:at + size]
     return b"B" + struct.pack("<I", size) + t.data[at:at + size]
@@ -289,6 +356,8 @@ def _resolve_selectors(t: _MergeTable, patch: dict[str, Any]):
 def plan_table(base: bytes, ours: bytes) -> list[dict[str, Any]]:
     b = _tables(base)
     o = _tables(ours)
+    _validate_tables_refs(b)
+    _validate_tables_refs(o)
     out: list[dict[str, Any]] = []
     if b.keys() != o.keys():
         raise ValueError("Changed sheet set requires an explicit adapter")
@@ -296,12 +365,14 @@ def plan_table(base: bytes, ours: bytes) -> list[dict[str, Any]]:
         old = b[name]
         if tab.format != old.format or tab.fields != old.fields:
             raise ValueError("Requires same schema")
+        ref_fields = {f["offset"]: f["name"] for f in tab.fields if f["type"] == "ref"}
         if tab.format == 2:
             previous = {g["name"]: g for g in old.groups}
             present = {g["name"] for g in tab.groups}
             if len(previous) != len(old.groups) or len(present) != len(tab.groups) or not previous.keys() <= present:
                 raise ValueError("Group deletion/ambiguous names requires an adapter")
             groups = []
+            compat_issues: list[str] = []
             for g in tab.groups:
                 before = _group_hash(old, previous[g["name"]]) if g["name"] in previous else None
                 if before != _group_hash(tab, g):
@@ -316,12 +387,26 @@ def plan_table(base: bytes, ours: bytes) -> list[dict[str, Any]]:
                             "adds": list(range(len(g["rows"]))),
                             "edits": [],
                         }
+                    if ref_fields:
+                        d = change.get("delta")
+                        if d is None or d["adds"] or any(e["offset"] in ref_fields for e in d["edits"]):
+                            compat_issues.append(
+                                f"表「{name}」分组「{g['name']}」包含 ref 字段修改或新增行（原生 DLL G0 合并器尚未支持 ref 指针）"
+                            )
                     groups.append(change)
-            out.append({"name": name, "stride": tab.stride, "base_count": len(old.rows), "adds": [], "edits": [], "groups": groups})
+            entry: dict[str, Any] = {
+                "name": name, "stride": tab.stride, "base_count": len(old.rows),
+                "adds": [], "edits": [], "groups": groups,
+            }
+            if compat_issues:
+                entry["_native_compat_issues"] = compat_issues
+            out.append(entry)
             continue
         if len(tab.rows) < len(old.rows) or any(r["id"] != tab.rows[i]["id"] for i, r in enumerate(old.rows)):
             raise ValueError("Original row deletion/reordering requires an explicit adapter")
         adds = []
+        seen_adds: set[str] = set()
+        old_ids = {r["id"] for r in old.rows if r["id"]}
         edits = []
         select = _selectors(old)
         after_select = _selectors(tab)
@@ -332,6 +417,9 @@ def plan_table(base: bytes, ours: bytes) -> list[dict[str, Any]]:
             if row["index"] >= len(old.rows):
                 if not row["id"] or row["id"] == ">":
                     raise ValueError("Added anonymous group requires explicit grouping")
+                if row["id"] in seen_adds or row["id"] in old_ids:
+                    raise ValueError(f"Duplicate added row ID {row['id']!r} in table {name!r}")
+                seen_adds.add(row["id"])
                 adds.append(row["id"])
                 continue
             previous = old.rows[row["index"]]
@@ -346,11 +434,107 @@ def plan_table(base: bytes, ours: bytes) -> list[dict[str, Any]]:
                         "offset": f["offset"],
                         "base": before.hex(),
                     })
-        out.append({"name": name, "stride": tab.stride, "base_count": len(old.rows), "adds": adds, "edits": edits})
+        compat_issues = []
+        if ref_fields:
+            ref_edits = [f"{e['id']}.{ref_fields[e['offset']]}" for e in edits if e["offset"] in ref_fields]
+            if ref_edits:
+                preview = "、".join(ref_edits[:6]) + (f" 等 {len(ref_edits)} 处" if len(ref_edits) > 6 else "")
+                compat_issues.append(
+                    f"表「{name}」修改了行指针 ref 字段（{preview}），原生 DLL G0 合并器尚未支持 ref 字段修改"
+                )
+        if adds and (ref_fields or name == "兵種"):
+            preview = "、".join(adds[:6]) + (f" 等 {len(adds)} 条" if len(adds) > 6 else "")
+            compat_issues.append(
+                f"表「{name}」新增了记录（{preview}），原生 DLL G0 合并器尚未确认支持兵种扩行与 ref 指针克隆"
+            )
+        entry = {"name": name, "stride": tab.stride, "base_count": len(old.rows), "adds": adds, "edits": edits}
+        if compat_issues:
+            entry["_native_compat_issues"] = compat_issues
+        out.append(entry)
     return out
 
 
-def encode_table_plan(plan: list[dict[str, Any]]) -> bytes:
+def check_plan_native_compatibility(plan: list[dict[str, Any]]) -> list[str]:
+    """Return blocking G0 native-DLL compatibility issues recorded on a table plan."""
+    issues: list[str] = []
+    for p in plan:
+        for msg in p.get("_native_compat_issues", ()):
+            issues.append(str(msg))
+    return issues
+
+
+def check_g0_native_compatibility(
+    base: bytes,
+    ours: bytes,
+    plan: list[dict[str, Any]] | None = None,
+    *,
+    rel_path: str = "",
+) -> list[str]:
+    """Inspect a base->ours table diff and return blocking native-DLL G0 compatibility issues."""
+    o = _tables(ours)
+    if plan is None:
+        plan = plan_table(base, ours)
+    issues: list[str] = []
+    prefix = f"[{rel_path}] " if rel_path else ""
+    for p in plan:
+        name = p["name"]
+        tab = o.get(name)
+        ref_fields = {f["offset"]: f["name"] for f in tab.fields if f["type"] == "ref"} if tab else {}
+        if tab is not None and tab.format == 2:
+            if ref_fields:
+                for g in p.get("groups", []):
+                    d = g.get("delta")
+                    if d is None or d.get("adds") or any(e["offset"] in ref_fields for e in d.get("edits", [])):
+                        issues.append(
+                            f"{prefix}表「{name}」分组「{g['name']}」包含 ref 字段修改或新增行（原生 DLL G0 合并器尚未支持 ref 指针）"
+                        )
+            continue
+        if ref_fields:
+            ref_edits = [f"{e['id']}.{ref_fields[e['offset']]}" for e in p.get("edits", []) if e["offset"] in ref_fields]
+            if ref_edits:
+                preview = "、".join(ref_edits[:6]) + (f" 等 {len(ref_edits)} 处" if len(ref_edits) > 6 else "")
+                issues.append(
+                    f"{prefix}表「{name}」修改了行指针 ref 字段（{preview}），原生 DLL G0 合并器尚未支持 ref 字段修改"
+                )
+        adds = p.get("adds", [])
+        if adds and (ref_fields or name == "兵種"):
+            preview = "、".join(adds[:6]) + (f" 等 {len(adds)} 条" if len(adds) > 6 else "")
+            issues.append(
+                f"{prefix}表「{name}」新增了记录（{preview}），原生 DLL G0 合并器尚未确认支持兵种扩行与 ref 指针克隆"
+            )
+    return issues
+
+
+def _raise_native_compat_error(issues: list[str]) -> None:
+    detail = "\n".join(f"- {item}" for item in issues)
+    raise G0NativeCompatibilityError(
+        "已拦截不兼容的 G0 导出操作（首版未修改原生 DLL 合并器）：\n"
+        f"{detail}\n"
+        "请改用「RomFS 整包导出」方式输出，或撤销上述兵种 ref 修改 / 新增兵种后再进行 G0 导出。"
+    )
+
+
+def ensure_g0_native_compatible(
+    base: bytes,
+    ours: bytes,
+    plan: list[dict[str, Any]] | None = None,
+    *,
+    rel_path: str = "",
+) -> list[dict[str, Any]]:
+    """Validate G0 native-DLL compatibility or raise G0NativeCompatibilityError advising RomFS export."""
+    if plan is None:
+        plan = plan_table(base, ours)
+    issues = check_g0_native_compatibility(base, ours, plan, rel_path=rel_path)
+    if issues:
+        _raise_native_compat_error(issues)
+    return plan
+
+
+def encode_table_plan(plan: list[dict[str, Any]], *, enforce_native_compat: bool = True) -> bytes:
+    if enforce_native_compat:
+        issues = check_plan_native_compatibility(plan)
+        if issues:
+            _raise_native_compat_error(issues)
     data = bytearray(b"G0TP\x03\x00\x00\x00")
 
     def number(n: int) -> None:
@@ -419,12 +603,16 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
     ours = bytes(ours)
     it = _tables(incoming)
     ot = _tables(ours)
+    _validate_tables_refs(it)
+    _validate_tables_refs(ot)
+    has_any_ref_table = any(any(f["type"] == "ref" for f in t.fields) for t in it.values())
     c = parse_container(incoming)
     oc = parse_container(ours)
     source_pointers = sorted(p + 32 for p in oc["pointers"])
     insertions: list[tuple[int, int]] = []
     added: list[tuple[Any, ...]] = []
     conflicts: list[tuple[Any, ...]] = []
+    conflicted_add_ids: dict[str, set[str]] = {}
     group_actions: list[tuple[Any, ...]] = []
     group_deltas: list[tuple[Any, ...]] = []
     for p in patch:
@@ -467,9 +655,72 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
                 insertions.append((cut, len(fresh) * 48))
                 added.append((dst, src, fresh, cut))
             continue
-        ids = {r["id"] for r in dst.rows}
-        source_rows = {r["id"]: r for r in src.rows}
-        fresh_flat = [source_rows[i] for i in p["adds"] if i not in ids]
+        dst_rows_by_id: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        for r in dst.rows:
+            dst_rows_by_id[r["id"]].append(r)
+        source_rows_by_id: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        for r in src.rows:
+            source_rows_by_id[r["id"]].append(r)
+        seen_patch_adds: set[str] = set()
+        fresh_flat: list[dict[str, Any]] = []
+        reused_flat: list[dict[str, Any]] = []
+        conflicted_for_table: set[str] = set()
+        for row_id in p["adds"]:
+            if row_id in seen_patch_adds:
+                raise ValueError(f"Duplicate added row ID {row_id!r} in patch for table {p['name']!r}")
+            seen_patch_adds.add(row_id)
+            src_matches = source_rows_by_id.get(row_id, [])
+            if len(src_matches) != 1:
+                raise ValueError(
+                    f"Added row ID {row_id!r} in table {p['name']!r} must exist uniquely in source (found {len(src_matches)})"
+                )
+            src_row = src_matches[0]
+            existing = dst_rows_by_id.get(row_id)
+            if not existing:
+                fresh_flat.append(src_row)
+                continue
+            src_h = _row_hash(src, src_row)
+            if any(_row_hash(dst, er) == src_h for er in existing):
+                reused_flat.append(src_row)
+                continue
+            conflicts.append((p["name"], row_id, "added row ID already exists with different content"))
+            conflicted_for_table.add(row_id)
+        if conflicted_for_table:
+            ref_fields_src = [f for f in src.fields if f["type"] == "ref"]
+            if ref_fields_src:
+                changed = True
+                while changed and (fresh_flat or reused_flat):
+                    changed = False
+                    kept_fresh = []
+                    for src_row in fresh_flat:
+                        bad_ref = _find_conflicted_ref(src, ours, src_row, ref_fields_src, conflicted_for_table)
+                        if bad_ref is not None:
+                            conflicts.append((
+                                p["name"],
+                                src_row["id"],
+                                f"ref {bad_ref[0]} targets conflicted added row {bad_ref[1]}",
+                            ))
+                            conflicted_for_table.add(src_row["id"])
+                            changed = True
+                        else:
+                            kept_fresh.append(src_row)
+                    fresh_flat = kept_fresh
+
+                    kept_reused = []
+                    for src_row in reused_flat:
+                        bad_ref = _find_conflicted_ref(src, ours, src_row, ref_fields_src, conflicted_for_table)
+                        if bad_ref is not None:
+                            conflicts.append((
+                                p["name"],
+                                src_row["id"],
+                                f"reused row ref {bad_ref[0]} targets conflicted added row {bad_ref[1]}",
+                            ))
+                            conflicted_for_table.add(src_row["id"])
+                            changed = True
+                        else:
+                            kept_reused.append(src_row)
+                    reused_flat = kept_reused
+            conflicted_add_ids[p["name"]] = conflicted_for_table
         if fresh_flat:
             cut = dst.rows[-1]["offset"] + dst.stride
             if len(dst.rows) + len(fresh_flat) > 65535:
@@ -500,6 +751,48 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
         for a in [*[r["offset"] for r in t.rows], *[g["header"] for g in t.groups if g["header"] is not None]]
     ) + 1
 
+    merged_row_offsets: dict[str, dict[str, int]] = {}
+    merged_dup_ids: dict[str, set[str]] = {}
+    for tname, dst in it.items():
+        if dst.format != 1:
+            continue
+        rmap: dict[str, int] = {}
+        dups: set[str] = set()
+        for r in dst.rows:
+            if r["id"]:
+                if r["id"] in rmap:
+                    dups.add(r["id"])
+                else:
+                    rmap[r["id"]] = move(r["offset"])
+        merged_row_offsets[tname] = rmap
+        merged_dup_ids[tname] = dups
+    for dst, src, fresh, cut in added:
+        if dst.format != 1:
+            continue
+        start = move(cut) - len(fresh) * dst.stride
+        rmap = merged_row_offsets.setdefault(dst.name, {})
+        dups = merged_dup_ids.setdefault(dst.name, set())
+        for i, row in enumerate(fresh):
+            if row["id"]:
+                if row["id"] in rmap:
+                    dups.add(row["id"])
+                else:
+                    rmap[row["id"]] = start + i * dst.stride
+
+    pending_group_refs: list[tuple[str, int, str]] = []
+    group_final_row_offsets: dict[str, dict[str, int]] = {}
+    group_final_dup_ids: dict[str, set[str]] = {}
+
+    def _register_group_row(tname: str, row_id: str, off: int) -> None:
+        if not row_id:
+            return
+        rmap = group_final_row_offsets.setdefault(tname, {})
+        dups = group_final_dup_ids.setdefault(tname, set())
+        if row_id in rmap:
+            dups.add(row_id)
+        else:
+            rmap[row_id] = off
+
     def write_string(at: int, src_pointer: int) -> None:
         refs.pop(at, None)
         data[at:at + 8] = bytes(8)
@@ -511,7 +804,15 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
             strings.extend(raw)
         refs[at] = ("str", string_cache[raw])
 
-    def clone(at: int, src_at: int, kind: str, size: int) -> None:
+    def clone(
+        at: int,
+        src_at: int,
+        kind: str,
+        size: int,
+        *,
+        src_table: _MergeTable | None = None,
+        dst_table_name: str = "",
+    ) -> None:
         data[at:at + size] = ours[src_at:src_at + size]
         for p_off in range((at + 7) & ~7, at + size, 8):
             refs.pop(p_off, None)
@@ -529,8 +830,37 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
             data.extend(bytes(count * stride))
             refs[at + 8] = ("new", dest)
             for i in range(count):
-                clone(dest + i * stride, start + i * stride, elem, stride)
-        elif kind in ("string", "data", "ref"):
+                clone(
+                    dest + i * stride,
+                    start + i * stride,
+                    elem,
+                    stride,
+                    src_table=src_table,
+                    dst_table_name=dst_table_name,
+                )
+        elif kind == "ref":
+            data[at:at + 8] = bytes(8)
+            refs.pop(at, None)
+            src_ptr = _u64(ours, src_at)
+            if not src_ptr:
+                return
+            if src_table is None:
+                raise ValueError("Missing source table context for ref field")
+            target_id = src_table.ref_target_id(src_at, src_ptr)
+            if target_id in conflicted_add_ids.get(dst_table_name, set()):
+                raise ValueError(
+                    f"Ref target {target_id!r} in table {dst_table_name!r} is a conflicted added row"
+                )
+            if src_table.format == 2:
+                pending_group_refs.append((dst_table_name, at, target_id))
+                return
+            if target_id in merged_dup_ids.get(dst_table_name, set()):
+                raise ValueError(f"Ambiguous ref target {target_id!r} in merged table {dst_table_name!r}")
+            rmap = merged_row_offsets.get(dst_table_name, {})
+            if target_id not in rmap:
+                raise ValueError(f"Unresolvable ref target {target_id!r} in merged table {dst_table_name!r}")
+            refs[at] = ("new", rmap[target_id])
+        elif kind in ("string", "data"):
             write_string(at, _u64(ours, src_at))
         else:
             p_pos = bisect.bisect_left(source_pointers, src_at)
@@ -578,7 +908,7 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
             serial += 1
             names.append((at - 32, refs[at + 8][1]))
             for f in src.fields:
-                clone(at + f["offset"], s + f["offset"], f["type"], f["size"])
+                clone(at + f["offset"], s + f["offset"], f["type"], f["size"], src_table=src, dst_table_name=dst.name)
 
     group_added = 0
     for dst, src, dg, sg, delta, fresh in group_deltas:
@@ -616,7 +946,7 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
                 if _u64(ours, s + 8):
                     names.append((at - 32, refs[at + 8][1]))
                 for f in src.fields:
-                    clone(at + f["offset"], s + f["offset"], f["type"], f["size"])
+                    clone(at + f["offset"], s + f["offset"], f["type"], f["size"], src_table=src, dst_table_name=dst.name)
             group_added += len(fresh)
         resolve = _resolve_group(dst, dg, delta, src, sg)
         fields = {f["offset"]: f for f in src.fields}
@@ -635,7 +965,12 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
             if current.hex() != e["base"]:
                 conflicts.append((dst.name, dg["name"], f["name"]))
                 continue
-            clone(locations[i] + f["offset"], s, f["type"], f["size"])
+            if f["type"] == "ref":
+                wanted_tgt = src.ref_target_id(s, _u64(ours, s))
+                if wanted_tgt and wanted_tgt in conflicted_add_ids.get(dst.name, set()):
+                    conflicts.append((dst.name, dg["name"], f["name"]))
+                    continue
+            clone(locations[i] + f["offset"], s, f["type"], f["size"], src_table=src, dst_table_name=dst.name)
 
     for dst, src, dg, sg in group_actions:
         head = move(dg["header"]) if dg else group_headers[(dst.name, sg["name"])]
@@ -661,7 +996,7 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
             if _u64(ours, s + 8):
                 names.append((at - 32, refs[at + 8][1]))
             for f in src.fields:
-                clone(at + f["offset"], s + f["offset"], f["type"], f["size"])
+                clone(at + f["offset"], s + f["offset"], f["type"], f["size"], src_table=src, dst_table_name=dst.name)
         group_added += max(0, len(sg["rows"]) - (len(dg["rows"]) if dg else 0))
 
     for p in patch:
@@ -686,7 +1021,46 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
             if current.hex() != e["base"]:
                 conflicts.append((p["name"], e["id"], f["name"]))
                 continue
-            clone(move(d), s, f["type"], f["size"])
+            if f["type"] == "ref":
+                wanted_tgt = src.ref_target_id(s, _u64(ours, s))
+                if wanted_tgt and wanted_tgt in conflicted_add_ids.get(dst.name, set()):
+                    conflicts.append((p["name"], e["id"], f["name"]))
+                    continue
+            clone(move(d), s, f["type"], f["size"], src_table=src, dst_table_name=dst.name)
+
+    if pending_group_refs:
+        replaced_groups = {(dst.name, dg["name"]) for dst, _src, dg, _sg in group_actions if dg}
+        delta_groups = {(dst.name, dg["name"]): (dg, fresh) for dst, _src, dg, _sg, _d, fresh in group_deltas}
+        for tname, dst in it.items():
+            if dst.format != 2:
+                continue
+            for g in dst.groups:
+                if (tname, g["name"]) in replaced_groups or (tname, g["name"]) in delta_groups:
+                    continue
+                for r in g["rows"]:
+                    _register_group_row(tname, r["id"], move(r["offset"]))
+        for dst, _src, dg, sg in group_actions:
+            head = move(dg["header"]) if dg else group_headers[(dst.name, sg["name"])]
+            _, start = refs[head + 32]
+            for i, r in enumerate(sg["rows"]):
+                _register_group_row(dst.name, r["id"], start + i * dst.stride)
+        for dst, _src, dg, _sg, _delta, fresh in group_deltas:
+            if fresh:
+                _, start = refs[move(dg["header"]) + 32]
+                for i, r in enumerate(dg["rows"]):
+                    _register_group_row(dst.name, r["id"], start + i * dst.stride)
+                for i, r in enumerate(fresh, len(dg["rows"])):
+                    _register_group_row(dst.name, r["id"], start + i * dst.stride)
+            else:
+                for r in dg["rows"]:
+                    _register_group_row(dst.name, r["id"], move(r["offset"]))
+        for tname, at, target_id in pending_group_refs:
+            if target_id in group_final_dup_ids.get(tname, set()):
+                raise ValueError(f"Ambiguous ref target {target_id!r} in merged table {tname!r}")
+            rmap = group_final_row_offsets.get(tname, {})
+            if target_id not in rmap:
+                raise ValueError(f"Unresolvable ref target {target_id!r} in merged table {tname!r}")
+            refs[at] = ("new", rmap[target_id])
 
     data.extend(bytes((-len(data)) % 8))
     pointer_at = len(data)
@@ -706,6 +1080,8 @@ def merge_table(incoming: bytes, ours: bytes, patch: list[dict[str, Any]]) -> tu
     struct.pack_into("<4I", data, 0, len(data), pointer_at - 32, len(refs), len(names))
     result = bytes(data)
     parse_container(result)
+    if has_any_ref_table:
+        _validate_tables_refs(_tables(result))
     return result, {"added": group_added + sum(len(rows) for t, _, rows, _ in added if t.format == 1), "conflicts": conflicts}
 
 
