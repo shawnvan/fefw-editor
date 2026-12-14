@@ -274,6 +274,7 @@ class PersonConfigSession:
         *,
         romfs_root: Path | None = None,
         item_skill_session: ic.ItemConfigSession | None = None,
+        job_session: Any | None = None,
     ) -> None:
         self.vanilla_root = Path(vanilla_root)
         self.van_gd = mp._find_vanilla_gamedata(self.vanilla_root)
@@ -325,6 +326,7 @@ class PersonConfigSession:
 
         # Catalogs for display names & picker dialogs
         self._item_skill_sess = item_skill_session
+        self._job_sess = job_session
         self._cn_names: dict[str, str] = self._load_json_dict(self.van_root / "chinese_names.json")
         self._unit_ids: dict[str, Any] = self._load_json_dict(self.van_root / "unit_ids.json")
         self._job_ids: dict[str, Any] = self._load_json_dict(self.van_root / "job_ids.json")
@@ -487,16 +489,30 @@ class PersonConfigSession:
         tbl = bf.table(table_name)
         return [r.key for r in tbl.rows if r.key] if tbl else []
 
+    def attach_job_session(self, job_session: Any | None) -> None:
+        self._job_sess = job_session
+        self.refresh_job_references()
+
+    def refresh_job_references(self) -> None:
+        self._job_names = self._load_job_names()
+        self._job_meta = self._load_job_meta()
+
     def _load_job_names(self) -> dict[str, str]:
+        if self._job_sess is not None:
+            names, _meta = self._job_sess.job_meta_for_person_editor()
+            return names
         out: dict[str, str] = {}
         for h_or_k, info in self._job_ids.items():
             if isinstance(info, dict):
                 jid = info.get("jp") or info.get("id") or h_or_k
                 nm = info.get("cn") or info.get("zh") or info.get("en") or jid
                 out[str(jid)] = str(nm)
-        jp = self._find_msg_file(self.van_root, "Job.msbt.zst")
-        job_msgs = msbt.load_doc(str(jp)).get_texts(preserve_args=False) if jp else {}
-        jbin = self.van_gd / "Job.bin"
+        van_jp = self._find_msg_file(self.van_root, "Job.msbt.zst")
+        job_msgs = msbt.load_doc(str(van_jp)).get_texts(preserve_args=False) if van_jp else {}
+        mod_jp = self._find_msg_file(self.mod_data_root, "Job.msbt.zst") if self.mod_data_root else None
+        if mod_jp is not None:
+            job_msgs.update(msbt.load_doc(str(mod_jp)).get_texts(preserve_args=False))
+        jbin = (self.mod_gd / "Job.bin") if (self.mod_gd and (self.mod_gd / "Job.bin").is_file()) else (self.van_gd / "Job.bin")
         if jbin.is_file():
             tbl = gb.read_bin(jbin).table("兵種")
             if tbl is not None:
@@ -511,14 +527,23 @@ class PersonConfigSession:
         return out
 
     def _load_job_meta(self) -> dict[str, dict[str, Any]]:
+        if self._job_sess is not None:
+            _names, meta = self._job_sess.job_meta_for_person_editor()
+            return meta
         meta: dict[str, dict[str, Any]] = {}
         jbin = (self.mod_gd / "Job.bin") if (self.mod_gd and (self.mod_gd / "Job.bin").is_file()) else (self.van_gd / "Job.bin")
         if jbin.is_file():
             tbl = gb.read_bin(jbin).table("兵種")
             if tbl is not None:
+                rev_dm: dict[str, str] = {}
+                for r in tbl.rows:
+                    dm_ref = str(r.values.get("下馬先", "") or "")
+                    if dm_ref:
+                        rev_dm[dm_ref] = r.key
                 for r in tbl.rows:
                     if not r.key:
                         continue
+                    dm_ref = str(r.values.get("下馬先", "") or "")
                     meta[r.key] = {
                         "jid": r.key,
                         "name": self.job_name(r.key),
@@ -526,11 +551,11 @@ class PersonConfigSession:
                         "sex": int(r.values.get("性別", 0)),
                         "move_type": int(r.values.get("移動タイプ", 0)),
                         "mount": str(r.values.get("乗り物", "") or ""),
-                        "is_dismount": r.key.endswith("下馬"),
-                        "dismount_jid": "",
+                        "is_dismount": (r.key in rev_dm) or r.key.endswith("下馬"),
+                        "dismount_jid": dm_ref,
                     }
         for jid, info in meta.items():
-            if not info["is_dismount"]:
+            if not info["is_dismount"] and not info["dismount_jid"]:
                 dm = f"{jid}下馬"
                 if dm in meta:
                     info["dismount_jid"] = dm

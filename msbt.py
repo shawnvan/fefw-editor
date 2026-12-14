@@ -452,6 +452,139 @@ def read_doc_arg_data(
     return texts, arg_lbls, arg_segs
 
 
+def update_segments_for_edited_text(
+    orig_segs: list[str | int],
+    new_text: str,
+    *,
+    default_encode_new_tags: bool,
+) -> list[str | int]:
+    """Update edited MSBT text while preserving literal `{n}` tokens vs real argument slots.
+
+    Uses full-text context alignment so deleting/editing around same-ID literal & arg placeholders
+    preserves the exact surviving placeholder kind, and raises `ValueError` on genuinely ambiguous edits.
+    """
+    import difflib
+
+    orig_parts: list[str] = []
+    orig_tokens: list[tuple[int, int, str, int]] = []  # (start, end, "arg"|"lit", tid)
+    lit_ids: set[int] = set()
+    arg_ids: set[int] = set()
+    pos = 0
+    for seg in orig_segs:
+        if isinstance(seg, int) and not isinstance(seg, bool):
+            tok = f"{{{seg}}}"
+            orig_tokens.append((pos, pos + len(tok), "arg", seg))
+            arg_ids.add(seg)
+            orig_parts.append(tok)
+            pos += len(tok)
+        else:
+            s = str(seg)
+            for m in _ARG_TAG_RE.finditer(s):
+                tid = int(m.group(1))
+                orig_tokens.append((pos + m.start(), pos + m.end(), "lit", tid))
+                lit_ids.add(tid)
+            orig_parts.append(s)
+            pos += len(s)
+    orig_text = "".join(orig_parts)
+
+    new_matches = list(_ARG_TAG_RE.finditer(new_text))
+    if not new_matches:
+        return [new_text]
+
+    is_arg_flags: list[bool | None] = [None] * len(new_matches)
+    span_to_tok: dict[tuple[int, int], tuple[int, str, int]] = {
+        (s, e): (idx, kind, tid)
+        for idx, (s, e, kind, tid) in enumerate(orig_tokens)
+    }
+    consumed_orig: set[int] = set()
+
+    # Pass 1: Context-anchored alignment on full text (preserves surviving placeholder even when count changes)
+    sm = difflib.SequenceMatcher(None, orig_text, new_text, autojunk=False)
+    for block in sm.get_matching_blocks():
+        if block.size <= 0:
+            continue
+        b_start, b_end = block.b, block.b + block.size
+        for j, m in enumerate(new_matches):
+            if is_arg_flags[j] is not None:
+                continue
+            if b_start <= m.start() and m.end() <= b_end:
+                oa = block.a + (m.start() - b_start)
+                oe = block.a + (m.end() - b_start)
+                hit = span_to_tok.get((oa, oe))
+                if hit is None:
+                    continue
+                orig_idx, kind, tid = hit
+                if orig_idx in consumed_orig:
+                    continue
+                is_mixed_id = (tid in arg_ids and tid in lit_ids)
+                # For mixed same-ID placeholders, require at least 1 char of unchanged flanking context
+                if is_mixed_id and block.size <= (m.end() - m.start()):
+                    continue
+                is_arg_flags[j] = (kind == "arg")
+                consumed_orig.add(orig_idx)
+
+    # Pass 2: Resolve any remaining tokens excluding already-consumed originals
+    if any(f is None for f in is_arg_flags):
+        same_id_seq = (
+            not consumed_orig
+            and len(new_matches) == len(orig_tokens)
+            and [int(m.group(1)) for m in new_matches] == [t[3] for t in orig_tokens]
+        )
+        if same_id_seq:
+            for j in range(len(new_matches)):
+                if is_arg_flags[j] is None:
+                    is_arg_flags[j] = (orig_tokens[j][2] == "arg")
+                    consumed_orig.add(j)
+        else:
+            for j, m in enumerate(new_matches):
+                if is_arg_flags[j] is not None:
+                    continue
+                tid = int(m.group(1))
+                if tid in arg_ids and tid not in lit_ids:
+                    is_arg_flags[j] = True
+                elif tid in lit_ids and tid not in arg_ids:
+                    is_arg_flags[j] = False
+                elif tid not in arg_ids and tid not in lit_ids:
+                    is_arg_flags[j] = default_encode_new_tags
+                else:
+                    # Mixed same-ID token: only consume from remaining unconsumed original tokens
+                    rem_indices = [
+                        idx
+                        for idx, (_s, _e, _kind, otid) in enumerate(orig_tokens)
+                        if otid == tid and idx not in consumed_orig
+                    ]
+                    rem_kinds = {orig_tokens[idx][2] for idx in rem_indices}
+                    if len(rem_kinds) == 1:
+                        chosen_idx = rem_indices[0]
+                        is_arg_flags[j] = (orig_tokens[chosen_idx][2] == "arg")
+                        consumed_orig.add(chosen_idx)
+                    else:
+                        raise ValueError(
+                            f"混合文本中同时存在字面 {{{tid}}} 与真实参数 {{{tid}}}，当前编辑改动了上下文或占位符分布，"
+                            f"无法自动判断应保留字面文本还是参数标签；请保留相邻原上下文后再编辑。"
+                        )
+
+    out: list[str | int] = []
+    buf: list[str] = []
+    last = 0
+    for j, m in enumerate(new_matches):
+        if m.start() > last:
+            buf.append(new_text[last:m.start()])
+        if is_arg_flags[j]:
+            if buf:
+                out.append("".join(buf))
+                buf.clear()
+            out.append(int(m.group(1)))
+        else:
+            buf.append(m.group(0))
+        last = m.end()
+    if last < len(new_text):
+        buf.append(new_text[last:])
+    if buf or not out:
+        out.append("".join(buf))
+    return out
+
+
 def build_arg_diff_patch(
     van_texts: dict[str, str],
     van_arg_labels: set[str],

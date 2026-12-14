@@ -1076,6 +1076,43 @@ class GameAssetResolver:
             self._tk_thumb_cache.popitem(last=False)
         return photo
 
+    # ------------------------------------------------------------------ Job Icon Placeholder Interface (Phase 1)
+    def resolve_job_icon_detail(
+        self,
+        jid: str,
+        *,
+        icon_name: str = "",
+        arc_rel: str = "",
+    ) -> tuple[str | None, str, str]:
+        """Reserved interface for resolving Job.bin icons once the RomFS job icon archive path is configured."""
+        tok = str(icon_name or "").strip()
+        if not arc_rel:
+            return None, "unconfigured", tok
+        layers = self._load_arc_layers(arc_rel)
+        if not layers:
+            return None, "", tok
+        cands = [c for c in (tok, f"IconJob_{tok}", jid, jid.removeprefix("JID_")) if c]
+        for cand in cands:
+            if any(cand in mp for _k, _l, mp in layers):
+                return cand, "explicit" if cand == tok else "auto", ""
+        return None, "missing_explicit" if tok else "", tok
+
+    def load_job_icon(
+        self,
+        jid: str,
+        *,
+        icon_name: str = "",
+        arc_rel: str = "",
+    ) -> AssetImageResult | None:
+        """Reserved interface for decoding a Job.bin icon from RomFS (returns None until archive path is provided)."""
+        tex, mode, miss = self.resolve_job_icon_detail(jid, icon_name=icon_name, arc_rel=arc_rel)
+        if not tex or not arc_rel:
+            return None
+        res = self.load_icon_from_arc(arc_rel, tex)
+        if res is None:
+            return None
+        return replace(res, match_mode=mode, missing_explicit=miss)
+
     # ------------------------------------------------------------------ Bundled Icon Lookup + Thumbnails
     def _ensure_bundled_index(self) -> None:
         if self._icon_files_lower is None:

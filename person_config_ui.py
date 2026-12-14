@@ -614,8 +614,16 @@ class PersonConfigEditorFrame(ttk.Frame):
         mod_root: Path | None = None,
         *,
         item_skill_session=None,
+        job_session=None,
     ) -> None:
-        self.set_session(pc.PersonConfigSession(vanilla_root, mod_root, item_skill_session=item_skill_session))
+        self.set_session(
+            pc.PersonConfigSession(
+                vanilla_root,
+                mod_root,
+                item_skill_session=item_skill_session,
+                job_session=job_session,
+            )
+        )
 
     def set_session(self, session: pc.PersonConfigSession) -> None:
         self.session = session
@@ -668,6 +676,36 @@ class PersonConfigEditorFrame(ttk.Frame):
         self._refresh_costume_tree(self._cur_pid)
         self._refresh_raw_cache_for_current()
         self._update_dirty_lbl()
+
+    def refresh_job_references(self) -> None:
+        """Refresh linked job names & metadata from live JobConfigSession without discarding unsaved drafts."""
+        if not self.session:
+            return
+        self.session.refresh_job_references()
+        self._refresh_person_list(keep_pid=self._cur_pid)
+        if self._cur_pid and self.session.find_person_row(self._cur_pid) is not None:
+            for k in self._item_skill_previews:
+                self._refresh_single_token_preview(k)
+            self._refresh_growth_list_tree()
+            self._refresh_costume_tree(self._cur_pid)
+        self._update_dirty_lbl()
+
+    def select_person_by_id(self, pid: str) -> bool:
+        """Locate and select a person row by PID (clearing filters if hidden)."""
+        if not self.session or not pid or self.session.find_person_row(pid) is None:
+            return False
+        if not self.person_tree.exists(pid):
+            self._filter_cat.set("全部")
+            self._search_var.set("")
+            self._refresh_person_list(keep_pid=pid)
+        if not self.person_tree.exists(pid):
+            return False
+        self.person_tree.selection_set(pid)
+        self.person_tree.focus(pid)
+        self.person_tree.see(pid)
+        self._cur_pid = pid
+        self._populate_person_form(pid)
+        return True
 
     def apply_theme(self, palette: dict[str, str]) -> None:
         self.p = palette

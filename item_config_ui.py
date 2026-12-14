@@ -352,6 +352,32 @@ class ItemConfigEditorFrame(ttk.Frame):
     def has_unsaved_changes(self) -> bool:
         return bool(self.session and self.session.has_unsaved_changes())
 
+    def select_item_by_id(self, iid: str) -> bool:
+        """Locate and select an item row by IID (switching to items subview and clearing filters if hidden)."""
+        if not self.session or not iid:
+            return False
+        tbl = self.session.items_table()
+        idx = next((i for i, r in enumerate(tbl.rows) if r.key == iid), None)
+        if idx is None:
+            return False
+        if self._subview.get() != "items":
+            self._subview.set("items")
+            self._on_subview_change()
+        tree_iid = f"I:{idx}"
+        if not self.item_tree.exists(tree_iid):
+            self._search_var.set("")
+            self._kind_filter.set("全部")
+            self._status_filter.set("全部")
+            self._refresh_item_list(keep_iid=tree_iid)
+        if not self.item_tree.exists(tree_iid):
+            return False
+        self.item_tree.selection_set(tree_iid)
+        self.item_tree.focus(tree_iid)
+        self.item_tree.see(tree_iid)
+        self._cur_item_idx = idx
+        self._populate_item_form(idx)
+        return True
+
     # ------------------------------------------------------------------ UI Build
     def _build_ui(self) -> None:
         top = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))

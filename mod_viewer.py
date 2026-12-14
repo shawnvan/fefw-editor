@@ -17,6 +17,8 @@ from typing import Any
 import gamedata_bin as gb
 import item_config as ic
 from item_config_ui import ItemConfigEditorFrame
+import job_config as jc
+from job_config_ui import JobConfigEditorFrame
 import map_config as mc
 from map_config_ui import MapConfigEditorFrame
 import mod_project as mp
@@ -121,6 +123,7 @@ MODE_NAV_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         (
             ("item_edit", "道具与商店", "Item.bin / 商店 / 抽奖"),
             ("skill_edit", "特技与加护", "Skill.bin / 范围 / 加护"),
+            ("job_edit", "兵种与转职", "Job.bin / 属性 / 技能 / 转职 / 坐骑"),
             ("person_edit", "角色与立绘", "Person / 外观 / 成长 / 立绘"),
             ("map_edit", "地图与关卡", "Dispos / Person / 宝箱"),
         ),
@@ -285,6 +288,8 @@ class ModViewerApp(tk.Tk):
             self._item_editor.apply_theme(self.palette)
         if self._skill_editor is not None:
             self._skill_editor.apply_theme(self.palette)
+        if self._job_editor is not None:
+            self._job_editor.apply_theme(self.palette)
         self._sync_nav_state()
 
     def _toggle_sidebar(self) -> None:
@@ -407,6 +412,7 @@ class ModViewerApp(tk.Tk):
         self._map_editor: MapConfigEditorFrame | None = None
         self._item_editor: ItemConfigEditorFrame | None = None
         self._skill_editor: SkillConfigEditorFrame | None = None
+        self._job_editor: JobConfigEditorFrame | None = None
         self._person_editor: PersonConfigEditorFrame | None = None
         self._shared_item_skill_session: ic.ItemConfigSession | None = None
 
@@ -544,7 +550,7 @@ class ModViewerApp(tk.Tk):
 
     # ------------------------------------------------------------------ loading
     def _load_initial(self) -> None:
-        if self._mode.get() in ("map_edit", "item_edit", "skill_edit", "person_edit"):
+        if self._mode.get() in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
             self._on_mode_change()
         else:
             self._reload()
@@ -576,7 +582,7 @@ class ModViewerApp(tk.Tk):
     def _unsaved_editor_parts(
         self,
         *,
-        editors: tuple[str, ...] = ("item_edit", "skill_edit", "person_edit", "map_edit"),
+        editors: tuple[str, ...] = ("item_edit", "skill_edit", "job_edit", "person_edit", "map_edit"),
     ) -> list[str]:
         parts: list[str] = []
         item_skill_checked = False
@@ -594,6 +600,13 @@ class ModViewerApp(tk.Tk):
             assert self._skill_editor.session is not None
             items = ", ".join(self._skill_editor.session.unsaved_summary())
             parts.append(f"• Item / Skill 编辑器: {items}")
+        if "job_edit" in editors and self._job_editor is not None and self._job_editor.has_unsaved_changes():
+            assert self._job_editor.session is not None
+            job_parts = list(self._job_editor.session.unsaved_summary())
+            if self._job_editor.has_unapplied_draft():
+                job_parts.append("当前表单有未应用草稿")
+            items = ", ".join(job_parts) or "未保存修改"
+            parts.append(f"• 兵种与转职编辑器: {items}")
         if "person_edit" in editors and self._person_editor is not None and self._person_editor.has_unsaved_changes():
             assert self._person_editor.session is not None
             items = ", ".join(self._person_editor.session.unsaved_summary())
@@ -608,7 +621,7 @@ class ModViewerApp(tk.Tk):
         self,
         action_label: str,
         *,
-        editors: tuple[str, ...] = ("item_edit", "skill_edit", "person_edit", "map_edit"),
+        editors: tuple[str, ...] = ("item_edit", "skill_edit", "job_edit", "person_edit", "map_edit"),
     ) -> bool:
         parts = self._unsaved_editor_parts(editors=editors)
         if not parts:
@@ -639,6 +652,7 @@ class ModViewerApp(tk.Tk):
         need_iss = (
             self._item_editor is not None
             or self._skill_editor is not None
+            or self._job_editor is not None
             or self._person_editor is not None
         )
         if need_iss:
@@ -650,17 +664,27 @@ class ModViewerApp(tk.Tk):
             # Eagerly parse BattleField.bin during staging so set_session() cannot fail mid-switch
             msess.stages()
             staged["map"] = msess
+        if self._job_editor is not None:
+            staged["job"] = jc.JobConfigSession(
+                van_root,
+                mod_root,
+                item_skill_session=staged["iss"],
+            )
         if self._person_editor is not None:
             staged["person"] = pc.PersonConfigSession(
                 van_root,
                 mod_root,
                 item_skill_session=staged["iss"],
+                job_session=staged.get("job"),
             )
+            if "job" in staged:
+                staged["job"].attach_companions(person_session=staged["person"])
         return staged
 
     def _commit_editor_sessions(self, staged: dict[str, Any]) -> None:
         prev_iss = self._shared_item_skill_session
         prev_map = self._map_editor.session if self._map_editor is not None else None
+        prev_job = self._job_editor.session if self._job_editor is not None else None
         prev_person = self._person_editor.session if self._person_editor is not None else None
         try:
             if "iss" in staged:
@@ -673,6 +697,8 @@ class ModViewerApp(tk.Tk):
                 self._shared_item_skill_session = None
             if "map" in staged and self._map_editor is not None:
                 self._map_editor.set_session(staged["map"])
+            if "job" in staged and self._job_editor is not None:
+                self._job_editor.set_session(staged["job"])
             if "person" in staged and self._person_editor is not None:
                 self._person_editor.set_session(staged["person"])
         except Exception:
@@ -693,6 +719,11 @@ class ModViewerApp(tk.Tk):
                     self._map_editor.set_session(prev_map)
                 except Exception:
                     pass
+            if self._job_editor is not None and prev_job is not None and self._job_editor.session is not prev_job:
+                try:
+                    self._job_editor.set_session(prev_job)
+                except Exception:
+                    pass
             if self._person_editor is not None and prev_person is not None and self._person_editor.session is not prev_person:
                 try:
                     self._person_editor.set_session(prev_person)
@@ -707,6 +738,7 @@ class ModViewerApp(tk.Tk):
                 ("map_edit", self._map_editor),
                 ("item_edit", self._item_editor),
                 ("skill_edit", self._skill_editor),
+                ("job_edit", self._job_editor),
                 ("person_edit", self._person_editor),
             )
             if ed is not None
@@ -720,7 +752,7 @@ class ModViewerApp(tk.Tk):
         self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
-        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "person_edit"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
             self._reload()
         return True
 
@@ -731,6 +763,7 @@ class ModViewerApp(tk.Tk):
                 ("map_edit", self._map_editor),
                 ("item_edit", self._item_editor),
                 ("skill_edit", self._skill_editor),
+                ("job_edit", self._job_editor),
                 ("person_edit", self._person_editor),
             )
             if ed is not None
@@ -744,7 +777,7 @@ class ModViewerApp(tk.Tk):
         self.mod_lbl.configure(text=f"Mod: {_short_path(self.mod_dir)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
-        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "person_edit"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
             self._mode.set("diff")
             self._reload()
         return True
@@ -762,6 +795,8 @@ class ModViewerApp(tk.Tk):
             self._item_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
         if self._skill_editor is not None:
             self._skill_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
+        if self._job_editor is not None:
+            self._job_editor.set_romfs_dir(self._romfs_dir)
 
     def _pick_vanilla(self) -> None:
         picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
@@ -785,29 +820,30 @@ class ModViewerApp(tk.Tk):
             messagebox.showinfo("提示", "请先选择一个 Mod 的 GameData 目录。")
             self._mode.set("browse")
             mode = "browse"
-        if mode == "map_edit":
+        def _hide_all_editors() -> None:
             self._paned.pack_forget()
-            if self._item_editor is not None:
-                self._item_editor.pack_forget()
-            if self._skill_editor is not None:
-                self._skill_editor.pack_forget()
-            if self._person_editor is not None:
-                self._person_editor.pack_forget()
+            for ed in (
+                self._map_editor,
+                self._item_editor,
+                self._skill_editor,
+                self._job_editor,
+                self._person_editor,
+            ):
+                if ed is not None:
+                    ed.pack_forget()
+
+        if mode == "map_edit":
+            _hide_all_editors()
             if self._map_editor is None:
                 self._map_editor = MapConfigEditorFrame(self._body, self.palette, self.status_var.set)
                 self._map_editor.pack(fill="both", expand=True)
                 self._load_map_editor()
             else:
                 self._map_editor.pack(fill="both", expand=True)
+            self._sync_nav_state()
             return
         if mode == "item_edit":
-            self._paned.pack_forget()
-            if self._map_editor is not None:
-                self._map_editor.pack_forget()
-            if self._skill_editor is not None:
-                self._skill_editor.pack_forget()
-            if self._person_editor is not None:
-                self._person_editor.pack_forget()
+            _hide_all_editors()
             if self._item_editor is None:
                 self._item_editor = ItemConfigEditorFrame(
                     self._body,
@@ -823,15 +859,10 @@ class ModViewerApp(tk.Tk):
             else:
                 self._item_editor.refresh_all_views()
                 self._item_editor.pack(fill="both", expand=True)
+            self._sync_nav_state()
             return
         if mode == "skill_edit":
-            self._paned.pack_forget()
-            if self._map_editor is not None:
-                self._map_editor.pack_forget()
-            if self._item_editor is not None:
-                self._item_editor.pack_forget()
-            if self._person_editor is not None:
-                self._person_editor.pack_forget()
+            _hide_all_editors()
             if self._skill_editor is None:
                 self._skill_editor = SkillConfigEditorFrame(
                     self._body,
@@ -846,15 +877,30 @@ class ModViewerApp(tk.Tk):
             else:
                 self._skill_editor.refresh_all_views()
                 self._skill_editor.pack(fill="both", expand=True)
+            self._sync_nav_state()
+            return
+        if mode == "job_edit":
+            _hide_all_editors()
+            if self._job_editor is None:
+                self._job_editor = JobConfigEditorFrame(
+                    self._body,
+                    self.palette,
+                    self.status_var.set,
+                    on_open_skill=self._open_skill_in_editor,
+                    on_open_item=self._open_item_in_editor,
+                    on_open_person=self._open_person_in_editor,
+                    on_job_changed=self._sync_job_views,
+                    romfs_dir=self._romfs_dir,
+                )
+                self._job_editor.pack(fill="both", expand=True)
+                self._load_job_editor()
+            else:
+                self._job_editor.refresh_all_views()
+                self._job_editor.pack(fill="both", expand=True)
+            self._sync_nav_state()
             return
         if mode == "person_edit":
-            self._paned.pack_forget()
-            if self._map_editor is not None:
-                self._map_editor.pack_forget()
-            if self._item_editor is not None:
-                self._item_editor.pack_forget()
-            if self._skill_editor is not None:
-                self._skill_editor.pack_forget()
+            _hide_all_editors()
             if self._person_editor is None:
                 self._person_editor = PersonConfigEditorFrame(
                     self._body,
@@ -868,16 +914,11 @@ class ModViewerApp(tk.Tk):
             else:
                 self._person_editor.refresh_all_views()
                 self._person_editor.pack(fill="both", expand=True)
+            self._sync_nav_state()
             return
-        if self._map_editor is not None:
-            self._map_editor.pack_forget()
-        if self._item_editor is not None:
-            self._item_editor.pack_forget()
-        if self._skill_editor is not None:
-            self._skill_editor.pack_forget()
-        if self._person_editor is not None:
-            self._person_editor.pack_forget()
+        _hide_all_editors()
         self._paned.pack(fill="both", expand=True)
+        self._sync_nav_state()
         self._refresh_file_tree()
 
     def _live_companion_bins(self) -> tuple[dict[str, list[gb.BinFile]], Any]:
@@ -890,6 +931,10 @@ class ModViewerApp(tk.Tk):
                 if bf is not None:
                     bins_by_rel.setdefault(rel, []).append(bf)
             revs.append(("person", id(ps), int(getattr(ps, "_session_rev", 0)), int(getattr(ps, "_edit_seq", 0))))
+        if self._job_editor is not None and self._job_editor.session is not None:
+            js = self._job_editor.session
+            bins_by_rel.setdefault("Job.bin", []).append(js.cur_job)
+            revs.append(("job", id(js), int(getattr(js, "_session_rev", 0)), int(getattr(js, "_edit_seq", 0))))
         if self._map_editor is not None and self._map_editor.session is not None:
             ms = self._map_editor.session
             for rel in ("Person.bin", "Growth.bin", "Costume.bin"):
@@ -915,14 +960,38 @@ class ModViewerApp(tk.Tk):
             self._item_editor.refresh_all_views()
         if self._skill_editor is not None and self._skill_editor.session is not None:
             self._skill_editor.refresh_all_views()
+        if self._job_editor is not None and self._job_editor.session is not None:
+            self._job_editor.refresh_all_views()
         if self._person_editor is not None and self._person_editor.session is not None:
             self._person_editor.refresh_item_skill_references()
+
+    def _sync_job_views(self) -> None:
+        if self._person_editor is not None and self._person_editor.session is not None:
+            self._person_editor.refresh_job_references()
 
     def _open_skill_in_editor(self, sid: str) -> None:
         self._mode.set("skill_edit")
         self._on_mode_change()
         if self._skill_editor is not None:
             self._skill_editor.select_skill_by_id(sid)
+
+    def _open_item_in_editor(self, iid: str) -> None:
+        self._mode.set("item_edit")
+        self._on_mode_change()
+        if self._item_editor is not None:
+            self._item_editor.select_item_by_id(iid)
+
+    def _open_person_in_editor(self, pid: str) -> None:
+        self._mode.set("person_edit")
+        self._on_mode_change()
+        if self._person_editor is not None:
+            self._person_editor.select_person_by_id(pid)
+
+    def _open_job_in_editor(self, jid: str) -> None:
+        self._mode.set("job_edit")
+        self._on_mode_change()
+        if self._job_editor is not None:
+            self._job_editor.select_job_by_id(jid)
 
     def _load_map_editor(self) -> None:
         if self._map_editor is None:
@@ -941,16 +1010,35 @@ class ModViewerApp(tk.Tk):
             return
         self._skill_editor.set_session(self._ensure_shared_item_skill_session())
 
+    def _load_job_editor(self) -> None:
+        if self._job_editor is None:
+            return
+        van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+        ps = self._person_editor.session if self._person_editor is not None else None
+        self._job_editor.load_session(
+            van_root,
+            mod_root,
+            item_skill_session=self._ensure_shared_item_skill_session(),
+            person_session=ps,
+        )
+        if ps is not None and self._job_editor.session is not None:
+            ps.attach_job_session(self._job_editor.session)
+
     def _load_person_editor(self) -> None:
         if self._person_editor is None:
             return
         van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
         mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+        js = self._job_editor.session if self._job_editor is not None else None
         self._person_editor.load_session(
             van_root,
             mod_root,
             item_skill_session=self._ensure_shared_item_skill_session(),
+            job_session=js,
         )
+        if js is not None and self._person_editor.session is not None:
+            js.attach_companions(person_session=self._person_editor.session)
 
     def _reload_item_skill_editors(self) -> None:
         self._shared_item_skill_session = None
@@ -959,6 +1047,9 @@ class ModViewerApp(tk.Tk):
             self._item_editor.set_session(sess)
         if self._skill_editor is not None:
             self._skill_editor.set_session(sess)
+        if self._job_editor is not None and self._job_editor.session is not None:
+            self._job_editor.session.attach_companions(item_skill_session=sess)
+            self._job_editor.refresh_all_views()
         if self._person_editor is not None and self._person_editor.session is not None:
             self._person_editor.session._item_skill_sess = sess
             self._person_editor.refresh_item_skill_references()
@@ -976,6 +1067,11 @@ class ModViewerApp(tk.Tk):
             if not self._confirm_discard_unsaved("重新解析", editors=("item_edit", "skill_edit")):
                 return
             self._reload_item_skill_editors()
+            return
+        if mode == "job_edit":
+            if not self._confirm_discard_unsaved("重新解析", editors=("job_edit",)):
+                return
+            self._load_job_editor()
             return
         if mode == "person_edit":
             if not self._confirm_discard_unsaved("重新解析", editors=("person_edit",)):
@@ -1451,7 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mod", type=Path, default=None, help="Mod 目录（支持 romfs/、g0-data/ 或 GameData/）")
     parser.add_argument(
         "--mode",
-        choices=("diff", "browse", "terrain", "map_edit", "item_edit", "skill_edit"),
+        choices=("diff", "browse", "terrain", "map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"),
         default=None,
         help="启动时直接进入的视图模式",
     )

@@ -563,65 +563,12 @@ def _update_segments_for_edited_text(
     *,
     default_encode_new_tags: bool,
 ) -> list[str | int]:
-    """Update edited MSBT text while preserving literal `{n}` tokens vs real argument slots."""
-    import difflib
-
-    orig_tokens: list[tuple[str, int]] = []
-    lit_ids: set[int] = set()
-    arg_ids: set[int] = set()
-    for seg in orig_segs:
-        if isinstance(seg, int) and not isinstance(seg, bool):
-            orig_tokens.append(("arg", seg))
-            arg_ids.add(seg)
-        else:
-            for m in _ARG_TAG_RE.finditer(str(seg)):
-                tid = int(m.group(1))
-                orig_tokens.append(("lit", tid))
-                lit_ids.add(tid)
-
-    new_matches = list(_ARG_TAG_RE.finditer(new_text))
-    if not new_matches:
-        return [new_text]
-
-    is_arg_flags: list[bool | None] = [None] * len(new_matches)
-    if len(new_matches) == len(orig_tokens):
-        is_arg_flags = [kind == "arg" for kind, _tid in orig_tokens]
-    else:
-        orig_ids = [tid for _k, tid in orig_tokens]
-        new_ids = [int(m.group(1)) for m in new_matches]
-        sm = difflib.SequenceMatcher(None, orig_ids, new_ids, autojunk=False)
-        for block in sm.get_matching_blocks():
-            for k in range(block.size):
-                is_arg_flags[block.b + k] = (orig_tokens[block.a + k][0] == "arg")
-        for j, m in enumerate(new_matches):
-            if is_arg_flags[j] is None:
-                tid = int(m.group(1))
-                if tid in arg_ids and tid not in lit_ids:
-                    is_arg_flags[j] = True
-                elif tid in lit_ids and tid not in arg_ids:
-                    is_arg_flags[j] = False
-                else:
-                    is_arg_flags[j] = default_encode_new_tags
-
-    out: list[str | int] = []
-    buf: list[str] = []
-    last = 0
-    for j, m in enumerate(new_matches):
-        if m.start() > last:
-            buf.append(new_text[last:m.start()])
-        if is_arg_flags[j]:
-            if buf:
-                out.append("".join(buf))
-                buf.clear()
-            out.append(int(m.group(1)))
-        else:
-            buf.append(m.group(0))
-        last = m.end()
-    if last < len(new_text):
-        buf.append(new_text[last:])
-    if buf or not out:
-        out.append("".join(buf))
-    return out
+    """Delegate to shared `msbt.update_segments_for_edited_text`."""
+    return msbt.update_segments_for_edited_text(
+        orig_segs,
+        new_text,
+        default_encode_new_tags=default_encode_new_tags,
+    )
 
 
 def _decode_arg_text(doc: msbt.MsbtDocument, label: str) -> str:
@@ -1103,15 +1050,17 @@ class ItemConfigSession:
         if not doc.utf16 and label in doc.labels:
             blob = doc.txt_entries[doc.labels[label]]
             if msbt.has_utf8_arg_tags(blob) or _ARG_TAG_RE.search(cur):
+                orig_segs: list[str | int] | None = None
                 try:
                     orig_segs = msbt.split_utf8_arg_segments(blob)
+                except ValueError:
+                    orig_segs = None
+                if orig_segs is not None:
                     new_segs = _update_segments_for_edited_text(
                         orig_segs, text, default_encode_new_tags=default_enc,
                     )
                     doc.set_segments(label, new_segs)
                     return True
-                except ValueError:
-                    pass
         doc.set_text(label, text, encode_args=default_enc)
         return True
 
