@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
+import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
 from item_config_ui import SkillPickerDialog, _format_code_combo, _parse_code_combo
@@ -35,12 +36,16 @@ class SkillConfigEditorFrame(ttk.Frame):
         status_cb,
         *,
         on_session_saved=None,
+        romfs_dir: Path | None = None,
+        on_romfs_change=None,
     ):
         super().__init__(master)
         self.p = palette
         self._set_status = status_cb
         self._on_session_saved = on_session_saved
+        self._on_romfs_change = on_romfs_change
         self.session: ic.ItemConfigSession | None = None
+        self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
         self._subview = tk.StringVar(value="skills")
         self._cur_skill_idx: int | None = None
@@ -48,8 +53,14 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._cur_range_grid: list[list[int]] = []
         self._cur_blessing_key: str | None = None
         self._syncing_display_bits = False
+        self._suppress_icon_trace = False
         self._rendered_rev: int = -1
         self._skill_search_after_id: str | None = None
+        self._skill_thumb_after_id: str | None = None
+        self._skill_thumb_queue: list[tuple[str, str, str, str, str]] = []
+        self._skill_thumb_refs: dict[str, tk.PhotoImage] = {}
+        self._skill_icon_photo: tk.PhotoImage | None = None
+        self._disp_icon_combo: ttk.Combobox | None = None
         self._suppress_search_trace = False
         self._populated_tabs: set[int] = set()
         self._raw_row_iids: dict[str, str] = {}
@@ -58,6 +69,38 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._s_raw_q.trace_add("write", lambda *_a: self._filter_skill_raw_fields())
 
         self._build_ui()
+
+    def destroy(self) -> None:
+        for attr in ("_skill_search_after_id", "_skill_thumb_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        super().destroy()
+
+    def set_romfs_dir(self, romfs_dir: Path | None, *, notify_parent: bool = True) -> None:
+        norm = ga.resolve_romfs_root(romfs_dir)
+        van_root = self.session.van_gd.parent if self.session else None
+        mod_root = self.session.mod_data_root if self.session else None
+        self.asset_resolver.set_roots(vanilla_root=van_root, mod_root=mod_root, romfs_root=norm)
+        self._skill_thumb_refs.clear()
+        self._refresh_icon_combo_values()
+        if notify_parent and self._on_romfs_change is not None:
+            self._on_romfs_change(norm)
+        if self.session:
+            src_label = str(self.session.mod_skill_path or self.session.van_skill_path)
+            g0_tag = " [g0-data 增量校验模式]" if self.session.is_g0_mod() else ""
+            tbl = self.session.skill_table()
+            n_rows = len(tbl.rows) if tbl else 0
+            icon_info = self.asset_resolver.arc_status_summary(ga.ICON_SKILL_ARC_REL, "Icon_Skill")
+            self.source_lbl.configure(text=f"数据源: {src_label}{g0_tag} · 共 {n_rows} 条特技 · {icon_info}")
+            keep = f"S:{self._cur_skill_idx}" if self._cur_skill_idx is not None else None
+            self._refresh_skill_list(keep_iid=keep)
+            if self._cur_skill_idx is not None:
+                self._render_skill_icon_preview()
 
     def set_session(self, session: ic.ItemConfigSession) -> None:
         self.session = session
@@ -69,12 +112,20 @@ class SkillConfigEditorFrame(ttk.Frame):
         self._populated_tabs.clear()
         self._raw_row_iids.clear()
         self.s_raw_tree.delete(*self.s_raw_tree.get_children())
+        self.asset_resolver.set_roots(
+            vanilla_root=session.van_gd.parent,
+            mod_root=session.mod_data_root,
+            romfs_root=self.asset_resolver.romfs_root,
+        )
+        self._skill_thumb_refs.clear()
+        self._refresh_icon_combo_values()
 
         src_label = str(session.mod_skill_path or session.van_skill_path)
         g0_tag = " [g0-data 增量校验模式]" if session.is_g0_mod() else ""
         tbl = session.skill_table()
         n_rows = len(tbl.rows) if tbl else 0
-        self.source_lbl.configure(text=f"数据源: {src_label}{g0_tag} · 共 {n_rows} 条特技")
+        icon_info = self.asset_resolver.arc_status_summary(ga.ICON_SKILL_ARC_REL, "Icon_Skill")
+        self.source_lbl.configure(text=f"数据源: {src_label}{g0_tag} · 共 {n_rows} 条特技 · {icon_info}")
 
         self.refresh_all_views(force=True)
         self._set_status(f"Skill.bin 编辑器就绪：共 {n_rows} 条特技")
@@ -244,8 +295,25 @@ class SkillConfigEditorFrame(ttk.Frame):
 
         hdr = ttk.Frame(right, style="Card.TFrame")
         hdr.pack(fill="x", pady=(0, 6))
-        self.s_title = ttk.Label(hdr, text="请在左侧选择一条特技记录", style="Title.TLabel")
-        self.s_title.pack(side="left")
+        self._skill_icon_canvas = tk.Canvas(
+            hdr,
+            width=48,
+            height=48,
+            bg=self.p.get("canvas_bg", self.p["card"]),
+            highlightthickness=1,
+            highlightbackground=self.p["border"],
+            bd=0,
+        )
+        self._skill_icon_canvas.pack(side="left", padx=(0, 10))
+        title_box = ttk.Frame(hdr, style="Card.TFrame")
+        title_box.pack(side="left", fill="x", expand=True)
+        self.s_title = ttk.Label(title_box, text="请在左侧选择一条特技记录", style="Title.TLabel")
+        self.s_title.pack(anchor="w")
+        self._skill_icon_meta_lbl = ttk.Label(title_box, text="游戏内图标: 未选择特技", style="Muted.TLabel")
+        self._skill_icon_meta_lbl.pack(anchor="w")
+        ttk.Button(hdr, text="指定 RomFS…", style="Small.TButton", command=self._pick_romfs_dir).pack(
+            side="right", padx=(8, 0)
+        )
 
         act = ttk.Frame(right, style="Card.TFrame")
         act.pack(fill="x", pady=(0, 8))
@@ -675,9 +743,17 @@ class SkillConfigEditorFrame(ttk.Frame):
         for idx, (fname, lbl) in enumerate(skc.SKILL_ASSET_FIELDS):
             r, c = divmod(idx, 2)
             ttk.Label(ag, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=3)
-            ttk.Entry(ag, textvariable=self._svar(fname), width=15).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
-            )
+            var = self._svar(fname)
+            if fname == "表示アイコン":
+                self._disp_icon_combo = ttk.Combobox(ag, textvariable=var, width=15)
+                self._disp_icon_combo.grid(row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3)
+                var.trace_add("write", lambda *_a: self._on_skill_icon_field_changed())
+            else:
+                ttk.Entry(ag, textvariable=var, width=15).grid(
+                    row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
+                )
+                if fname == "状態アイコン":
+                    var.trace_add("write", lambda *_a: self._on_skill_icon_field_changed())
         ag.columnconfigure(1, weight=1)
         ag.columnconfigure(3, weight=1)
 
@@ -913,6 +989,120 @@ class SkillConfigEditorFrame(ttk.Frame):
                 self._draw_range_canvas()
         except tk.TclError:
             pass
+        if hasattr(self, "_skill_icon_canvas"):
+            try:
+                self._skill_icon_canvas.configure(
+                    bg=self.p.get("canvas_bg", self.p["card"]),
+                    highlightbackground=self.p["border"],
+                )
+            except tk.TclError:
+                pass
+            if self._cur_skill_idx is not None:
+                self._render_skill_icon_preview()
+
+    # ------------------------------------------------------------------ Game Icon Previews
+    def _pick_romfs_dir(self) -> None:
+        picked = filedialog.askdirectory(
+            title="选择游戏完整 RomFS 目录（含 Layout/Textures/Icon_Skill.arc.zst 等）",
+            parent=self,
+        )
+        if not picked:
+            return
+        self.set_romfs_dir(Path(picked))
+        self._set_status(f"已设置素材 RomFS: {picked}")
+
+    def _refresh_icon_combo_values(self) -> None:
+        if self._disp_icon_combo is None:
+            return
+        names = self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL)
+        self._disp_icon_combo.configure(values=names)
+
+    def _draw_icon_checkerboard(self, canvas: tk.Canvas, w: int = 48, h: int = 48, cell: int = 8) -> None:
+        canvas.delete("all")
+        bg = self.p.get("raised", self.p.get("canvas_bg", self.p["card"]))
+        canvas.create_rectangle(0, 0, w, h, fill=bg, outline="")
+
+    def _on_skill_icon_field_changed(self) -> None:
+        if self._suppress_icon_trace or self._cur_skill_idx is None:
+            return
+        self._render_skill_icon_preview()
+
+    def _render_skill_icon_preview(self) -> None:
+        if not self.session or self._cur_skill_idx is None or not hasattr(self, "_skill_icon_canvas"):
+            return
+        tbl = self.session.skill_table()
+        if tbl is None or not (0 <= self._cur_skill_idx < len(tbl.rows)):
+            return
+        row = tbl.rows[self._cur_skill_idx]
+        disp = self._svar("表示アイコン").get().strip()
+        state = self._svar("状態アイコン").get().strip()
+        self._draw_icon_checkerboard(self._skill_icon_canvas, 48, 48)
+        res = self.asset_resolver.load_skill_icon(row.key, disp_icon=disp, state_icon=state)
+        if res is not None and res.pil_image is not None:
+            photo = ga.pil_to_tk_photo(res.pil_image, 42, 42)
+            self._skill_icon_photo = photo
+            self._skill_icon_canvas.create_image(24, 24, image=photo, anchor="center")
+            if res.match_mode == "explicit_fallback":
+                self._skill_icon_meta_lbl.configure(
+                    text=f"⚠ 指定图标「{res.missing_explicit}」不存在，当前显示默认图标: {res.note} ({res.width}×{res.height})",
+                    foreground=self.p["modified"],
+                )
+            else:
+                src_tag = "显式指定" if res.match_mode == "explicit" else "自动匹配"
+                self._skill_icon_meta_lbl.configure(
+                    text=f"游戏内图标: {res.note} ({res.width}×{res.height} · {src_tag} · {res.source_label})",
+                    foreground=self.p["muted"],
+                )
+        else:
+            self._skill_icon_photo = None
+            self._skill_icon_canvas.create_text(24, 24, text="—", fill=self.p["faint"])
+            if not ga.can_decode_bntx():
+                self._skill_icon_meta_lbl.configure(
+                    text=f"游戏内图标: 缺少解码库 ({', '.join(ga.missing_decode_deps())})",
+                    foreground=self.p["muted"],
+                )
+            elif not self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL):
+                self._skill_icon_meta_lbl.configure(
+                    text="游戏内图标: 未找到 Icon_Skill.arc.zst（可点右侧「指定 RomFS…」）",
+                    foreground=self.p["muted"],
+                )
+            elif disp:
+                self._skill_icon_meta_lbl.configure(
+                    text=f"⚠ 指定图标「{disp}」不存在且无默认回退图标",
+                    foreground=self.p["danger"],
+                )
+            else:
+                self._skill_icon_meta_lbl.configure(
+                    text=f"游戏内图标: 无匹配贴图 ({row.key})",
+                    foreground=self.p["muted"],
+                )
+
+    def _load_skill_tree_thumb(self, sid: str, disp: str, state: str) -> tk.PhotoImage | None:
+        key = f"{sid}|{disp}|{state}"
+        if key in self._skill_thumb_refs:
+            return self._skill_thumb_refs[key]
+        img = self.asset_resolver.load_skill_icon_tk(sid, disp_icon=disp, state_icon=state, size=20)
+        if img is not None:
+            self._skill_thumb_refs[key] = img
+        return img
+
+    def _hydrate_skill_thumbs_step(self) -> None:
+        self._skill_thumb_after_id = None
+        if not self.session or not self._skill_thumb_queue:
+            return
+        batch = self._skill_thumb_queue[:32]
+        del self._skill_thumb_queue[:32]
+        for iid, disp_name, sid, disp, state in batch:
+            if not self.skill_tree.exists(iid):
+                continue
+            thumb = self._load_skill_tree_thumb(sid, disp, state)
+            if thumb is not None:
+                try:
+                    self.skill_tree.item(iid, image=thumb, text=f" {disp_name}")
+                except tk.TclError:
+                    pass
+        if self._skill_thumb_queue:
+            self._skill_thumb_after_id = self.after(14, self._hydrate_skill_thumbs_step)
 
     # ------------------------------------------------------------------ Skills Actions
     def _schedule_skill_refresh(self) -> None:
@@ -929,6 +1119,13 @@ class SkillConfigEditorFrame(ttk.Frame):
             except tk.TclError:
                 pass
             self._skill_search_after_id = None
+        if self._skill_thumb_after_id is not None:
+            try:
+                self.after_cancel(self._skill_thumb_after_id)
+            except tk.TclError:
+                pass
+            self._skill_thumb_after_id = None
+        self._skill_thumb_queue.clear()
         self.skill_tree.delete(*self.skill_tree.get_children())
         if not self.session:
             return
@@ -940,6 +1137,8 @@ class SkillConfigEditorFrame(ttk.Frame):
         want_cat = self._skill_cat.get()
         hide_internal = self._hide_internal.get()
         shown = 0
+        pending_thumbs: list[tuple[str, str, str, str, str]] = []
+        has_icon_arc = ga.can_decode_bntx() and bool(self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL))
         for idx, row in enumerate(tbl.rows):
             if hide_internal and _INTERNAL_SKILL_RE.search(row.key):
                 continue
@@ -982,22 +1181,44 @@ class SkillConfigEditorFrame(ttk.Frame):
                 status_txt, tag = "原版", ()
 
             iid = f"S:{idx}"
-            self.skill_tree.insert(
-                "", "end", iid=iid, text=st.zh_name or row.key,
-                values=(st.kind_label, stat_str, status_txt, row.key), tags=tag,
-            )
+            disp_name = st.zh_name or row.key
+            thumb = None
+            if has_icon_arc:
+                d_ic = str(row.values.get("表示アイコン") or "")
+                s_ic = str(row.values.get("状態アイコン") or "")
+                tkey = f"{row.key}|{d_ic}|{s_ic}"
+                thumb = self._skill_thumb_refs.get(tkey)
+                if thumb is None:
+                    if shown < 32:
+                        thumb = self._load_skill_tree_thumb(row.key, d_ic, s_ic)
+                    else:
+                        pending_thumbs.append((iid, disp_name, row.key, d_ic, s_ic))
+            ins_kw: dict[str, Any] = {
+                "iid": iid,
+                "text": f" {disp_name}" if thumb is not None else disp_name,
+                "values": (st.kind_label, stat_str, status_txt, row.key),
+                "tags": tag,
+            }
+            if thumb is not None:
+                ins_kw["image"] = thumb
+            self.skill_tree.insert("", "end", **ins_kw)
             shown += 1
 
         self._skill_count_lbl.configure(text=f"显示 {shown} / {len(tbl.rows)} 条")
         if keep_iid and self.skill_tree.exists(keep_iid):
             self.skill_tree.selection_set(keep_iid)
             self.skill_tree.see(keep_iid)
+        if pending_thumbs:
+            self._skill_thumb_queue = pending_thumbs
+            self._skill_thumb_after_id = self.after(14, self._hydrate_skill_thumbs_step)
 
     def _on_skill_select(self, _e=None) -> None:
         sel = self.skill_tree.selection()
         if not sel or not self.session:
             return
         idx = int(sel[0][2:])
+        if idx == self._cur_skill_idx:
+            return
         self._cur_skill_idx = idx
         self._populate_skill_form(idx)
 
@@ -1049,33 +1270,38 @@ class SkillConfigEditorFrame(ttk.Frame):
             "効果対象": skc.SKILL_EFFECT_TARGET_LABELS,
         }
 
-        for fdef in tbl.fields:
-            uname = fdef.unique_name
-            val = row.values.get(uname, "")
-            if uname in combo_maps:
-                self._svar(uname).set(_format_code_combo(int(val or 0), combo_maps[uname]))
-            elif uname in ("引数１", "引数１#2"):
-                iv = int(val or 0)
-                if iv == 0:
-                    self._svar(uname).set("0 - 无特殊条件")
-                elif iv == 2016:
-                    self._svar(uname).set("2016 - 无任何芙朵拉纹章")
-                elif iv in ic.CREST_CONDITION_MAP:
-                    self._svar(uname).set(f"{iv} - {ic.CREST_CONDITION_MAP[iv][1]}")
+        self._suppress_icon_trace = True
+        try:
+            for fdef in tbl.fields:
+                uname = fdef.unique_name
+                val = row.values.get(uname, "")
+                if uname in combo_maps:
+                    self._svar(uname).set(_format_code_combo(int(val or 0), combo_maps[uname]))
+                elif uname in ("引数１", "引数１#2"):
+                    iv = int(val or 0)
+                    if iv == 0:
+                        self._svar(uname).set("0 - 无特殊条件")
+                    elif iv == 2016:
+                        self._svar(uname).set("2016 - 无任何芙朵拉纹章")
+                    elif iv in ic.CREST_CONDITION_MAP:
+                        self._svar(uname).set(f"{iv} - {ic.CREST_CONDITION_MAP[iv][1]}")
+                    else:
+                        self._svar(uname).set(str(iv))
+                elif uname in ("表示", "攻撃", "有効行動"):
+                    self._svar(uname).set(f"0x{int(val or 0):04x}")
+                elif fdef.ftype in ("string[,]", "data[,]"):
+                    self._svar(uname).set(skc.format_2d_skill_list(val))
+                elif isinstance(val, list):
+                    self._svar(uname).set(", ".join(str(x) for x in val))
+                elif fdef.ftype == "float":
+                    self._svar(uname).set(f"{float(val):.4g}")
                 else:
-                    self._svar(uname).set(str(iv))
-            elif uname in ("表示", "攻撃", "有効行動"):
-                self._svar(uname).set(f"0x{int(val or 0):04x}")
-            elif fdef.ftype in ("string[,]", "data[,]"):
-                self._svar(uname).set(skc.format_2d_skill_list(val))
-            elif isinstance(val, list):
-                self._svar(uname).set(", ".join(str(x) for x in val))
-            elif fdef.ftype == "float":
-                self._svar(uname).set(f"{float(val):.4g}")
-            else:
-                self._svar(uname).set(str(val))
+                    self._svar(uname).set(str(val))
+        finally:
+            self._suppress_icon_trace = False
 
         self._sync_display_checks_from_entry()
+        self._render_skill_icon_preview()
 
         n_lbl = str(row.values.get("名前", ""))
         self._s_name_zh_var.set(self.session.skill_msg_text(n_lbl) if n_lbl else "")

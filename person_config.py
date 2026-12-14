@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import threading
 from typing import Any
@@ -207,12 +208,12 @@ def growth_token_to_iid(tok: str) -> str:
 
 
 def format_rgba_hex(val: int) -> str:
-    """Format a packed u32 color integer as `0xRRGGBBAA` (or `0x00000000`)."""
+    """Format a packed u32 color integer as `0xAABBGGRR` (little-endian RGBA in AssetTable.bin)."""
     return f"0x{(int(val) & 0xFFFFFFFF):08X}"
 
 
 def parse_rgba_hex(text: str | int) -> int:
-    """Parse hex/int color input into an unsigned 32-bit integer."""
+    """Parse hex/int color input into an unsigned 32-bit integer (`0xAABBGGRR`)."""
     if isinstance(text, int):
         return text & 0xFFFFFFFF
     s = str(text).strip()
@@ -221,6 +222,23 @@ def parse_rgba_hex(text: str | int) -> int:
     if s.startswith("#"):
         s = "0x" + s[1:]
     return int(s, 0) & 0xFFFFFFFF
+
+
+def abgr_u32_to_rgba(val: int | str) -> tuple[int, int, int, int]:
+    """Unpack AssetTable little-endian u32 (`0xAABBGGRR`) into `(r, g, b, a)` bytes."""
+    u = parse_rgba_hex(val)
+    return (u & 0xFF, (u >> 8) & 0xFF, (u >> 16) & 0xFF, (u >> 24) & 0xFF)
+
+
+def rgba_to_abgr_u32(r: int, g: int, b: int, a: int = 255) -> int:
+    """Pack `(r, g, b, a)` bytes into AssetTable little-endian u32 (`0xAABBGGRR`)."""
+    return ((a & 0xFF) << 24) | ((b & 0xFF) << 16) | ((g & 0xFF) << 8) | (r & 0xFF)
+
+
+def abgr_u32_to_rgb_hex(val: int | str) -> str:
+    """Convert packed AssetTable color (`0xAABBGGRR`) to Tk `#RRGGBB` color string."""
+    r, g, b, _a = abgr_u32_to_rgba(val)
+    return f"#{r:02X}{g:02X}{b:02X}"
 
 
 @dataclass(frozen=True)
@@ -232,6 +250,20 @@ class PersonRowStatus:
     serial: int
 
 
+class SharedSpinePortraitError(ValueError):
+    """Raised when importing a Spine portrait prefix shared by other characters without explicit confirmation."""
+
+    def __init__(self, face_id: str, shared_pids: list[str]) -> None:
+        self.face_id = face_id
+        self.shared_pids = list(shared_pids)
+        sample = ", ".join(self.shared_pids[:6])
+        more = f" 等共 {len(self.shared_pids)} 名角色" if len(self.shared_pids) > 6 else ""
+        super().__init__(
+            f"Spine 立绘前缀「{face_id}」正被其他角色共享（{sample}{more}），"
+            "已阻止静默覆盖；请使用独立前缀目录，或显式确认覆盖全部共享角色。"
+        )
+
+
 class PersonConfigSession:
     """Editable multi-file session for Route B character mods."""
 
@@ -240,6 +272,7 @@ class PersonConfigSession:
         vanilla_root: Path,
         mod_dir: Path | None = None,
         *,
+        romfs_root: Path | None = None,
         item_skill_session: ic.ItemConfigSession | None = None,
     ) -> None:
         self.vanilla_root = Path(vanilla_root)
@@ -251,6 +284,9 @@ class PersonConfigSession:
         if mod_dir is not None:
             self.mod_data_root = mp.resolve_mod_data_root(Path(mod_dir))
             self.mod_gd = mp.resolve_mod_gamedata_dir(Path(mod_dir))
+        self.romfs_root: Path | None = self._normalize_romfs_root(romfs_root)
+        # Map newly forked FID -> original source FID (for Face*.arc preview fallback & export cloning)
+        self.forked_fid_sources: dict[str, str] = {}
 
         self._session_rev = 0
         self._edit_seq = 0
@@ -355,14 +391,49 @@ class PersonConfigSession:
         # Route B Spine portrait assets: {face_id: source_dir_path}
         self.staged_portraits: dict[str, Path] = {}
         self.existing_mod_portraits: dict[str, Path] = {}
+        self.existing_mod_face_arcs: dict[str, Path] = {}
+        self.last_project_export_report: dict[str, Any] = {"face_arcs": 0, "warnings": []}
         if self.mod_data_root is not None:
             face_root = self.mod_data_root / "UI" / "Face"
             if face_root.is_dir():
                 for child in sorted(face_root.iterdir()):
                     if child.is_dir() and not child.name.startswith("."):
                         self.existing_mod_portraits[child.name] = child
+            self._refresh_existing_mod_face_arcs()
 
         self._rebuild_baseline_caches()
+
+    def _refresh_existing_mod_face_arcs(self) -> None:
+        self.existing_mod_face_arcs.clear()
+        if self.mod_data_root is None:
+            return
+        tex_root = self.mod_data_root / "Layout" / "Textures"
+        if not tex_root.is_dir():
+            return
+        for fname in ("Face.arc.zst", "Face0.arc.zst", "Face1.arc.zst", "Face2.arc.zst", "Face3.arc.zst"):
+            p = tex_root / fname
+            if p.is_file():
+                self.existing_mod_face_arcs[f"Layout/Textures/{fname}"] = p
+
+    @staticmethod
+    def _normalize_romfs_root(path: Path | str | None) -> Path | None:
+        if not path:
+            return None
+        p = Path(path)
+        if not p.exists():
+            return None
+        for cand in (p, p / "romfs", p / "g0-data"):
+            if cand.is_dir() and (
+                (cand / "Layout" / "Textures").is_dir()
+                or (cand / "UI" / "Face").is_dir()
+                or (cand / "GameData").is_dir()
+            ):
+                return cand
+        return p if p.is_dir() else None
+
+    def set_romfs_root(self, romfs_root: Path | str | None) -> None:
+        """Set or clear the external RomFS root used to clone Face*.arc.zst textures for forked FIDs."""
+        self.romfs_root = self._normalize_romfs_root(romfs_root)
 
     # ------------------------------------------------------------------
     # Internal loaders & baseline caches
@@ -787,50 +858,93 @@ class PersonConfigSession:
         steps.sort(key=lambda x: (x["level_num"], x["category"]))
         return steps
 
-    def model_owner_hints(self) -> dict[str, dict[str, str]]:
-        """Map body/head/hair/voice/face IDs to representative character Chinese names."""
-        # Reverse-index AID/PID tokens -> Chinese person name
-        token_owner: dict[str, str] = {}
+    def model_owner_pids(self) -> dict[str, dict[str, list[tuple[str, str, str]]]]:
+        """Map body/head/hair/voice/face IDs to representative `(pid, name_zh, fid_key)` tuples."""
+        # Reverse-index AID/PID tokens -> (pid, Chinese person name, priority)
+        token_owner: dict[str, tuple[str, str, int]] = {}
         for r in self.person_table().rows:
             if not r.key or r.key.startswith("PID_EN_"):
                 continue
             pname = self.person_name(r.key)
-            token_owner.setdefault(r.key, pname)
+            serial = int(r.values.get("通し番号", 0) or 0)
+            prio = 2 if serial > 0 else 1
+            cur = token_owner.get(r.key)
+            if cur is None or prio > cur[2]:
+                token_owner[r.key] = (r.key, pname, prio)
             for tok in str(r.values.get("アセットフラグ", "")).split(","):
                 t = tok.strip()
-                if t and (t not in token_owner or r.values.get("通し番号", 0)):
-                    token_owner[t] = pname
+                if not t:
+                    continue
+                cur = token_owner.get(t)
+                if cur is None or prio > cur[2]:
+                    token_owner[t] = (r.key, pname, prio)
 
-        hints: dict[str, dict[str, list[str]]] = {
+        # Resolve primary FID per person for quick thumbnail lookup
+        pid_fid: dict[str, str] = {}
+        raw_buckets: dict[str, dict[str, list[tuple[int, str, str]]]] = {
             "body": {},
             "head": {},
             "hair": {},
             "voice": {},
             "face": {},
         }
-        app_owners: dict[str, list[str]] = {}
+        app_owners: dict[str, list[tuple[int, str, str]]] = {}
+
+        def _add_entry(
+            target: dict[str, list[tuple[int, str, str]]],
+            key: str,
+            rank: int,
+            pid: str,
+            pname: str,
+        ) -> None:
+            lst = target.setdefault(key, [])
+            for idx, (old_r, old_pid, _old_name) in enumerate(lst):
+                if old_pid == pid:
+                    if rank < old_r:
+                        lst[idx] = (rank, pid, pname)
+                    return
+            lst.append((rank, pid, pname))
+
         for r in self.asset_rules_table().rows:
             conds = r.values.get("条件") or []
-            owners: list[str] = []
+            matched_owners: list[tuple[int, str, str]] = []
             for cl in conds:
+                has_job = any(t.startswith("JID_") for t in cl)
+                has_part3 = "3部" in cl
+                has_default = "デフォルト衣装" in cl
                 for tok in cl:
-                    if tok in token_owner and token_owner[tok] not in owners:
-                        owners.append(token_owner[tok])
-            if not owners:
+                    info = token_owner.get(tok)
+                    if info is None:
+                        continue
+                    pid, pname, prio = info
+                    # Lower rank = better representative owner
+                    if len(cl) == 1:
+                        rank = 0
+                    elif has_default and not has_part3 and not has_job:
+                        rank = 1
+                    elif not has_job and not has_part3:
+                        rank = 2
+                    elif not has_job:
+                        rank = 3
+                    else:
+                        rank = 4
+                    if prio < 2:
+                        rank += 10
+                    matched_owners.append((rank, pid, pname))
+            if not matched_owners:
                 continue
             for field, bucket in (("体モデル", "body"), ("頭モデル", "head"), ("髪モデル", "hair")):
                 val = str(r.values.get(field, ""))
                 if val:
-                    lst = hints[bucket].setdefault(val, [])
-                    for o in owners:
-                        if o not in lst and len(lst) < 3:
-                            lst.append(o)
+                    for rank, pid, pname in matched_owners:
+                        _add_entry(raw_buckets[bucket], val, rank, pid, pname)
             app_ref = str(r.values.get("容姿", ""))
             if app_ref:
-                lst = app_owners.setdefault(app_ref, [])
-                for o in owners:
-                    if o not in lst and len(lst) < 3:
-                        lst.append(o)
+                fid_norm = app_ref if app_ref.startswith("FID_") else f"FID_{app_ref}"
+                for rank, pid, pname in matched_owners:
+                    _add_entry(app_owners, app_ref, rank, pid, pname)
+                    if rank <= 2 and pid not in pid_fid:
+                        pid_fid[pid] = fid_norm
 
         for r in self.asset_appearance_table().rows:
             owners = app_owners.get(r.key.removeprefix("FID_"), []) or app_owners.get(r.key, [])
@@ -839,20 +953,40 @@ class PersonConfigSession:
             v = str(r.values.get("ボイス", ""))
             f = str(r.values.get("フェイス", "")).partition("_")[0]
             if v:
-                lst = hints["voice"].setdefault(v, [])
-                for o in owners:
-                    if o not in lst and len(lst) < 3:
-                        lst.append(o)
+                for rank, pid, pname in owners:
+                    _add_entry(raw_buckets["voice"], v, rank, pid, pname)
             if f:
-                lst = hints["face"].setdefault(f, [])
-                for o in owners:
-                    if o not in lst and len(lst) < 3:
-                        lst.append(o)
+                for rank, pid, pname in owners:
+                    _add_entry(raw_buckets["face"], f, rank, pid, pname)
 
-        return {
-            bucket: {k: "/".join(v) for k, v in mp_dict.items()}
-            for bucket, mp_dict in hints.items()
-        }
+        out: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
+        for bucket, mp_dict in raw_buckets.items():
+            b_out: dict[str, list[tuple[str, str, str]]] = {}
+            for code, lst in mp_dict.items():
+                lst.sort(key=lambda x: (x[0], x[1]))
+                top = lst[:3]
+                b_out[code] = [
+                    (pid, pname, pid_fid.get(pid, f"FID_{pid.removeprefix('PID_')}"))
+                    for _rank, pid, pname in top
+                ]
+            out[bucket] = b_out
+        return out
+
+    def model_owner_hints(self) -> dict[str, dict[str, str]]:
+        """Map body/head/hair/voice/face IDs to representative character Chinese names."""
+        by_pids = self.model_owner_pids()
+        out: dict[str, dict[str, str]] = {}
+        for bucket, mp_dict in by_pids.items():
+            b_out: dict[str, str] = {}
+            for code, entries in mp_dict.items():
+                names: list[str] = []
+                for _pid, pname, _fid in entries:
+                    if pname not in names:
+                        names.append(pname)
+                if names:
+                    b_out[code] = "/".join(names)
+            out[bucket] = b_out
+        return out
 
     def resolve_value_hint(self, field_name: str, val: Any) -> str:
         """Return Chinese name / effect hint for any Person.bin raw field value."""
@@ -1033,15 +1167,386 @@ class PersonConfigSession:
                 out.append(r)
         return out
 
+    def _direct_asset_tokens_for_person(self, pid: str) -> set[str]:
+        """Return tokens directly declared on `pid` (its PID and `アセットフラグ`, excluding `アセット流用`)."""
+        tokens: set[str] = {pid} if pid else set()
+        row = self.find_person_row(pid)
+        if row is not None:
+            raw_flags = str(row.values.get("アセットフラグ", ""))
+            for part in raw_flags.split(","):
+                p = part.strip()
+                if p:
+                    tokens.add(p)
+        return tokens
+
+    def _token_to_person_pids(self) -> dict[str, set[str]]:
+        """Cached reverse index: effective asset token -> set of all Person.bin PIDs using it."""
+        cache_key = (id(self.cur_bins["person"]), self._edit_seq)
+        cached = getattr(self, "_tok_users_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        person_by_pid = {r.key: r for r in self.person_table().rows if r.key}
+        tok_users: dict[str, set[str]] = {}
+        for pid in person_by_pid:
+            seen_p: set[str] = set()
+            cur = pid
+            while cur and cur not in seen_p:
+                seen_p.add(cur)
+                tok_users.setdefault(cur, set()).add(pid)
+                prow = person_by_pid.get(cur)
+                if prow is None:
+                    break
+                raw_flags = str(prow.values.get("アセットフラグ", ""))
+                if raw_flags:
+                    for part in raw_flags.split(","):
+                        p = part.strip()
+                        if p:
+                            tok_users.setdefault(p, set()).add(pid)
+                cur = str(prow.values.get("アセット流用", ""))
+        self._tok_users_cache = (cache_key, tok_users)
+        return tok_users
+
+    def _is_canonical_token_owner(self, pid: str, tok: str) -> bool:
+        """Return True when `pid` is the sole user or canonical base owner of `tok`."""
+        tok_users = self._token_to_person_pids()
+        users = tok_users.get(tok, set())
+        if not users or users == {pid}:
+            return True
+        prow = self.find_person_row(pid)
+        if prow is None or str(prow.values.get("アセット流用", "")).strip():
+            return False
+        suffix = pid.removeprefix("PID_")
+        if tok == pid:
+            # Base PID is canonical owner if all other users only inherit it via アセット流用
+            return True
+        if tok == f"AID_{suffix}" and tok in self._direct_asset_tokens_for_person(pid):
+            # Canonical base owner (e.g. PID_カイ owns AID_カイ; PID_冥将_カイ does not)
+            return True
+        return False
+
+    def _rule_sharing_mode(self, rule: gb.Row, pid: str) -> str:
+        """Classify how `rule` is shared relative to `pid`:
+        - `'exclusive'`: safe to edit in-place for `pid`
+        - `'multi_clause'`: rule also contains clauses for other characters
+        - `'inherited'`: rule matches `pid` only through `アセット流用` inherited tokens
+        - `'shared_aid'`: rule matches a shared `AID_*` token that `pid` does not canonically own
+        """
+        tokens = self._asset_tokens_for_person(pid)
+        direct_tokens = self._direct_asset_tokens_for_person(pid)
+        conds = rule.values.get("条件") or []
+        if not conds:
+            return "shared_aid"
+        if not all(any(tok in tokens for tok in cl) for cl in conds):
+            return "multi_clause"
+        if not any(any(tok in direct_tokens for tok in cl) for cl in conds):
+            return "inherited"
+        # Check whether every clause is anchored by a direct token owned canonically by `pid`
+        for cl in conds:
+            direct_hits = [tok for tok in cl if tok in direct_tokens]
+            if not direct_hits:
+                return "inherited"
+            if not any(self._is_canonical_token_owner(pid, tok) for tok in direct_hits):
+                return "shared_aid"
+        return "exclusive"
+
+    def _is_appearance_shared(self, app_ref: str, pid: str, *, own_rule: gb.Row | None = None) -> bool:
+        """Return True when `app_ref` (`容姿` / `FID_*`) is referenced by any conditional rule not exclusive to `pid`."""
+        if not app_ref:
+            return False
+        bare = app_ref.removeprefix("FID_")
+        fid = f"FID_{bare}"
+        targets = {bare, fid}
+        for r in self.asset_rules_table().rows:
+            ref = str(r.values.get("容姿", "")).strip()
+            if ref not in targets:
+                continue
+            conds = r.values.get("条件") or []
+            if not conds:
+                continue
+            if r is own_rule:
+                if self._rule_sharing_mode(r, pid) != "exclusive":
+                    return True
+                continue
+            if self._rule_sharing_mode(r, pid) != "exclusive":
+                return True
+        return False
+
+    def _next_unique_appearance_ref(self, base_suffix: str) -> str:
+        """Allocate a fresh `容姿` reference name whose `FID_<name>` does not collide with existing rows."""
+        existing = {r.key for r in self.asset_appearance_table().rows if r.key}
+        cand = base_suffix
+        n = 2
+        while f"FID_{cand}" in existing or cand in existing:
+            cand = f"{base_suffix}_{n}"
+            n += 1
+        return cand
+
+    def _rule_matching_person_pids(self, rule: gb.Row) -> set[str]:
+        """Return all Person.bin PIDs whose effective asset tokens match at least one clause in `rule`."""
+        tok_users = self._token_to_person_pids()
+        matched: set[str] = set()
+        for cl in (rule.values.get("条件") or []):
+            # All person-identifying tokens in this clause must be present on a character for the clause to match it
+            clause_pid_sets = [tok_users[tok] for tok in cl if tok in tok_users]
+            if not clause_pid_sets:
+                continue
+            common = set(clause_pid_sets[0])
+            for s in clause_pid_sets[1:]:
+                common &= s
+            matched |= common
+        return matched
+
+    @staticmethod
+    def _is_rule_exclusive_to_tokens(rule: gb.Row, tokens: set[str]) -> bool:
+        """Return True iff every condition clause in `rule` references at least one token of this character."""
+        conds = rule.values.get("条件") or []
+        return bool(conds) and all(any(tok in tokens for tok in cl) for cl in conds)
+
+    @staticmethod
+    def _pick_primary_asset_rule(
+        tokens: set[str],
+        idx_rules: list[tuple[int, gb.Row]],
+        direct_tokens: set[str] | None = None,
+        pid: str = "",
+    ) -> gb.Row | None:
+        if not idx_rules:
+            return None
+        avoid_tokens = {"3部", "SID_冥界兵", "AID_方尖塔", "Spine", "ダンジョン", "デモ", "!デフォルト衣装"}
+
+        def _score(idx_row: tuple[int, gb.Row]) -> tuple[int, int, int, int, int, int, int, int]:
+            idx, r = idx_row
+            conds = r.values.get("条件") or []
+            matching_clauses = [cl for cl in conds if any(tok in tokens for tok in cl)]
+            exact_base = any(cl and all(tok in tokens for tok in cl) for cl in matching_clauses)
+            exclusive = bool(conds) and len(matching_clauses) == len(conds)
+            own_pid_all_pen = 0 if (pid and conds and all(pid in cl for cl in conds)) else 1
+            direct_pen = 0 if (direct_tokens is None or any(any(tok in direct_tokens for tok in cl) for cl in matching_clauses)) else 1
+            has_app = bool(r.values.get("容姿"))
+            has_head = bool(r.values.get("頭モデル"))
+            has_hair = bool(r.values.get("髪モデル"))
+            has_body = bool(r.values.get("体モデル"))
+            has_visual = has_app or has_head or has_hair or has_body
+
+            best_clause_pen = 999
+            min_clause_len = 99
+            for cl in matching_clauses:
+                pen = 0
+                if any(t.startswith("JID_") for t in cl):
+                    pen += 50
+                if any(t in avoid_tokens for t in cl):
+                    pen += 20
+                if any(t.startswith("!") for t in cl):
+                    pen += 5
+                if pen < best_clause_pen or (pen == best_clause_pen and len(cl) < min_clause_len):
+                    best_clause_pen = pen
+                    min_clause_len = len(cl)
+
+            if exact_base and has_visual:
+                tier = 0
+            elif has_app and best_clause_pen < 20:
+                tier = 1
+            elif has_head and best_clause_pen < 20:
+                tier = 2
+            elif has_app:
+                tier = 3
+            elif has_visual and best_clause_pen < 50:
+                tier = 4
+            elif has_visual:
+                tier = 5
+            else:
+                tier = 6
+            richness = -(int(has_app) * 4 + int(has_head) * 2 + int(has_hair) + int(has_body))
+            shared_pen = 0 if exclusive else 1
+            return (tier, own_pid_all_pen, direct_pen, shared_pen, best_clause_pen, min_clause_len, richness, idx)
+
+        return min(idx_rules, key=_score)[1]
+
     def find_primary_asset_rule(self, pid: str) -> gb.Row | None:
         rules = self.find_asset_rules_for_person(pid)
         if not rules:
             return None
-        # Prefer a rule that defines head/body/hair or 容姿
-        for r in rules:
-            if r.values.get("容姿") or r.values.get("頭モデル") or r.values.get("体モデル"):
-                return r
-        return rules[0]
+        tokens = self._asset_tokens_for_person(pid)
+        direct_tokens = self._direct_asset_tokens_for_person(pid)
+        return self._pick_primary_asset_rule(tokens, list(enumerate(rules)), direct_tokens=direct_tokens, pid=pid)
+
+    def person_fid_map(self) -> dict[str, str]:
+        """Build a fast token-indexed `PID -> real FID_*` mapping across all Person.bin rows."""
+        cache_key = (id(self.cur_bins["person"]), id(self.cur_bins["asset"]), self._edit_seq)
+        cached = getattr(self, "_fid_map_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+
+        # 1. Index AssetTable rules by every condition token once: O(R)
+        tok_to_rules: dict[str, list[tuple[int, gb.Row]]] = {}
+        for idx, r in enumerate(self.asset_rules_table().rows):
+            seen_toks: set[str] = set()
+            for cl in (r.values.get("条件") or []):
+                for tok in cl:
+                    if tok and tok not in seen_toks:
+                        seen_toks.add(tok)
+                        tok_to_rules.setdefault(tok, []).append((idx, r))
+
+        # 2. Index appearance table keys once: O(A)
+        app_keys: dict[str, str] = {}
+        for ar in self.asset_appearance_table().rows:
+            if ar.key:
+                app_keys[ar.key] = ar.key
+                if ar.key.startswith("FID_"):
+                    app_keys[ar.key.removeprefix("FID_")] = ar.key
+
+        # 3. Pre-index Person.bin rows by PID for O(1) アセット流用 traversal
+        person_by_pid = {r.key: r for r in self.person_table().rows if r.key}
+
+        fid_map: dict[str, str] = {}
+        eff_tok_fid_cache: dict[tuple[frozenset[str], frozenset[str], str], str] = {}
+        for pid in person_by_pid:
+            prow0 = person_by_pid[pid]
+            direct_tokens: set[str] = {pid}
+            raw_flags0 = str(prow0.values.get("アセットフラグ", ""))
+            if raw_flags0:
+                for part in raw_flags0.split(","):
+                    p = part.strip()
+                    if p:
+                        direct_tokens.add(p)
+
+            tokens: set[str] = set(direct_tokens)
+            seen_p: set[str] = {pid}
+            cur = str(prow0.values.get("アセット流用", ""))
+            while cur and cur not in seen_p:
+                seen_p.add(cur)
+                tokens.add(cur)
+                prow = person_by_pid.get(cur)
+                if prow is None:
+                    break
+                raw_flags = str(prow.values.get("アセットフラグ", ""))
+                if raw_flags:
+                    for part in raw_flags.split(","):
+                        p = part.strip()
+                        if p:
+                            tokens.add(p)
+                cur = str(prow.values.get("アセット流用", ""))
+
+            eff_all = frozenset(t for t in tokens if t in tok_to_rules)
+            if not eff_all:
+                continue
+            eff_direct = frozenset(t for t in direct_tokens if t in tok_to_rules)
+            eff_pid = pid if pid in tok_to_rules else ""
+            ck = (eff_all, eff_direct, eff_pid)
+            cached_fid = eff_tok_fid_cache.get(ck)
+            if cached_fid is None:
+                cand_by_idx: dict[int, gb.Row] = {}
+                for tok in eff_all:
+                    for idx, r in tok_to_rules[tok]:
+                        cand_by_idx[idx] = r
+                rule = self._pick_primary_asset_rule(
+                    set(eff_all),
+                    sorted(cand_by_idx.items()),
+                    direct_tokens=set(eff_direct),
+                    pid=eff_pid,
+                )
+                app_ref = str(rule.values.get("容姿", "")).strip() if rule is not None else ""
+                cached_fid = (
+                    app_keys.get(app_ref) or (app_ref if app_ref.startswith("FID_") else f"FID_{app_ref}")
+                    if app_ref
+                    else ""
+                )
+                eff_tok_fid_cache[ck] = cached_fid
+            if cached_fid:
+                fid_map[pid] = cached_fid
+
+        self._fid_map_cache = (cache_key, fid_map)
+        return fid_map
+
+    def find_default_body_rule(
+        self,
+        pid: str,
+        *,
+        primary_rule: gb.Row | None = None,
+        exclude_rule: gb.Row | None = None,
+    ) -> gb.Row | None:
+        """Find the default-outfit body rule (e.g. `['AID_カイ', 'デフォルト衣装']`) by condition structure.
+
+        Locates canonical default-outfit body slots even when `体モデル` has been cleared to `""`,
+        so clearing and re-filling always target the same rule and multi-variant characters (e.g.
+        `PID_イシュマール` 男/女 身体A..E) stay locked to their deterministic primary variant.
+        """
+        rules = self.find_asset_rules_for_person(pid)
+        if not rules:
+            return None
+        tokens = self._asset_tokens_for_person(pid)
+        allowed_extra = {"デフォルト衣装", "JID_無職", "デモ", "拠点"}
+        variant_extra = {"男", "女", "身体A", "身体B", "身体C", "身体D", "身体E"}
+        avoid_tokens = {"3部", "SID_冥界兵", "AID_方尖塔", "ダンジョン", "!デフォルト衣装"}
+
+        # Match primary_rule gender token (e.g. 男/女 for PID_イシュマール) when present
+        pref_gender = ""
+        pr = primary_rule if primary_rule is not None else self.find_primary_asset_rule(pid)
+        if pr is not None:
+            for cl in (pr.values.get("条件") or []):
+                if any(tok in tokens for tok in cl):
+                    if "男" in cl:
+                        pref_gender = "男"
+                        break
+                    if "女" in cl:
+                        pref_gender = "女"
+                        break
+
+        cands: list[tuple[int, int, int, int, int, gb.Row]] = []
+        for idx, r in enumerate(rules):
+            if exclude_rule is not None and r is exclude_rule:
+                continue
+            has_body = bool(r.values.get("体モデル"))
+            is_non_body_slot = bool(
+                r.values.get("頭モデル")
+                or r.values.get("髪モデル")
+                or r.values.get("容姿")
+                or r.values.get("アニメ")
+            )
+            conds = r.values.get("条件") or []
+            mode = self._rule_sharing_mode(r, pid)
+            has_own_pid = bool(pid) and all(pid in cl for cl in conds) and bool(conds)
+            # Own PID override rule (created for inheriting/shared-AID variants) beats inherited rules
+            if has_own_pid and mode == "exclusive":
+                owner_pen = 0
+            elif mode == "exclusive":
+                owner_pen = 1
+            elif mode == "multi_clause":
+                owner_pen = 2
+            else:
+                owner_pen = 3
+
+            for cl in conds:
+                if not any(tok in tokens for tok in cl):
+                    continue
+                if any(t in avoid_tokens or (t.startswith("JID_") and t != "JID_無職") for t in cl):
+                    continue
+                extras = [t for t in cl if t not in tokens]
+                gender_pen = 0
+                if pref_gender and (("男" in extras) or ("女" in extras)):
+                    gender_pen = 0 if pref_gender in extras else 1
+
+                # True default-outfit body slot: eligible even when 体モデル is empty ("")
+                if not is_non_body_slot and extras == ["デフォルト衣装"]:
+                    cands.append((owner_pen, 0, gender_pen, len(cl), idx, r))
+                elif (
+                    not is_non_body_slot
+                    and "デフォルト衣装" in extras
+                    and all(t in ({"デフォルト衣装"} | variant_extra) for t in extras)
+                ):
+                    cands.append((owner_pen, 1, gender_pen, len(cl), idx, r))
+                elif has_body:
+                    if not extras:
+                        cands.append((owner_pen, 2, gender_pen, len(cl), idx, r))
+                    elif "デフォルト衣装" in extras and all(t in (allowed_extra | variant_extra) for t in extras):
+                        cands.append((owner_pen, 3, gender_pen, len(cl), idx, r))
+                    elif all(t in allowed_extra for t in extras):
+                        cands.append((owner_pen, 4, gender_pen, len(cl), idx, r))
+                    elif "デフォルト衣装" in extras:
+                        cands.append((owner_pen, 5, gender_pen, len(cl), idx, r))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+        return cands[0][5]
 
     def find_appearance_row(self, fid_or_name: str) -> gb.Row | None:
         if not fid_or_name:
@@ -1052,35 +1557,110 @@ class PersonConfigSession:
                 return r
         return None
 
+    def resolve_face_arc_fallback_fid(self, pid: str, fid_key: str) -> str:
+        """Return source FID to fall back to when a newly forked FID has no texture yet in `Face*.arc.zst`."""
+        fid_norm = fid_key if fid_key.startswith("FID_") else (f"FID_{fid_key}" if fid_key else "")
+        if not fid_norm:
+            return ""
+        src = self.forked_fid_sources.get(fid_norm, "")
+        if src and src != fid_norm:
+            return src
+        return ""
+
+    def find_persons_using_face_prefix(self, face_prefix: str) -> list[str]:
+        """Return all character PIDs whose primary `容姿情報` loads the given Spine `UI/Face/<face_prefix>/` bundle."""
+        pref = str(face_prefix or "").strip()
+        if not pref:
+            return []
+        matching_fids: set[str] = set()
+        for r in self.asset_appearance_table().rows:
+            f_val = str(r.values.get("フェイス", "")).strip()
+            if f_val and (f_val == pref or f_val.startswith(f"{pref}_")):
+                matching_fids.add(r.key)
+        if not matching_fids:
+            return []
+        fid_map = self.person_fid_map()
+        return [
+            r.key
+            for r in self.person_table().rows
+            if r.key and fid_map.get(r.key) in matching_fids
+        ]
+
+    @staticmethod
+    def detect_spine_dir_face_id(src_dir: Path) -> str:
+        """Detect the native Spine bundle prefix from `<dir>/*.spdb` (or folder name fallback)."""
+        p = Path(src_dir)
+        if p.is_dir():
+            spdb_files = sorted(
+                f for f in p.iterdir()
+                if f.is_file() and f.suffix == ".spdb" and not f.name.startswith("._")
+            )
+            if len(spdb_files) == 1:
+                return spdb_files[0].stem
+            for f in spdb_files:
+                if f.stem == p.name:
+                    return f.stem
+            if spdb_files:
+                return spdb_files[0].stem
+        return p.name
+
     def linked_asset_summary(self, pid: str) -> dict[str, Any]:
         rule = self.find_primary_asset_rule(pid)
+        default_body = self.find_default_body_rule(pid, primary_rule=rule)
+        if rule is not None and rule.values.get("体モデル"):
+            body_rule = rule
+        else:
+            body_rule = default_body
         app_ref = str(rule.values.get("容姿", "")) if rule is not None else ""
         app_row = self.find_appearance_row(app_ref)
-        face_id = str(app_row.values.get("フェイス", "")) if app_row is not None else ""
+        fid_key = app_row.key if app_row is not None else (
+            app_ref if app_ref.startswith("FID_") else (f"FID_{app_ref}" if app_ref else f"FID_{pid.removeprefix('PID_')}")
+        )
+        fallback_fid = self.resolve_face_arc_fallback_fid(pid, fid_key)
+        face_id = str(app_row.values.get("フェイス", "")).strip() if app_row is not None else ""
         voice = str(app_row.values.get("ボイス", "")) if app_row is not None else ""
         face_prefix = face_id.partition("_")[0] if face_id else ""
-        spine_dir = self.staged_portraits.get(face_prefix) or self.existing_mod_portraits.get(face_prefix)
+        spine_dir = (
+            self.staged_portraits.get(face_id)
+            or (self.staged_portraits.get(face_prefix) if face_prefix else None)
+            or self.existing_mod_portraits.get(face_id)
+            or (self.existing_mod_portraits.get(face_prefix) if face_prefix else None)
+        )
+        spine_staged = (face_id in self.staged_portraits) or (bool(face_prefix) and face_prefix in self.staged_portraits)
+
+        def _fval(r: gb.Row | None, k: str, default: float) -> float:
+            if r is None:
+                return default
+            v = r.values.get(k)
+            return float(v) if v is not None else default
+
         return {
             "rule": rule,
+            "body_rule": body_rule,
             "appearance_ref": app_ref,
             "appearance_row": app_row,
+            "fid_key": fid_key,
+            "fallback_fid": fallback_fid,
             "face_id": face_id,
             "voice": voice,
-            "body_model": str(rule.values.get("体モデル", "")) if rule else "",
+            "body_model": str(body_rule.values.get("体モデル", "")) if body_rule else "",
             "head_model": str(rule.values.get("頭モデル", "")) if rule else "",
             "hair_model": str(rule.values.get("髪モデル", "")) if rule else "",
             "anime": list(rule.values.get("アニメ", [])) if rule else [],
             "face_anime": str(rule.values.get("表情アニメ", "")) if rule else "",
-            "body_scale": float(rule.values.get("全身", 1.0)) if rule else 1.0,
-            "head_scale": float(rule.values.get("頭", 1.0)) if rule else 1.0,
+            "body_scale": _fval(rule, "全身", 1.0),
+            "head_scale": _fval(rule, "頭", 1.0),
             "skin_color": int(rule.values.get("肌カラー", 0)) if rule else 0,
             "hair_color": int(rule.values.get("髪カラー", 0)) if rule else 0,
             "eye_color": int(rule.values.get("目基本色", 0)) if rule else 0,
             "mask0": int(rule.values.get("マスク０", 0)) if rule else 0,
             "mask1": int(rule.values.get("マスク１", 0)) if rule else 0,
             "mask2": int(rule.values.get("マスク２", 0)) if rule else 0,
+            "eye_level": (_fval(app_row, "EyeLevelX", -1.0), _fval(app_row, "EyeLevelY", -1.0)),
+            "eye_center": (_fval(app_row, "EyeCenterX", -1.0), _fval(app_row, "EyeCenterY", -1.0)),
+            "face_center": (_fval(app_row, "FaceCenterX", -1.0), _fval(app_row, "FaceCenterY", -1.0)),
             "spine_dir": str(spine_dir) if spine_dir else "",
-            "spine_staged": face_prefix in self.staged_portraits,
+            "spine_staged": spine_staged,
         }
 
     def available_model_catalog(self) -> dict[str, list[str]]:
@@ -1137,6 +1717,75 @@ class PersonConfigSession:
     # Creation / Cloning (Route B One-Click Scaffolding)
     # ------------------------------------------------------------------
 
+    def validate_new_character_identifiers(
+        self,
+        new_pid: str,
+        short_ident: str,
+        *,
+        allocate_serial: bool = False,
+        clone_growth: bool = True,
+        clone_profile: bool = True,
+        clone_asset: bool = True,
+    ) -> list[str]:
+        """Validate PID, short identifier (ASCII for MSBT labels), and all auto-generated linked IDs."""
+        errs = ma.check_pid_hash_collisions(self.cur_bins["person"], new_pid, require_ascii=True)
+        if errs:
+            return errs
+        suffix = new_pid.removeprefix("PID_")
+        short = short_ident.strip() or suffix
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", short):
+            errs.append(
+                f"短标识符 (識別子) 仅支持 ASCII 字母、数字、下划线和连字符（MSBT 标签需为 ASCII 编码）: {short!r}"
+            )
+            return errs
+
+        new_mpid = f"MPID_{suffix}"
+        if any(str(r.values.get("名前", "")) == new_mpid for r in self.person_table().rows):
+            errs.append(f"生成的名称键已存在: {new_mpid}")
+        elif self.msg_docs.get("person") is not None and new_mpid in self.msg_docs["person"].get_texts():
+            errs.append(f"生成的 Person.msbt 标签已存在: {new_mpid}")
+
+        if allocate_serial:
+            new_rid = f"RID_{suffix}"
+            if any(r.key == new_rid for r in self.reliance_matrix_table().rows):
+                errs.append(f"生成的支援关系标识已存在: {new_rid}")
+
+        if clone_asset:
+            aid_token = f"AID_{suffix}"
+            fid_key = f"FID_{suffix}"
+            if any(r.key == aid_token for r in self.asset_condset_table().rows):
+                errs.append(f"生成的外观条件集已存在: {aid_token}")
+            if any(r.key == fid_key for r in self.asset_appearance_table().rows):
+                errs.append(f"生成的容姿标识已存在: {fid_key}")
+
+        if clone_growth:
+            new_lid = f"LID_{suffix}"
+            new_glid = f"GLID_{suffix}"
+            if any(g.name == new_lid for g in self.growth_learn_table().groups):
+                errs.append(f"生成的技能习得组已存在: {new_lid}")
+            if any(g.name == new_glid for g in self.growth_list_table().groups):
+                errs.append(f"生成的成长列表组已存在: {new_glid}")
+
+        if clone_profile:
+            new_prfid = f"PRF_{suffix}"
+            if any(r.key == new_prfid for r in self.profile_table().rows):
+                errs.append(f"生成的档案标识已存在: {new_prfid}")
+            roster_doc = self.msg_docs.get("roster")
+            if roster_doc is not None:
+                r_texts = roster_doc.get_texts()
+                for lbl in (
+                    f"MID_Roster_Position_{short}_001",
+                    f"MID_Roster_Hobby_{short}_001",
+                    f"MID_Roster_Like_{short}_001",
+                    f"MID_Roster_Dislike_{short}_001",
+                    f"MID_Roster_Career_{short}_001",
+                ):
+                    if lbl in r_texts:
+                        errs.append(f"生成的 Roster.msbt 标签已存在: {lbl}")
+                        break
+
+        return errs
+
     def clone_or_create_person(
         self,
         template_pid: str,
@@ -1148,12 +1797,20 @@ class PersonConfigSession:
         face_id: str | None = None,
         voice_id: str | None = None,
         spine_dir: Path | None = None,
+        allow_shared_spine_overwrite: bool = False,
         clone_growth: bool = True,
         clone_profile: bool = True,
         clone_asset: bool = True,
     ) -> dict[str, Any]:
         """Create a brand-new playable/NPC character by cloning a template Person + Route B linked records."""
-        errs = ma.check_pid_hash_collisions(self.cur_bins["person"], new_pid)
+        errs = self.validate_new_character_identifiers(
+            new_pid,
+            short_ident,
+            allocate_serial=allocate_serial,
+            clone_growth=clone_growth,
+            clone_profile=clone_profile,
+            clone_asset=clone_asset,
+        )
         if errs:
             raise ValueError("；".join(errs))
 
@@ -1165,153 +1822,215 @@ class PersonConfigSession:
         suffix = new_pid.removeprefix("PID_")
         new_mpid = f"MPID_{suffix}"
 
-        ptbl = self.person_table()
-        new_row = copy.deepcopy(tpl_row)
-        new_row.key = new_pid
-        new_row.idx = len(ptbl.rows)
-        max_excel = max((r.excel_row for r in ptbl.rows), default=0)
-        new_row.excel_row = max_excel + 1
-
-        new_row.values["名前"] = new_mpid
-        new_row.values["識別子"] = short
-        new_row.values["オリジナル"] = ""
-        new_row.values["プリセット"] = ""
-        new_row.values["アセット流用"] = ""
-
-        # Serial slot & Reliance matrix expansion
-        assigned_serial = 0
-        new_rid = ""
         if allocate_serial:
             slots = ma.available_serial_slots(self.cur_bins["person"])
             if not slots:
                 raise ValueError("Person.通し番号 已无可用空位")
-            assigned_serial = slots[0]
-            new_row.values["通し番号"] = assigned_serial
-            new_rid = f"RID_{suffix}"
-            new_row.values["支援関係"] = new_rid
-            self._append_reliance_row(new_rid)
         else:
-            new_row.values["通し番号"] = 0
-            new_row.values["支援関係"] = ""
+            slots = []
 
-        # AssetTable: AID_<suffix>, FID_<suffix>, and cloned visual rule
+        # Pre-validate Spine portrait directory & shared-prefix guard BEFORE mutating any table/session state
+        tpl_asset = self.linked_asset_summary(template_pid) if clone_asset else {}
+        chosen_voice = (
+            voice_id if voice_id is not None else (tpl_asset.get("voice") or "Kai0")
+        ) if clone_asset else ""
+        chosen_face = ""
+        spine_stage_id = ""
+        spine_src_path: Path | None = None
         if clone_asset:
-            aid_token = f"AID_{suffix}"
-            fid_key = f"FID_{suffix}"
-            new_row.values["アセットフラグ"] = aid_token
+            if spine_dir is not None:
+                spine_src_path = Path(spine_dir)
+                detected_face = self.detect_spine_dir_face_id(spine_src_path)
+                raw_face = (face_id or "").strip()
+                if not raw_face:
+                    chosen_face = detected_face
+                    spine_stage_id = detected_face
+                elif raw_face == detected_face or raw_face.startswith(f"{detected_face}_"):
+                    chosen_face = raw_face
+                    spine_stage_id = detected_face
+                else:
+                    chosen_face = raw_face
+                    spine_stage_id = raw_face
+                if not spine_stage_id:
+                    raise ValueError("无法确定 Spine 立绘目录前缀名")
+                ma.validate_spine_portrait_dir(spine_src_path, expected_face_id=spine_stage_id)
+                sharers = self.find_persons_using_face_prefix(spine_stage_id)
+                if sharers and not allow_shared_spine_overwrite:
+                    raise SharedSpinePortraitError(spine_stage_id, sharers)
+            else:
+                chosen_face = (face_id if face_id is not None else (tpl_asset.get("face_id") or f"{suffix}Port")).strip()
 
-            tpl_asset = self.linked_asset_summary(template_pid)
-            chosen_voice = voice_id if voice_id is not None else (tpl_asset["voice"] or "Kai0")
-            chosen_face = face_id if face_id is not None else (tpl_asset["face_id"] or f"{suffix}Port")
+        # Transactional snapshot: roll back all bins, MSBT docs, dirty flags, staged portraits on any failure
+        snap_bins = {k: copy.deepcopy(v) for k, v in self.cur_bins.items()}
+        snap_dirty_bins = dict(self.dirty_bins)
+        snap_dirty_msgs = dict(self.dirty_msgs)
+        snap_msg_docs = {k: copy.deepcopy(v) for k, v in self.msg_docs.items()}
+        snap_staged = dict(self.staged_portraits)
+        snap_forked = dict(self.forked_fid_sources)
+        snap_edit_seq = self._edit_seq
 
-            # Add 条件セット entry if not present
-            ctbl = self.asset_condset_table()
-            if not any(r.key == aid_token for r in ctbl.rows):
-                crow = gb.Row(
-                    key=aid_token,
-                    idx=len(ctbl.rows),
-                    kind_flag=1,
-                    sub_flag=0,
-                    excel_row=max((r.excel_row for r in ctbl.rows), default=0) + 1,
-                    extra_q3=0,
-                    values={"条件": []},
-                    in_sheet_tbl=True,
-                )
-                ctbl.rows.append(crow)
+        try:
+            ptbl = self.person_table()
+            new_row = copy.deepcopy(tpl_row)
+            new_row.key = new_pid
+            new_row.idx = len(ptbl.rows)
+            max_excel = max((r.excel_row for r in ptbl.rows), default=0)
+            new_row.excel_row = max_excel + 1
 
-            # Add 容姿情報 entry
-            atbl = self.asset_appearance_table()
-            tpl_app = tpl_asset["appearance_row"] or atbl.rows[0]
-            new_app = copy.deepcopy(tpl_app)
-            new_app.key = fid_key
-            new_app.idx = len(atbl.rows)
-            new_app.excel_row = max((r.excel_row for r in atbl.rows), default=0) + 1
-            new_app.values["ボイス"] = chosen_voice
-            new_app.values["フェイス"] = chosen_face
-            atbl.rows.append(new_app)
+            new_row.values["名前"] = new_mpid
+            new_row.values["識別子"] = short
+            new_row.values["オリジナル"] = ""
+            new_row.values["プリセット"] = ""
+            new_row.values["アセット流用"] = ""
 
-            # Add アセットテーブル rule with unique sheet key for G0TP .plan compatibility
-            rtbl = self.asset_rules_table()
-            tpl_rule = tpl_asset["rule"] or rtbl.rows[0]
-            new_rule = copy.deepcopy(tpl_rule)
-            new_rule.key = self._next_asset_rule_key(suffix)
-            new_rule.idx = len(rtbl.rows)
-            new_rule.excel_row = max((r.excel_row for r in rtbl.rows), default=0) + 1
-            new_rule.in_sheet_tbl = True
-            new_rule.values["条件"] = [[aid_token]]
-            new_rule.values["容姿"] = suffix
-            rtbl.rows.append(new_rule)
-            self.dirty_bins["asset"] = True
+            # Serial slot & Reliance matrix expansion
+            assigned_serial = 0
+            new_rid = ""
+            if allocate_serial:
+                assigned_serial = slots[0]
+                new_row.values["通し番号"] = assigned_serial
+                new_rid = f"RID_{suffix}"
+                new_row.values["支援関係"] = new_rid
+                self._append_reliance_row(new_rid)
+            else:
+                new_row.values["通し番号"] = 0
+                new_row.values["支援関係"] = ""
 
-            if spine_dir is not None and chosen_face:
-                face_prefix = chosen_face.partition("_")[0]
-                self.import_spine_portrait(face_prefix, spine_dir)
+            # AssetTable: AID_<suffix>, FID_<suffix>, and cloned visual rule
+            if clone_asset:
+                aid_token = f"AID_{suffix}"
+                fid_key = f"FID_{suffix}"
+                new_row.values["アセットフラグ"] = aid_token
 
-        # Growth: LID_<suffix> & GLID_<suffix>
-        if clone_growth:
-            new_lid = f"LID_{suffix}"
-            new_glid = f"GLID_{suffix}"
-            src_lids = [x for x in (tpl_row.values.get("技能習得") or []) if x != "LID_汎用"]
-            src_lid = src_lids[0] if src_lids else "LID_カイ"
-            self._clone_growth_group(self.growth_learn_table(), src_lid, new_lid)
-            new_row.values["技能習得"] = ["LID_汎用", new_lid]
+                # Add 条件セット entry if not present
+                ctbl = self.asset_condset_table()
+                if not any(r.key == aid_token for r in ctbl.rows):
+                    crow = gb.Row(
+                        key=aid_token,
+                        idx=len(ctbl.rows),
+                        kind_flag=1,
+                        sub_flag=0,
+                        excel_row=max((r.excel_row for r in ctbl.rows), default=0) + 1,
+                        extra_q3=0,
+                        values={"条件": []},
+                        in_sheet_tbl=True,
+                    )
+                    ctbl.rows.append(crow)
 
-            src_glid = str(tpl_row.values.get("成長リスト", "")) or "GLID_カイ"
-            self._clone_growth_group(self.growth_list_table(), src_glid, new_glid)
-            new_row.values["成長リスト"] = new_glid
-            self.dirty_bins["growth"] = True
+                # Add 容姿情報 entry
+                atbl = self.asset_appearance_table()
+                tpl_app = tpl_asset["appearance_row"] or atbl.rows[0]
+                new_app = copy.deepcopy(tpl_app)
+                new_app.key = fid_key
+                new_app.idx = len(atbl.rows)
+                new_app.excel_row = max((r.excel_row for r in atbl.rows), default=0) + 1
+                new_app.values["ボイス"] = chosen_voice
+                new_app.values["フェイス"] = chosen_face
+                atbl.rows.append(new_app)
 
-        # Profile: PRF_<suffix> + Roster MSBT + キャラ表示順
-        if clone_profile:
-            new_prfid = f"PRF_{suffix}"
-            src_prf = self.find_profile_row(template_pid) or self.profile_table().rows[0]
-            pftbl = self.profile_table()
-            new_prf = copy.deepcopy(src_prf)
-            new_prf.key = new_prfid
-            new_prf.idx = len(pftbl.rows)
-            new_prf.excel_row = max((r.excel_row for r in pftbl.rows), default=0) + 1
-            new_prf.values["条件\n※ 基本的に不可逆なのでON/OFFされるフラグを条件にしない\n※ 「○部以降＋○章以降」は判定できなくなるので使用しない"] = []
-            new_prf.values["グループ識別子"] = ""
-            new_prf.values["施設会話用識別子"] = short
-            pos_lbl = f"MID_Roster_Position_{short}_001"
-            hobby_lbl = f"MID_Roster_Hobby_{short}_001"
-            like_lbl = f"MID_Roster_Like_{short}_001"
-            dislike_lbl = f"MID_Roster_Dislike_{short}_001"
-            career_lbl = f"MID_Roster_Career_{short}_001"
-            new_prf.values["肩書"] = pos_lbl
-            new_prf.values["趣味"] = hobby_lbl
-            new_prf.values["好きなもの"] = like_lbl
-            new_prf.values["嫌いなもの"] = dislike_lbl
-            new_prf.values["経歴"] = [career_lbl]
-            pftbl.rows.append(new_prf)
-            new_row.values["プロフィール"] = new_prfid
+                src_fid = str(tpl_asset.get("fid_key") or "").strip()
+                if src_fid and src_fid != fid_key:
+                    self.forked_fid_sources[fid_key] = self.forked_fid_sources.get(src_fid, src_fid)
 
-            ord_tbl = self.profile_order_table()
-            if ord_tbl is not None and not any(r.key == new_mpid for r in ord_tbl.rows):
-                max_ord = max((int(r.values.get("CNzh", 0)) for r in ord_tbl.rows), default=1700)
-                ord_row = gb.Row(
-                    key=new_mpid,
-                    idx=len(ord_tbl.rows),
-                    kind_flag=1,
-                    sub_flag=0,
-                    excel_row=max((r.excel_row for r in ord_tbl.rows), default=0) + 1,
-                    extra_q3=0,
-                    values={f.unique_name: max_ord + 10 for f in ord_tbl.fields},
-                    in_sheet_tbl=True,
-                )
-                ord_tbl.rows.append(ord_row)
-            self.dirty_bins["profile"] = True
+                # Add アセットテーブル rule with unique sheet key for G0TP .plan compatibility
+                rtbl = self.asset_rules_table()
+                tpl_rule = tpl_asset["rule"] or rtbl.rows[0]
+                new_rule = copy.deepcopy(tpl_rule)
+                new_rule.key = self._next_asset_rule_key(suffix)
+                new_rule.idx = len(rtbl.rows)
+                new_rule.excel_row = max((r.excel_row for r in rtbl.rows), default=0) + 1
+                new_rule.in_sheet_tbl = True
+                new_rule.values["条件"] = [[aid_token]]
+                new_rule.values["容姿"] = suffix
+                if not new_rule.values.get("体モデル") and tpl_asset["body_model"]:
+                    new_rule.values["体モデル"] = tpl_asset["body_model"]
+                rtbl.rows.append(new_rule)
+                self.dirty_bins["asset"] = True
 
-            self.set_msg_text("roster", pos_lbl, f"{name_zh}的称号")
-            self.set_msg_text("roster", hobby_lbl, "未填写")
-            self.set_msg_text("roster", like_lbl, "未填写")
-            self.set_msg_text("roster", dislike_lbl, "未填写")
-            self.set_msg_text("roster", career_lbl, f"{name_zh}加入队伍。")
+                if spine_src_path is not None and spine_stage_id:
+                    self.staged_portraits[spine_stage_id] = spine_src_path
 
-        ptbl.rows.append(new_row)
-        self.dirty_bins["person"] = True
-        self._edit_seq += 1
-        self.set_msg_text("person", new_mpid, name_zh)
+            # Growth: LID_<suffix> & GLID_<suffix>
+            if clone_growth:
+                new_lid = f"LID_{suffix}"
+                new_glid = f"GLID_{suffix}"
+                src_lids = [x for x in (tpl_row.values.get("技能習得") or []) if x != "LID_汎用"]
+                src_lid = src_lids[0] if src_lids else "LID_カイ"
+                self._clone_growth_group(self.growth_learn_table(), src_lid, new_lid)
+                new_row.values["技能習得"] = ["LID_汎用", new_lid]
+
+                src_glid = str(tpl_row.values.get("成長リスト", "")) or "GLID_カイ"
+                self._clone_growth_group(self.growth_list_table(), src_glid, new_glid)
+                new_row.values["成長リスト"] = new_glid
+                self.dirty_bins["growth"] = True
+
+            # Profile: PRF_<suffix> + Roster MSBT + キャラ表示順
+            if clone_profile:
+                new_prfid = f"PRF_{suffix}"
+                src_prf = self.find_profile_row(template_pid) or self.profile_table().rows[0]
+                pftbl = self.profile_table()
+                new_prf = copy.deepcopy(src_prf)
+                new_prf.key = new_prfid
+                new_prf.idx = len(pftbl.rows)
+                new_prf.excel_row = max((r.excel_row for r in pftbl.rows), default=0) + 1
+                new_prf.values["条件\n※ 基本的に不可逆なのでON/OFFされるフラグを条件にしない\n※ 「○部以降＋○章以降」は判定できなくなるので使用しない"] = []
+                new_prf.values["グループ識別子"] = ""
+                new_prf.values["施設会話用識別子"] = short
+                pos_lbl = f"MID_Roster_Position_{short}_001"
+                hobby_lbl = f"MID_Roster_Hobby_{short}_001"
+                like_lbl = f"MID_Roster_Like_{short}_001"
+                dislike_lbl = f"MID_Roster_Dislike_{short}_001"
+                career_lbl = f"MID_Roster_Career_{short}_001"
+                new_prf.values["肩書"] = pos_lbl
+                new_prf.values["趣味"] = hobby_lbl
+                new_prf.values["好きなもの"] = like_lbl
+                new_prf.values["嫌いなもの"] = dislike_lbl
+                new_prf.values["経歴"] = [career_lbl]
+                pftbl.rows.append(new_prf)
+                new_row.values["プロフィール"] = new_prfid
+
+                ord_tbl = self.profile_order_table()
+                if ord_tbl is not None and not any(r.key == new_mpid for r in ord_tbl.rows):
+                    max_ord = max((int(r.values.get("CNzh", 0)) for r in ord_tbl.rows), default=1700)
+                    ord_row = gb.Row(
+                        key=new_mpid,
+                        idx=len(ord_tbl.rows),
+                        kind_flag=1,
+                        sub_flag=0,
+                        excel_row=max((r.excel_row for r in ord_tbl.rows), default=0) + 1,
+                        extra_q3=0,
+                        values={f.unique_name: max_ord + 10 for f in ord_tbl.fields},
+                        in_sheet_tbl=True,
+                    )
+                    ord_tbl.rows.append(ord_row)
+                self.dirty_bins["profile"] = True
+
+                self.set_msg_text("roster", pos_lbl, f"{name_zh}的称号")
+                self.set_msg_text("roster", hobby_lbl, "未填写")
+                self.set_msg_text("roster", like_lbl, "未填写")
+                self.set_msg_text("roster", dislike_lbl, "未填写")
+                self.set_msg_text("roster", career_lbl, f"{name_zh}加入队伍。")
+
+            ptbl.rows.append(new_row)
+            self.dirty_bins["person"] = True
+            self._edit_seq += 1
+            self.set_msg_text("person", new_mpid, name_zh)
+
+            # Verify modified MSBT documents can serialize cleanly before committing transaction
+            if self.msg_docs.get("person") is not None:
+                self.msg_docs["person"].to_bytes()
+            if clone_profile and self.msg_docs.get("roster") is not None:
+                self.msg_docs["roster"].to_bytes()
+        except Exception:
+            self.cur_bins = snap_bins
+            self.dirty_bins = snap_dirty_bins
+            self.dirty_msgs = snap_dirty_msgs
+            self.msg_docs = snap_msg_docs
+            self.staged_portraits = snap_staged
+            self.forked_fid_sources = snap_forked
+            self._edit_seq = snap_edit_seq
+            self._fid_map_cache = None
+            raise
 
         return {
             "pid": new_pid,
@@ -1432,13 +2151,15 @@ class PersonConfigSession:
     def update_asset_appearance(
         self,
         pid: str,
-        rule_updates: dict[str, Any],
-        appearance_updates: dict[str, Any],
+        rule_updates: dict[str, Any] | None = None,
+        appearance_updates: dict[str, Any] | None = None,
     ) -> None:
         """Update or materialize the character's AssetTable rule & 容姿情報 row."""
         prow = self.find_person_row(pid)
         if prow is None:
             raise KeyError(f"未找到角色: {pid}")
+        rule_updates = rule_updates or {}
+        appearance_updates = appearance_updates or {}
         suffix = pid.removeprefix("PID_")
         rtbl = self.asset_rules_table()
         atbl = self.asset_appearance_table()
@@ -1460,45 +2181,180 @@ class PersonConfigSession:
         if not coerced_rule and not coerced_app:
             return
 
+        tokens = self._asset_tokens_for_person(pid)
+        direct_tokens = self._direct_asset_tokens_for_person(pid)
+        tok_users = self._token_to_person_pids()
         rule = self.find_primary_asset_rule(pid)
-        if rule is None:
-            aid = f"AID_{suffix}"
-            if not str(prow.values.get("アセットフラグ", "")):
-                prow.values["アセットフラグ"] = aid
-                self.dirty_bins["person"] = True
-            rule = copy.deepcopy(rtbl.rows[0])
-            rule.key = self._next_asset_rule_key(suffix)
-            rule.idx = len(rtbl.rows)
-            rule.excel_row = max((r.excel_row for r in rtbl.rows), default=0) + 1
-            rule.in_sheet_tbl = True
-            rule.values["条件"] = [[aid]]
-            rule.values["容姿"] = suffix
-            rtbl.rows.append(rule)
-            self.dirty_bins["asset"] = True
+        default_body_rule = self.find_default_body_rule(pid, primary_rule=rule)
+        body_rule = rule if (rule is not None and rule.values.get("体モデル")) else default_body_rule
+        asset_changed = False
 
-        for k, coerced in coerced_rule.items():
-            if rule.values.get(k) != coerced:
-                rule.values[k] = coerced
-                self.dirty_bins["asset"] = True
+        def _isolate_rule_for_person(src_rule: gb.Row, _sharing_mode: str = "") -> gb.Row:
+            """Create a strictly `pid`-exclusive rule from `src_rule` using per-clause sharing analysis.
+
+            For each clause `cl` of `src_rule`:
+            - Clauses not matching `pid` remain untouched on `src_rule`.
+            - Clauses anchored by a sole-user direct token (only `pid` uses it) are migrated to
+              the new rule and removed from `src_rule` (when other clauses remain).
+            - Clauses matching `pid` through a shared/inherited token stay untouched on `src_rule`
+              and are copied into the new rule with matching tokens rewritten to `pid`.
+            """
+            orig_conds = list(src_rule.values.get("条件") or [])
+            new_conds: list[list[str]] = []
+            keep_on_src: list[list[str]] = []
+            seen_new: set[tuple[str, ...]] = set()
+
+            for cl in orig_conds:
+                if not any(tok in tokens for tok in cl):
+                    keep_on_src.append(cl)
+                    continue
+                is_sole_clause = any(
+                    tok in direct_tokens and tok_users.get(tok, set()) <= {pid}
+                    for tok in cl
+                )
+                if is_sole_clause:
+                    c_copy = list(cl)
+                    t_cl = tuple(c_copy)
+                    if t_cl not in seen_new:
+                        seen_new.add(t_cl)
+                        new_conds.append(c_copy)
+                else:
+                    # Keep shared/inherited clause intact on src_rule and rewrite for `pid` on new_r
+                    keep_on_src.append(cl)
+                    rewritten: list[str] = []
+                    for tok in cl:
+                        if tok in tokens:
+                            if pid not in rewritten:
+                                rewritten.append(pid)
+                        else:
+                            rewritten.append(tok)
+                    t_cl = tuple(rewritten)
+                    if rewritten and t_cl not in seen_new:
+                        seen_new.add(t_cl)
+                        new_conds.append(rewritten)
+
+            if not new_conds:
+                new_conds = [[pid]]
+            if keep_on_src and keep_on_src != orig_conds:
+                src_rule.values["条件"] = keep_on_src
+
+            new_r = copy.deepcopy(src_rule)
+            new_r.key = self._next_asset_rule_key(suffix)
+            new_r.idx = len(rtbl.rows)
+            new_r.excel_row = max((r.excel_row for r in rtbl.rows), default=0) + 1
+            new_r.in_sheet_tbl = True
+            new_r.values["条件"] = new_conds
+            rtbl.rows.append(new_r)
+            return new_r
+
+        # Handle `体モデル` independently so reads (`body_rule`) and writes stay consistent
+        has_body_update = "体モデル" in coerced_rule
+        new_body_val = coerced_rule.pop("体モデル", None) if has_body_update else None
+
+        if has_body_update:
+            if body_rule is not None and body_rule is not rule:
+                b_mode = self._rule_sharing_mode(body_rule, pid)
+                if b_mode == "exclusive":
+                    if body_rule.values.get("体モデル") != new_body_val:
+                        body_rule.values["体モデル"] = new_body_val
+                        asset_changed = True
+                else:
+                    excl_body = _isolate_rule_for_person(body_rule, b_mode)
+                    excl_body.values["体モデル"] = new_body_val
+                    asset_changed = True
+                if new_body_val == "" and rule is not None and rule.values.get("体モデル"):
+                    if self._rule_sharing_mode(rule, pid) == "exclusive":
+                        rule.values["体モデル"] = ""
+                        asset_changed = True
+            else:
+                # Primary rule holds (or will hold) `体モデル`
+                coerced_rule["体モデル"] = new_body_val
+                if new_body_val == "":
+                    under_body = self.find_default_body_rule(pid, primary_rule=rule, exclude_rule=rule)
+                    if under_body is not None and under_body.values.get("体モデル"):
+                        db_mode = self._rule_sharing_mode(under_body, pid)
+                        if db_mode == "exclusive":
+                            under_body.values["体モデル"] = ""
+                        else:
+                            excl_db = _isolate_rule_for_person(under_body, db_mode)
+                            excl_db.values["体モデル"] = ""
+                        asset_changed = True
+
+        if coerced_rule or coerced_app:
+            cur_app_ref = str(rule.values.get("容姿", "")).strip() if rule is not None else ""
+            cur_app_row = self.find_appearance_row(cur_app_ref) if cur_app_ref else None
+            needs_rule_write = rule is None or any(rule.values.get(k) != v for k, v in coerced_rule.items())
+            needs_app_write = bool(coerced_app) and (
+                cur_app_row is None or any(cur_app_row.values.get(k) != v for k, v in coerced_app.items())
+            )
+            if rule is None and (needs_rule_write or needs_app_write):
+                aid = f"AID_{suffix}"
+                if not str(prow.values.get("アセットフラグ", "")):
+                    prow.values["アセットフラグ"] = aid
+                    self.dirty_bins["person"] = True
+                rule = copy.deepcopy(rtbl.rows[0])
+                rule.key = self._next_asset_rule_key(suffix)
+                rule.idx = len(rtbl.rows)
+                rule.excel_row = max((r.excel_row for r in rtbl.rows), default=0) + 1
+                rule.in_sheet_tbl = True
+                rule.values["条件"] = [[aid]]
+                rule.values["容姿"] = suffix
+                rtbl.rows.append(rule)
+                asset_changed = True
+            elif rule is not None and (needs_rule_write or needs_app_write):
+                # Isolate shared/inherited primary rule even when ONLY `coerced_app` (portrait/voice) is updated
+                r_mode = self._rule_sharing_mode(rule, pid)
+                if r_mode != "exclusive":
+                    rule = _isolate_rule_for_person(rule, r_mode)
+                    asset_changed = True
+
+            if rule is not None:
+                for k, coerced in coerced_rule.items():
+                    if rule.values.get(k) != coerced:
+                        rule.values[k] = coerced
+                        asset_changed = True
 
         if coerced_app:
-            app_ref = str(rule.values.get("容姿", "")) or suffix
-            if rule.values.get("容姿") != app_ref:
-                rule.values["容姿"] = app_ref
-                self.dirty_bins["asset"] = True
-            app_row = self.find_appearance_row(app_ref)
-            if app_row is None:
-                fid = app_ref if app_ref.startswith("FID_") else f"FID_{app_ref}"
-                app_row = copy.deepcopy(atbl.rows[0])
-                app_row.key = fid
-                app_row.idx = len(atbl.rows)
-                app_row.excel_row = max((r.excel_row for r in atbl.rows), default=0) + 1
-                atbl.rows.append(app_row)
-                self.dirty_bins["asset"] = True
-            for k, coerced in coerced_app.items():
-                if app_row.values.get(k) != coerced:
-                    app_row.values[k] = coerced
-                    self.dirty_bins["asset"] = True
+            assert rule is not None
+            app_ref = str(rule.values.get("容姿", "")).strip()
+            src_app_row = self.find_appearance_row(app_ref) if app_ref else None
+            # Only mutate/fork FID if at least one appearance field actually changes
+            needs_app_write = src_app_row is None or any(
+                src_app_row.values.get(k) != coerced for k, coerced in coerced_app.items()
+            )
+            if needs_app_write:
+                if not app_ref or self._is_appearance_shared(app_ref, pid, own_rule=rule):
+                    new_app_ref = self._next_unique_appearance_ref(suffix)
+                    base_app = src_app_row if src_app_row is not None else atbl.rows[0]
+                    app_row = copy.deepcopy(base_app)
+                    app_row.key = f"FID_{new_app_ref}"
+                    app_row.idx = len(atbl.rows)
+                    app_row.excel_row = max((r.excel_row for r in atbl.rows), default=0) + 1
+                    atbl.rows.append(app_row)
+                    rule.values["容姿"] = new_app_ref
+                    if src_app_row is not None and src_app_row.key != app_row.key:
+                        orig_src = self.forked_fid_sources.get(src_app_row.key, src_app_row.key)
+                        if orig_src and orig_src != app_row.key:
+                            self.forked_fid_sources[app_row.key] = orig_src
+                    asset_changed = True
+                else:
+                    app_row = src_app_row
+                    if app_row is None:
+                        fid = app_ref if app_ref.startswith("FID_") else f"FID_{app_ref}"
+                        app_row = copy.deepcopy(atbl.rows[0])
+                        app_row.key = fid
+                        app_row.idx = len(atbl.rows)
+                        app_row.excel_row = max((r.excel_row for r in atbl.rows), default=0) + 1
+                        atbl.rows.append(app_row)
+                        asset_changed = True
+                for k, coerced in coerced_app.items():
+                    if app_row.values.get(k) != coerced:
+                        app_row.values[k] = coerced
+                        asset_changed = True
+
+        if asset_changed:
+            self.dirty_bins["asset"] = True
+            self._edit_seq += 1
 
     def apply_person_bundle_edits(
         self,
@@ -1923,6 +2779,340 @@ class PersonConfigSession:
         self.staged_portraits[face_id] = Path(src_dir)
         return info
 
+    def import_spine_portrait_for_person(
+        self,
+        pid: str,
+        src_dir: Path,
+        *,
+        face_id: str | None = None,
+        allow_shared_overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Import a Spine portrait folder for `pid` with shared-prefix protection and FID isolation.
+
+        Because `.atlas.zst` embeds the bundle prefix, importing into a prefix shared by other
+        characters overwrites all sharing characters. Unless `allow_shared_overwrite=True`, raises
+        `SharedSpinePortraitError` before modifying any state. When importing a dedicated prefix
+        not used by other characters, automatically updates `pid`'s `フェイス` (isolating shared
+        AssetTable rule & FID as needed) so other characters remain untouched.
+        """
+        if self.find_person_row(pid) is None:
+            raise KeyError(f"未找到角色: {pid}")
+        src_path = Path(src_dir)
+        target_face_id = (face_id or self.detect_spine_dir_face_id(src_path)).strip()
+        if not target_face_id:
+            raise ValueError("无法确定 Spine 立绘目录前缀名")
+
+        # Validate bundle first before mutating any session state
+        info = ma.validate_spine_portrait_dir(src_path, expected_face_id=target_face_id)
+
+        sharers = [p for p in self.find_persons_using_face_prefix(target_face_id) if p != pid]
+        if sharers and not allow_shared_overwrite:
+            raise SharedSpinePortraitError(target_face_id, sharers)
+
+        asum = self.linked_asset_summary(pid)
+        cur_face_val = str(asum.get("face_id", "")).strip()
+        cur_matches_target = (cur_face_val == target_face_id) or cur_face_val.startswith(f"{target_face_id}_")
+        if not cur_matches_target:
+            self.update_asset_appearance(pid, {}, {"フェイス": target_face_id})
+
+        self.staged_portraits[target_face_id] = src_path
+        info["shared_pids"] = sharers
+        return info
+
+    def _face_arc_search_roots(self, existing_out_root: Path | None = None) -> list[Path]:
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for cand in (
+            existing_out_root,
+            self.mod_data_root,
+            self.romfs_root,
+            self.van_root,
+            self.van_gd.parent if self.van_gd is not None else None,
+        ):
+            if cand is None or not cand.is_dir():
+                continue
+            for sub in (cand, cand / "romfs"):
+                if not sub.is_dir():
+                    continue
+                try:
+                    rp = sub.resolve()
+                except OSError:
+                    rp = sub
+                if rp not in seen:
+                    seen.add(rp)
+                    roots.append(sub)
+        return roots
+
+    def _build_forked_face_arc_writes(
+        self,
+        out_root: Path,
+        *,
+        carry_existing_mod_arcs: bool = True,
+    ) -> tuple[list[tuple[Path, bytes]], int, list[str]]:
+        """Merge source Mod & target `Face*.arc.zst` packs and clone source FID textures for newly forked FIDs."""
+        active_fids = {r.key for r in self.asset_appearance_table().rows if r.key}
+        active_forks = {
+            new_fid: src_fid
+            for new_fid, src_fid in self.forked_fid_sources.items()
+            if new_fid in active_fids and src_fid and src_fid != new_fid
+        }
+        arc_rels = (
+            "Layout/Textures/Face.arc.zst",
+            "Layout/Textures/Face0.arc.zst",
+            "Layout/Textures/Face1.arc.zst",
+            "Layout/Textures/Face2.arc.zst",
+            "Layout/Textures/Face3.arc.zst",
+        )
+        existing_mod_arcs = (
+            {k: v for k, v in self.existing_mod_face_arcs.items() if v.is_file()}
+            if carry_existing_mod_arcs
+            else {}
+        )
+        if not active_forks and not existing_mod_arcs:
+            return [], 0, []
+
+        import zstandard
+        dctx = zstandard.ZstdDecompressor()
+        cctx = zstandard.ZstdCompressor(level=3)
+
+        writes: list[tuple[Path, bytes]] = []
+        warnings: list[str] = []
+        missing_arcs: list[str] = []
+        found_arcs: list[str] = []
+        covered_pairs: set[tuple[str, str]] = set()
+        arc_checked_base: set[str] = set()
+        found_any_arc = False
+
+        # Base-only search roots (RomFS / vanilla) for 3-way BNTX merging & fallback cloning
+        base_search_roots: list[Path] = []
+        seen_base: set[Path] = set()
+        for cand in (
+            self.romfs_root,
+            self.van_root,
+            self.van_gd.parent if self.van_gd is not None else None,
+        ):
+            if cand is None or not cand.is_dir():
+                continue
+            for sub in (cand, cand / "romfs"):
+                if not sub.is_dir():
+                    continue
+                try:
+                    rp = sub.resolve()
+                except OSError:
+                    rp = sub
+                if rp not in seen_base:
+                    seen_base.add(rp)
+                    base_search_roots.append(sub)
+
+        def _same_path(a: Path, b: Path) -> bool:
+            try:
+                return a.resolve() == b.resolve()
+            except OSError:
+                return a == b
+
+        def _find_base_arc(arc_rel: str, exclude: tuple[Path | None, ...]) -> Path | None:
+            for r in base_search_roots:
+                c = r / arc_rel
+                if c.is_file() and not any(ex is not None and _same_path(c, ex) for ex in exclude):
+                    return c
+            return None
+
+        def _clone_forks_into_parsed(
+            arc_rel: str,
+            parsed: dict[str, Any],
+            *,
+            base_bntx_bytes: bytes | None,
+            base_arc_exclude: tuple[Path | None, ...],
+        ) -> bool:
+            tex_by_name = {t["name"]: t for t in parsed["textures"]}
+            base_tex_map: dict[str, dict[str, Any]] | None = None
+            base_loaded = False
+            added_any = False
+
+            def _get_base_tex_map() -> dict[str, dict[str, Any]]:
+                nonlocal base_tex_map, base_loaded
+                if base_loaded:
+                    return base_tex_map or {}
+                base_loaded = True
+                raw_bntx = base_bntx_bytes
+                if raw_bntx is None:
+                    b_arc = _find_base_arc(arc_rel, base_arc_exclude)
+                    if b_arc is not None:
+                        try:
+                            b_sarc = ma.parse_sarc(dctx.decompress(b_arc.read_bytes()))
+                            bk = next((k for k in b_sarc if k.lower().endswith(".bntx")), None)
+                            if bk is not None:
+                                raw_bntx = b_sarc[bk]
+                        except Exception:
+                            raw_bntx = None
+                if raw_bntx is not None:
+                    arc_checked_base.add(arc_rel)
+                    bp = ma.parse_bntx(raw_bntx)
+                    base_tex_map = {t["name"]: t for t in bp["textures"]}
+                else:
+                    base_tex_map = {}
+                return base_tex_map
+
+            for new_fid, src_fid in active_forks.items():
+                if new_fid in tex_by_name:
+                    covered_pairs.add((arc_rel, new_fid))
+                    continue
+                src_tex = tex_by_name.get(src_fid)
+                if src_tex is None:
+                    # Fallback to base RomFS / vanilla expression archive when target/merged arc lacks src_fid
+                    src_tex = _get_base_tex_map().get(src_fid)
+                if src_tex is None:
+                    continue
+                cloned = dict(src_tex)
+                cloned["name"] = new_fid
+                parsed["textures"].append(cloned)
+                tex_by_name[new_fid] = cloned
+                covered_pairs.add((arc_rel, new_fid))
+                added_any = True
+            return added_any
+
+        for arc_rel in arc_rels:
+            dest = out_root / arc_rel
+            dest_exists = dest.is_file()
+            mod_src = existing_mod_arcs.get(arc_rel)
+            mod_is_dest = bool(dest_exists and mod_src is not None and _same_path(dest, mod_src))
+
+            # Case 1: Both target and source Mod have distinct Face*.arc.zst -> 3-way BNTX merge preserving both
+            if dest_exists and mod_src is not None and not mod_is_dest:
+                found_any_arc = True
+                found_arcs.append(arc_rel)
+                dest_raw = dest.read_bytes()
+                mod_raw = mod_src.read_bytes()
+                if not active_forks and dest_raw == mod_raw:
+                    continue
+                try:
+                    dest_sarc = ma.parse_sarc(dctx.decompress(dest_raw))
+                    mod_sarc = ma.parse_sarc(dctx.decompress(mod_raw))
+                except Exception as exc:
+                    warnings.append(f"读取 {arc_rel} 失败，未能合并头像包: {exc}")
+                    continue
+                bntx_key = next((k for k in dest_sarc if k.lower().endswith(".bntx")), None)
+                mod_bntx_key = next((k for k in mod_sarc if k.lower().endswith(".bntx")), None)
+                if bntx_key is None or mod_bntx_key is None:
+                    warnings.append(f"{arc_rel} 内未找到 BNTX 贴图容器")
+                    continue
+
+                base_bntx: bytes | None = None
+                base_arc = _find_base_arc(arc_rel, (dest, mod_src))
+                if base_arc is not None:
+                    try:
+                        base_sarc = ma.parse_sarc(dctx.decompress(base_arc.read_bytes()))
+                        bk = next((k for k in base_sarc if k.lower().endswith(".bntx")), None)
+                        if bk is not None:
+                            base_bntx = base_sarc[bk]
+                    except Exception:
+                        base_bntx = None
+
+                merged_bntx, m_info = ma.merge_bntx(base_bntx, dest_sarc[bntx_key], mod_sarc[mod_bntx_key])
+                if m_info["conflicts"]:
+                    warnings.append(
+                        f"{Path(arc_rel).name} 中存在同名但内容不同的头像贴图冲突，已保留目标目录版本: "
+                        f"{', '.join(m_info['conflicts'][:5])}"
+                    )
+                arc_modified = bool(m_info["added"] or m_info["updated"])
+                if active_forks:
+                    parsed = ma.parse_bntx(merged_bntx)
+                    if _clone_forks_into_parsed(
+                        arc_rel,
+                        parsed,
+                        base_bntx_bytes=base_bntx,
+                        base_arc_exclude=(dest, mod_src),
+                    ):
+                        merged_bntx = ma.build_bntx(parsed)
+                        arc_modified = True
+                if arc_modified:
+                    dest_sarc[bntx_key] = merged_bntx
+                    writes.append((dest, cctx.compress(ma.build_sarc(dest_sarc))))
+                continue
+
+            # Case 2: No active forks -> only carry source Mod archive if target doesn't exist yet
+            if not active_forks:
+                if mod_src is not None and not mod_is_dest:
+                    writes.append((dest, mod_src.read_bytes()))
+                continue
+
+            # Case 3: Active forks with a single source (dest, mod_src, or RomFS/vanilla base)
+            src_arc: Path | None = None
+            src_is_base = False
+            if dest_exists:
+                src_arc = dest
+            elif mod_src is not None:
+                src_arc = mod_src
+            else:
+                src_arc = _find_base_arc(arc_rel, ())
+                src_is_base = src_arc is not None
+            if src_arc is None:
+                missing_arcs.append(Path(arc_rel).name)
+                continue
+            found_any_arc = True
+            found_arcs.append(arc_rel)
+            if src_is_base:
+                arc_checked_base.add(arc_rel)
+            try:
+                sarc_entries = ma.parse_sarc(dctx.decompress(src_arc.read_bytes()))
+            except Exception as exc:
+                warnings.append(f"读取 {arc_rel} 失败，未能补齐独立容姿头像: {exc}")
+                continue
+            bntx_key = next((k for k in sarc_entries if k.lower().endswith(".bntx")), None)
+            if bntx_key is None:
+                warnings.append(f"{arc_rel} 内未找到 BNTX 贴图容器")
+                continue
+            parsed = ma.parse_bntx(sarc_entries[bntx_key])
+            arc_modified = _clone_forks_into_parsed(
+                arc_rel,
+                parsed,
+                base_bntx_bytes=None,
+                base_arc_exclude=(src_arc,),
+            )
+            if arc_modified:
+                sarc_entries[bntx_key] = ma.build_bntx(parsed)
+                writes.append((dest, cctx.compress(ma.build_sarc(sarc_entries))))
+            elif (not dest_exists) and mod_src is not None:
+                writes.append((dest, mod_src.read_bytes()))
+
+        if active_forks:
+            if not found_any_arc:
+                pairs = "、".join(f"{nf}←{sf}" for nf, sf in sorted(active_forks.items())[:5])
+                warnings.append(
+                    f"未找到游戏头像包 (Layout/Textures/Face*.arc.zst)，无法为独立容姿 ({pairs}) 自动补齐头像贴图；"
+                    "请在「设置游戏素材目录 (RomFS)…」中选择含 Layout/Textures 的目录后重新导出。"
+                )
+            else:
+                if missing_arcs:
+                    warnings.append(f"部分头像包未找到，对应表情贴图未补齐: {', '.join(missing_arcs)}")
+                core_arcs = {"Layout/Textures/Face.arc.zst", "Layout/Textures/Face1.arc.zst"}
+                expr_arcs = {
+                    "Layout/Textures/Face0.arc.zst",
+                    "Layout/Textures/Face2.arc.zst",
+                    "Layout/Textures/Face3.arc.zst",
+                }
+                for new_fid, src_fid in sorted(active_forks.items()):
+                    covered_for_fid = [a for a in found_arcs if (a, new_fid) in covered_pairs]
+                    if not covered_for_fid:
+                        warnings.append(
+                            f"头像包中未找到源容姿 {src_fid} 的贴图，未能为 {new_fid} 复制头像（游戏内可能缺少或回退头像）。"
+                        )
+                        continue
+                    has_any_expr = any(a in expr_arcs for a in covered_for_fid)
+                    missing_for_fid = [
+                        Path(a).name
+                        for a in found_arcs
+                        if (a, new_fid) not in covered_pairs
+                        and (a in core_arcs or has_any_expr or a not in arc_checked_base)
+                    ]
+                    if missing_for_fid:
+                        warnings.append(
+                            f"以下头像包中未找到源容姿 {src_fid} 的贴图，未能为 {new_fid} 补齐对应表情: "
+                            f"{', '.join(missing_for_fid)}"
+                        )
+
+        return writes, len(writes), warnings
+
     def revert_person(self, pid: str) -> None:
         """Revert a single person row to baseline state."""
         row = self.find_person_row(pid)
@@ -1980,9 +3170,23 @@ class PersonConfigSession:
                 )
         return t_sk_keys
 
-    def _vanilla_file_inodes(self) -> set[tuple[int, int]]:
+    def _vanilla_file_inodes(self, *, include_romfs: bool = True) -> set[tuple[int, int]]:
         inodes: set[tuple[int, int]] = set()
-        for root in (self.van_gd, self.van_root / "CNzh", self.van_root / "Msg" / "CNzh"):
+        scan_roots: list[Path | None] = [
+            self.van_gd,
+            self.van_root / "CNzh",
+            self.van_root / "Msg" / "CNzh",
+            self.van_root / "Layout" / "Textures",
+            self.van_root / "UI" / "Face",
+        ]
+        if include_romfs and self.romfs_root is not None:
+            scan_roots.extend([
+                self.romfs_root / "GameData",
+                self.romfs_root / "Msg" / "CNzh",
+                self.romfs_root / "Layout" / "Textures",
+                self.romfs_root / "UI" / "Face",
+            ])
+        for root in scan_roots:
             if root is None or not root.is_dir():
                 continue
             for p in root.rglob("*"):
@@ -1994,15 +3198,67 @@ class PersonConfigSession:
                         pass
         return inodes
 
-    def _ensure_not_vanilla(self, target: Path, label: str, van_inodes: set[tuple[int, int]]) -> None:
+    def _ensure_not_protected_dir(
+        self,
+        target_dir: Path,
+        label: str,
+        *,
+        protect_romfs: bool = True,
+    ) -> None:
+        t_res = target_dir.resolve()
+        van_root_res = self.van_root.resolve()
+        if t_res == van_root_res:
+            raise ValueError(f"拒绝写入原版目录 ({label}): {target_dir}")
+        for van_sub in (
+            self.van_gd,
+            self.van_root / "CNzh",
+            self.van_root / "Msg" / "CNzh",
+            self.van_root / "Layout" / "Textures",
+            self.van_root / "UI" / "Face",
+        ):
+            v_res = van_sub.resolve()
+            if t_res == v_res or v_res in t_res.parents:
+                raise ValueError(f"拒绝写入原版受保护目录 ({label}): {target_dir}")
+        if protect_romfs and self.romfs_root is not None:
+            r_res = self.romfs_root.resolve()
+            if t_res == r_res or r_res in t_res.parents:
+                raise ValueError(
+                    f"拒绝覆盖只读游戏素材目录 (RomFS) ({label})：{target_dir} 与当前只读素材源目录冲突；"
+                    "如确需写入该目录，请先在「设置游戏素材目录 (RomFS)…」中清除或更换素材源配置。"
+                )
+
+    def _ensure_not_vanilla(
+        self,
+        target: Path,
+        label: str,
+        van_inodes: set[tuple[int, int]],
+        *,
+        protect_romfs: bool = True,
+    ) -> None:
         res = target.resolve()
-        for van_dir in (self.van_gd.resolve(), self.van_root.resolve()):
-            if res == van_dir or (van_dir in res.parents and res.parent == van_dir):
-                raise ValueError(f"拒绝写入原版目录 ({label}): {target}")
+        van_root_res = self.van_root.resolve()
+        if res == van_root_res or res.parent == van_root_res:
+            raise ValueError(f"拒绝写入原版目录 ({label}): {target}")
+        for van_sub in (
+            self.van_gd,
+            self.van_root / "CNzh",
+            self.van_root / "Msg" / "CNzh",
+            self.van_root / "Layout" / "Textures",
+            self.van_root / "UI" / "Face",
+        ):
+            v_res = van_sub.resolve()
+            if res == v_res or v_res in res.parents:
+                raise ValueError(f"拒绝写入原版受保护目录 ({label}): {target}")
+        if protect_romfs and self.romfs_root is not None:
+            r_res = self.romfs_root.resolve()
+            if res == r_res or r_res in res.parents:
+                raise ValueError(
+                    f"拒绝覆盖只读游戏素材目录 (RomFS) ({label}): {target}"
+                )
         if target.exists():
             st = target.stat()
             if (st.st_dev, st.st_ino) in van_inodes:
-                raise ValueError(f"目标文件与原版基线硬链接冲突 ({label}): {target}")
+                raise ValueError(f"目标文件与原版或只读素材源文件硬链接冲突 ({label}): {target}")
 
     def save_to_mod_dir(self, target_data_root: Path | None = None) -> dict[str, Any]:
         """Atomically save edited GameData/Msg/UI assets back to mod directory (syncing G0 metadata strictly)."""
@@ -2010,7 +3266,6 @@ class PersonConfigSession:
         if raw_target is None:
             raise ValueError("未加载可写 Mod 目录，请使用「导出 romfs/ Mod…」")
 
-        van_inodes = self._vanilla_file_inodes()
         data_root = mp.resolve_mod_data_root(Path(raw_target))
         staged: list[tuple[Path, bytes]] = []
         updated_files: list[str] = []
@@ -2042,6 +3297,11 @@ class PersonConfigSession:
             self.mod_data_root is not None
             and mp.resolve_mod_data_root(self.mod_data_root).resolve() == data_root.resolve()
         )
+        # Always enforce read-only RomFS protection: if user configured the same dir (or symlink) as both
+        # active Mod and RomFS asset source, refuse saving until they clear/switch RomFS source explicitly.
+        protect_romfs = True
+        self._ensure_not_protected_dir(data_root, "保存回 Mod 目录", protect_romfs=protect_romfs)
+        van_inodes = self._vanilla_file_inodes(include_romfs=protect_romfs)
 
         with mp.project_export_lock(data_root):
             saved_skill_keys: set[str] | None = None
@@ -2182,11 +3442,31 @@ class PersonConfigSession:
                             staged.append((dest, zstandard.ZstdCompressor(level=12).compress(raw)))
                     updated_files.append(str(dest))
 
+            # Clone Face*.arc.zst textures for forked FIDs when saving to a plain romfs mod
+            face_arc_cnt = 0
+            face_warnings: list[str] = []
+            if pack_root is None:
+                face_writes, face_arc_cnt, face_warnings = self._build_forked_face_arc_writes(data_root)
+                for dest, blob in face_writes:
+                    staged.append((dest, blob))
+                    updated_files.append(str(dest))
+            else:
+                active_fids = {r.key for r in self.asset_appearance_table().rows if r.key}
+                active_forks = [
+                    nf for nf, sf in self.forked_fid_sources.items()
+                    if nf in active_fids and sf and sf != nf
+                ]
+                if active_forks:
+                    face_warnings.append(
+                        f"当前为 G0 增量 Mod，未自动写入 Face*.arc.zst；"
+                        f"如需为独立容姿 ({', '.join(sorted(active_forks)[:5])}) 补齐头像贴图，请使用「导出 romfs/ Mod…」。"
+                    )
+
             if not staged:
-                return {"files": [], "g0_synced": False}
+                return {"files": [], "g0_synced": False, "face_arcs": 0, "warnings": face_warnings}
 
             for dest, _ in staged:
-                self._ensure_not_vanilla(dest, "保存回 Mod 目录", van_inodes)
+                self._ensure_not_vanilla(dest, "保存回 Mod 目录", van_inodes, protect_romfs=protect_romfs)
 
             tmp_paths: list[tuple[Path, Path]] = []
             backups: list[tuple[Path, Path | None]] = []
@@ -2220,13 +3500,19 @@ class PersonConfigSession:
             if saved_skill_keys is not None:
                 self._known_skill_keys |= saved_skill_keys
             self._commit_in_memory_baseline()
-            return {"files": updated_files, "g0_synced": g0_synced}
+            return {
+                "files": updated_files,
+                "g0_synced": g0_synced,
+                "face_arcs": face_arc_cnt,
+                "warnings": face_warnings,
+            }
 
-    def export_romfs(self, out_romfs_dir: Path) -> dict[str, int]:
-        """Export modified character bins, MSBT texts, and Spine portraits as a playable `romfs/` folder."""
+    def export_romfs(self, out_romfs_dir: Path) -> dict[str, Any]:
+        """Export modified character bins, MSBT texts, Spine portraits, and forked Face*.arc packs as `romfs/`."""
         out_romfs_dir = Path(out_romfs_dir)
-        van_inodes = self._vanilla_file_inodes()
-        counts = {"gamedata": 0, "msg": 0, "assets": 0}
+        self._ensure_not_protected_dir(out_romfs_dir, "导出 romfs", protect_romfs=True)
+        van_inodes = self._vanilla_file_inodes(include_romfs=True)
+        counts: dict[str, Any] = {"gamedata": 0, "msg": 0, "assets": 0, "face_arcs": 0, "warnings": []}
         writes: list[tuple[Path, bytes]] = []
 
         with mp.project_export_lock(out_romfs_dir):
@@ -2272,6 +3558,11 @@ class PersonConfigSession:
                         writes.append((out_dir / f"{face_id}.{kind}.zst", blob))
                     counts["assets"] += 1
 
+            face_writes, face_arc_cnt, face_warnings = self._build_forked_face_arc_writes(out_romfs_dir)
+            writes.extend(face_writes)
+            counts["face_arcs"] = face_arc_cnt
+            counts["warnings"] = face_warnings
+
             for dest, _ in writes:
                 self._ensure_not_vanilla(dest, "导出 romfs", van_inodes)
             mp.atomic_commit_files(writes, [])
@@ -2280,9 +3571,10 @@ class PersonConfigSession:
     def export_project(self, project_dir: Path, *, name: str | None = None) -> dict[str, Any]:
         """Export modified character diffs + Spine assets incrementally into a `mod_project` directory."""
         project_dir = Path(project_dir)
+        self._ensure_not_protected_dir(project_dir, "导出补丁工程", protect_romfs=True)
         project_dir.mkdir(parents=True, exist_ok=True)
         proj_fs_id = ic.ItemConfigSession._dir_fs_id(project_dir)
-        van_inodes = self._vanilla_file_inodes()
+        van_inodes = self._vanilla_file_inodes(include_romfs=True)
 
         with self._export_lock, mp.project_export_lock(project_dir):
             manifest_path = project_dir / "mod.json"
@@ -2492,6 +3784,11 @@ class PersonConfigSession:
                     writes.append((assets_root / rel_a, blob))
                     existing_assets.add(rel_a)
 
+            face_writes, face_arc_cnt, face_warnings = self._build_forked_face_arc_writes(assets_root)
+            for dest_f, blob in face_writes:
+                writes.append((dest_f, blob))
+                existing_assets.add(dest_f.relative_to(assets_root).as_posix())
+
             asset_files = sorted(existing_assets)
             manifest = dict(existing)
             manifest["schema"] = existing.get("schema", 1)
@@ -2504,9 +3801,9 @@ class PersonConfigSession:
             writes.append((manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")))
 
             for dest, _blob in writes:
-                self._ensure_not_vanilla(dest, "导出补丁工程", van_inodes)
+                self._ensure_not_vanilla(dest, "导出补丁工程", van_inodes, protect_romfs=True)
             for dest in unlinks:
-                self._ensure_not_vanilla(dest, "导出补丁工程", van_inodes)
+                self._ensure_not_vanilla(dest, "导出补丁工程", van_inodes, protect_romfs=True)
 
             mp.atomic_commit_files(writes, unlinks, expected_originals=expected_originals)
 
@@ -2523,7 +3820,15 @@ class PersonConfigSession:
                 "bins": {s: copy.deepcopy(self.cur_bins[s]) for s in self._bin_specs},
                 "msgs": msg_snaps,
             }
-            return manifest
+            # Keep persisted mod.json clean; expose runtime face_arcs & warnings via report + returned dict
+            self.last_project_export_report = {
+                "face_arcs": face_arc_cnt,
+                "warnings": list(face_warnings),
+            }
+            ret = dict(manifest)
+            ret["face_arcs"] = face_arc_cnt
+            ret["warnings"] = list(face_warnings)
+            return ret
 
     @staticmethod
     def _paths_overlap(a: Path, b: Path) -> bool:
@@ -2544,13 +3849,15 @@ class PersonConfigSession:
             ("第三方 Mod GameData", other_gd),
             ("原版目录", self.van_root),
             ("原版 GameData", self.van_gd),
+            ("只读游戏素材目录 (RomFS)", self.romfs_root),
             ("当前已加载 Mod", self.mod_data_root),
             ("当前 Mod GameData", self.mod_gd),
         ):
             if protected is not None and self._paths_overlap(out_romfs_dir, protected):
                 raise ValueError(f"输出目录不能与{label}相同或嵌套重叠: {out_romfs_dir}")
 
-        van_inodes = self._vanilla_file_inodes()
+        self._ensure_not_protected_dir(out_romfs_dir, "三路合并输出", protect_romfs=True)
+        van_inodes = self._vanilla_file_inodes(include_romfs=True)
         import tempfile
         with tempfile.TemporaryDirectory(prefix="fefw-person-merge-") as tmp:
             tmp_p = Path(tmp)
@@ -2626,6 +3933,7 @@ class PersonConfigSession:
         if self.mod_data_root is not None:
             for face_id in list(self.staged_portraits):
                 self.existing_mod_portraits[face_id] = self.mod_data_root / "UI" / "Face" / face_id
+            self._refresh_existing_mod_face_arcs()
         self.staged_portraits.clear()
         self._rebuild_baseline_caches()
         self._session_rev += 1

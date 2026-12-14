@@ -1,1 +1,4 @@
 zstandard>=0.21
+# Optional (recommended for Switch BNTX/Face.arc/Spine portrait previews in Mod Workbench):
+pillow>=10.0
+texture2ddecoder>=1.0

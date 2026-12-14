@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
+import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
 from map_config_ui import ItemPickerDialog
@@ -226,13 +227,17 @@ class ItemConfigEditorFrame(ttk.Frame):
         *,
         on_open_skill=None,
         on_session_saved=None,
+        romfs_dir: Path | None = None,
+        on_romfs_change=None,
     ):
         super().__init__(master)
         self.p = palette
         self._set_status = status_cb
         self._on_open_skill = on_open_skill
         self._on_session_saved = on_session_saved
+        self._on_romfs_change = on_romfs_change
         self.session: ic.ItemConfigSession | None = None
+        self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
         self._subview = tk.StringVar(value="items")
         self._cur_item_idx: int | None = None
@@ -243,11 +248,59 @@ class ItemConfigEditorFrame(ttk.Frame):
         self._cur_val_idx: int | None = None
 
         self._syncing_flags = False
+        self._suppress_icon_trace = False
         self._rendered_rev: int = -1
+        self._item_thumb_after_id: str | None = None
+        self._item_thumb_queue: list[tuple[str, str, str, str, int, int, int, int]] = []
+        self._item_thumb_refs: dict[str, tk.PhotoImage] = {}
+        self._item_icon_photo: tk.PhotoImage | None = None
+        self._item_icon_combo: ttk.Combobox | None = None
         self._raw_cache: list[tuple[str, str, str, str, bool]] = []
         self._raw_q = tk.StringVar()
         self._raw_q.trace_add("write", lambda *_a: self._filter_raw_fields())
         self._build_ui()
+
+    def destroy(self) -> None:
+        if self._item_thumb_after_id is not None:
+            try:
+                self.after_cancel(self._item_thumb_after_id)
+            except tk.TclError:
+                pass
+            self._item_thumb_after_id = None
+        super().destroy()
+
+    def set_romfs_dir(self, romfs_dir: Path | None, *, notify_parent: bool = True) -> None:
+        norm = ga.resolve_romfs_root(romfs_dir)
+        van_root = self.session.van_gd.parent if self.session else None
+        mod_root = self.session.mod_data_root if self.session else None
+        self.asset_resolver.set_roots(vanilla_root=van_root, mod_root=mod_root, romfs_root=norm)
+        self._item_thumb_refs.clear()
+        self._refresh_item_icon_combo_values()
+        if notify_parent and self._on_romfs_change is not None:
+            self._on_romfs_change(norm)
+        if self.session:
+            src_label = str(self.session.mod_item_path or self.session.van_item_path)
+            g0_tag = " [g0-data 增量校验模式]" if self.session.is_g0_mod() else ""
+            n_rows = len(self.session.items_table().rows)
+            icon_info = self.asset_resolver.arc_status_summary(ga.ICON_ITEM_ARC_REL, "Icon_Item")
+            self.source_lbl.configure(text=f"数据源: {src_label}{g0_tag} · 共 {n_rows} 条道具 · {icon_info}")
+            keep = f"I:{self._cur_item_idx}" if self._cur_item_idx is not None else None
+            self._refresh_item_list(keep_iid=keep)
+            if self._cur_item_idx is not None:
+                self._render_item_icon_preview()
+
+    def apply_theme(self, palette: dict[str, str]) -> None:
+        self.p = palette
+        if hasattr(self, "_item_icon_canvas"):
+            try:
+                self._item_icon_canvas.configure(
+                    bg=self.p.get("canvas_bg", self.p["card"]),
+                    highlightbackground=self.p["border"],
+                )
+            except tk.TclError:
+                pass
+            if self._cur_item_idx is not None:
+                self._render_item_icon_preview()
 
     def set_session(self, session: ic.ItemConfigSession) -> None:
         self.session = session
@@ -258,11 +311,19 @@ class ItemConfigEditorFrame(ttk.Frame):
         self._cur_lot_idx = None
         self._cur_val_idx = None
         self._rendered_rev = -1
+        self.asset_resolver.set_roots(
+            vanilla_root=session.van_gd.parent,
+            mod_root=session.mod_data_root,
+            romfs_root=self.asset_resolver.romfs_root,
+        )
+        self._item_thumb_refs.clear()
+        self._refresh_item_icon_combo_values()
 
         src_label = str(self.session.mod_item_path or self.session.van_item_path)
         g0_tag = " [g0-data 增量校验模式]" if self.session.is_g0_mod() else ""
         n_rows = len(self.session.items_table().rows)
-        self.source_lbl.configure(text=f"数据源: {src_label}{g0_tag} · 共 {n_rows} 条道具")
+        icon_info = self.asset_resolver.arc_status_summary(ga.ICON_ITEM_ARC_REL, "Icon_Item")
+        self.source_lbl.configure(text=f"数据源: {src_label}{g0_tag} · 共 {n_rows} 条道具 · {icon_info}")
 
         self.refresh_all_views(force=True)
         self._set_status(f"Item.bin 编辑器就绪：共 {n_rows} 条道具")
@@ -405,8 +466,25 @@ class ItemConfigEditorFrame(ttk.Frame):
 
         hdr = ttk.Frame(right, style="Card.TFrame")
         hdr.pack(fill="x", pady=(0, 6))
-        self.i_title = ttk.Label(hdr, text="请在左侧选择一条道具记录", style="Title.TLabel")
-        self.i_title.pack(side="left")
+        self._item_icon_canvas = tk.Canvas(
+            hdr,
+            width=48,
+            height=48,
+            bg=self.p.get("canvas_bg", self.p["card"]),
+            highlightthickness=1,
+            highlightbackground=self.p["border"],
+            bd=0,
+        )
+        self._item_icon_canvas.pack(side="left", padx=(0, 10))
+        title_box = ttk.Frame(hdr, style="Card.TFrame")
+        title_box.pack(side="left", fill="x", expand=True)
+        self.i_title = ttk.Label(title_box, text="请在左侧选择一条道具记录", style="Title.TLabel")
+        self.i_title.pack(anchor="w")
+        self._item_icon_meta_lbl = ttk.Label(title_box, text="游戏内图标: 未选择道具", style="Muted.TLabel")
+        self._item_icon_meta_lbl.pack(anchor="w")
+        ttk.Button(hdr, text="指定 RomFS…", style="Small.TButton", command=self._pick_romfs_dir).pack(
+            side="right", padx=(8, 0)
+        )
 
         act = ttk.Frame(right, style="Card.TFrame")
         act.pack(fill="x", pady=(0, 8))
@@ -679,9 +757,16 @@ class ItemConfigEditorFrame(ttk.Frame):
         for idx, (fname, lbl) in enumerate(ic.EFFECT_FIELDS):
             r, c = divmod(idx, 2)
             ttk.Label(ef_g, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=3)
-            ttk.Entry(ef_g, textvariable=self._var(fname), width=16).grid(
-                row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
-            )
+            var = self._var(fname)
+            if fname == "アイコン名":
+                self._item_icon_combo = ttk.Combobox(ef_g, textvariable=var, width=16)
+                self._item_icon_combo.grid(row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3)
+            else:
+                ttk.Entry(ef_g, textvariable=var, width=16).grid(
+                    row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
+                )
+        for watch_k in ("アイコン名", "種類", "用途", "カテゴリ", "レア度"):
+            self._var(watch_k).trace_add("write", lambda *_a: self._on_item_icon_field_changed())
         ef_g.columnconfigure(1, weight=1)
         ef_g.columnconfigure(3, weight=1)
 
@@ -1103,8 +1188,144 @@ class ItemConfigEditorFrame(ttk.Frame):
         self.cat_tree.column("raw", width=130, minwidth=90)
         self.cat_tree.column("idx", width=65, minwidth=50, stretch=False)
 
+    # ------------------------------------------------------------------ Game Icon Previews
+    def _pick_romfs_dir(self) -> None:
+        picked = filedialog.askdirectory(
+            title="选择游戏完整 RomFS 目录（含 Layout/Textures/Icon_Item.arc.zst 等）",
+            parent=self,
+        )
+        if not picked:
+            return
+        self.set_romfs_dir(Path(picked))
+        self._set_status(f"已设置素材 RomFS: {picked}")
+
+    def _refresh_item_icon_combo_values(self) -> None:
+        if self._item_icon_combo is None:
+            return
+        names = self.asset_resolver.list_arc_texture_names(ga.ICON_ITEM_ARC_REL)
+        self._item_icon_combo.configure(values=names)
+
+    def _draw_icon_checkerboard(self, canvas: tk.Canvas, w: int = 48, h: int = 48, cell: int = 8) -> None:
+        canvas.delete("all")
+        bg = self.p.get("raised", self.p.get("canvas_bg", self.p["card"]))
+        canvas.create_rectangle(0, 0, w, h, fill=bg, outline="")
+
+    def _on_item_icon_field_changed(self) -> None:
+        if self._suppress_icon_trace or self._cur_item_idx is None:
+            return
+        self._render_item_icon_preview()
+
+    def _render_item_icon_preview(self) -> None:
+        if not self.session or self._cur_item_idx is None or not hasattr(self, "_item_icon_canvas"):
+            return
+        tbl = self.session.items_table()
+        if not (0 <= self._cur_item_idx < len(tbl.rows)):
+            return
+        row = tbl.rows[self._cur_item_idx]
+
+        def _safe_int(val_str: str, default: int) -> int:
+            try:
+                return _parse_code_combo(val_str)
+            except Exception:
+                return default
+
+        def _row_int(key: str, default: int) -> int:
+            raw = row.values.get(key)
+            return int(raw) if raw is not None and raw != "" else default
+
+        icon_name = self._var("アイコン名").get().strip()
+        kind = _safe_int(self._var("種類").get(), _row_int("種類", 15))
+        use = _safe_int(self._var("用途").get(), _row_int("用途", 0))
+        cat = _safe_int(self._var("カテゴリ").get(), _row_int("カテゴリ", 0))
+        rarity = _safe_int(self._var("レア度").get(), _row_int("レア度", 0))
+
+        self._draw_icon_checkerboard(self._item_icon_canvas, 48, 48)
+        res = self.asset_resolver.load_item_icon(
+            row.key, icon_name=icon_name, kind=kind, use=use, category=cat, rarity=rarity
+        )
+        if res is not None and res.pil_image is not None:
+            photo = ga.pil_to_tk_photo(res.pil_image, 42, 42)
+            self._item_icon_photo = photo
+            self._item_icon_canvas.create_image(24, 24, image=photo, anchor="center")
+            if res.match_mode == "explicit_fallback":
+                self._item_icon_meta_lbl.configure(
+                    text=f"⚠ 指定图标「{res.missing_explicit}」不存在，当前显示默认图标: {res.note} ({res.width}×{res.height})",
+                    foreground=self.p["modified"],
+                )
+            else:
+                src_tag = "显式指定" if res.match_mode == "explicit" else "按分类自动映射"
+                self._item_icon_meta_lbl.configure(
+                    text=f"游戏内图标: {res.note} ({res.width}×{res.height} · {src_tag} · {res.source_label})",
+                    foreground=self.p["muted"],
+                )
+        else:
+            self._item_icon_photo = None
+            self._item_icon_canvas.create_text(24, 24, text="—", fill=self.p["faint"])
+            if not ga.can_decode_bntx():
+                self._item_icon_meta_lbl.configure(
+                    text=f"游戏内图标: 缺少解码库 ({', '.join(ga.missing_decode_deps())})",
+                    foreground=self.p["muted"],
+                )
+            elif not self.asset_resolver.list_arc_texture_names(ga.ICON_ITEM_ARC_REL):
+                self._item_icon_meta_lbl.configure(
+                    text="游戏内图标: 未找到 Icon_Item.arc.zst（可点右侧「指定 RomFS…」）",
+                    foreground=self.p["muted"],
+                )
+            elif icon_name:
+                self._item_icon_meta_lbl.configure(
+                    text=f"⚠ 指定图标「{icon_name}」不存在且无默认回退图标",
+                    foreground=self.p["danger"],
+                )
+            else:
+                self._item_icon_meta_lbl.configure(
+                    text=f"游戏内图标: 无匹配贴图 ({row.key})",
+                    foreground=self.p["muted"],
+                )
+
+    def _load_item_tree_thumb(
+        self, iid_key: str, icon_name: str, kind: int, use: int, cat: int, rarity: int
+    ) -> tk.PhotoImage | None:
+        tex = self.asset_resolver.resolve_item_icon_name(
+            iid_key, icon_name=icon_name, kind=kind, use=use, category=cat, rarity=rarity
+        )
+        if not tex:
+            return None
+        if tex in self._item_thumb_refs:
+            return self._item_thumb_refs[tex]
+        img = self.asset_resolver.load_item_icon_tk(
+            iid_key, icon_name=icon_name, kind=kind, use=use, category=cat, rarity=rarity, size=20
+        )
+        if img is not None:
+            self._item_thumb_refs[tex] = img
+        return img
+
+    def _hydrate_item_thumbs_step(self) -> None:
+        self._item_thumb_after_id = None
+        if not self.session or not self._item_thumb_queue:
+            return
+        batch = self._item_thumb_queue[:32]
+        del self._item_thumb_queue[:32]
+        for tree_iid, disp_name, iid_key, icon_name, kind, use, cat, rarity in batch:
+            if not self.item_tree.exists(tree_iid):
+                continue
+            thumb = self._load_item_tree_thumb(iid_key, icon_name, kind, use, cat, rarity)
+            if thumb is not None:
+                try:
+                    self.item_tree.item(tree_iid, image=thumb, text=f" {disp_name}")
+                except tk.TclError:
+                    pass
+        if self._item_thumb_queue:
+            self._item_thumb_after_id = self.after(14, self._hydrate_item_thumbs_step)
+
     # ------------------------------------------------------------------ Items Refresh & Actions
     def _refresh_item_list(self, keep_iid: str | None = None) -> None:
+        if self._item_thumb_after_id is not None:
+            try:
+                self.after_cancel(self._item_thumb_after_id)
+            except tk.TclError:
+                pass
+            self._item_thumb_after_id = None
+        self._item_thumb_queue.clear()
         self.item_tree.delete(*self.item_tree.get_children())
         if not self.session:
             return
@@ -1113,6 +1334,8 @@ class ItemConfigEditorFrame(ttk.Frame):
         hide_derived = self._hide_derived.get()
         tbl = self.session.items_table()
         shown = 0
+        pending_thumbs: list[tuple[str, str, str, str, int, int, int, int]] = []
+        has_icon_arc = ga.can_decode_bntx() and bool(self.asset_resolver.list_arc_texture_names(ga.ICON_ITEM_ARC_REL))
         for idx, row in enumerate(tbl.rows):
             if hide_derived and _DERIVED_ITEM_RE.search(row.key):
                 continue
@@ -1146,22 +1369,53 @@ class ItemConfigEditorFrame(ttk.Frame):
                 status_txt, tag = "原版", ()
 
             iid = f"I:{idx}"
-            self.item_tree.insert(
-                "", "end", iid=iid, text=st.zh_name or row.key,
-                values=(st.kind_label, stat_str, status_txt, row.key), tags=tag,
-            )
+            disp_name = st.zh_name or row.key
+            thumb = None
+            if has_icon_arc:
+                ic_name = str(row.values.get("アイコン名") or "")
+                raw_k = row.values.get("種類")
+                raw_u = row.values.get("用途")
+                raw_c = row.values.get("カテゴリ")
+                raw_r = row.values.get("レア度")
+                k_v = int(raw_k) if raw_k is not None and raw_k != "" else 15
+                u_v = int(raw_u) if raw_u is not None and raw_u != "" else 0
+                c_v = int(raw_c) if raw_c is not None and raw_c != "" else 0
+                r_v = int(raw_r) if raw_r is not None and raw_r != "" else 0
+                tex = self.asset_resolver.resolve_item_icon_name(
+                    row.key, icon_name=ic_name, kind=k_v, use=u_v, category=c_v, rarity=r_v
+                )
+                thumb = self._item_thumb_refs.get(tex) if tex else None
+                if thumb is None and tex:
+                    if shown < 32:
+                        thumb = self._load_item_tree_thumb(row.key, ic_name, k_v, u_v, c_v, r_v)
+                    else:
+                        pending_thumbs.append((iid, disp_name, row.key, ic_name, k_v, u_v, c_v, r_v))
+            ins_kw: dict[str, Any] = {
+                "iid": iid,
+                "text": f" {disp_name}" if thumb is not None else disp_name,
+                "values": (st.kind_label, stat_str, status_txt, row.key),
+                "tags": tag,
+            }
+            if thumb is not None:
+                ins_kw["image"] = thumb
+            self.item_tree.insert("", "end", **ins_kw)
             shown += 1
 
         self._item_count_lbl.configure(text=f"显示 {shown} / {len(tbl.rows)} 条")
         if keep_iid and self.item_tree.exists(keep_iid):
             self.item_tree.selection_set(keep_iid)
             self.item_tree.see(keep_iid)
+        if pending_thumbs:
+            self._item_thumb_queue = pending_thumbs
+            self._item_thumb_after_id = self.after(14, self._hydrate_item_thumbs_step)
 
     def _on_item_select(self, _e=None) -> None:
         sel = self.item_tree.selection()
         if not sel or not self.session:
             return
         idx = int(sel[0][2:])
+        if idx == self._cur_item_idx:
+            return
         self._cur_item_idx = idx
         self._populate_item_form(idx)
 
@@ -1173,21 +1427,26 @@ class ItemConfigEditorFrame(ttk.Frame):
         st = self.session.row_status(idx)
         self.i_title.configure(text=f"#{idx} · {st.zh_name or row.key} ({row.key})")
 
-        for fdef in tbl.fields:
-            uname = fdef.unique_name
-            val = row.values.get(uname, "")
-            if uname == "種類":
-                self._var(uname).set(_format_code_combo(int(val), ic.ITEM_KIND_LABELS))
-            elif uname == "用途":
-                self._var(uname).set(_format_code_combo(int(val), ic.ITEM_USE_LABELS))
-            elif uname == "フラグ":
-                self._var(uname).set(f"0x{int(val):08x}")
-            elif isinstance(val, list):
-                self._var(uname).set(", ".join(str(x) for x in val))
-            else:
-                self._var(uname).set(str(val))
+        self._suppress_icon_trace = True
+        try:
+            for fdef in tbl.fields:
+                uname = fdef.unique_name
+                val = row.values.get(uname, "")
+                if uname == "種類":
+                    self._var(uname).set(_format_code_combo(int(val), ic.ITEM_KIND_LABELS))
+                elif uname == "用途":
+                    self._var(uname).set(_format_code_combo(int(val), ic.ITEM_USE_LABELS))
+                elif uname == "フラグ":
+                    self._var(uname).set(f"0x{int(val):08x}")
+                elif isinstance(val, list):
+                    self._var(uname).set(", ".join(str(x) for x in val))
+                else:
+                    self._var(uname).set(str(val))
+        finally:
+            self._suppress_icon_trace = False
 
         self._sync_flag_checks_from_entry()
+        self._render_item_icon_preview()
 
         n_lbl = str(row.values.get("名前", ""))
         self._name_zh_var.set(self.session.msg_text(n_lbl) if n_lbl else "")

@@ -54,11 +54,17 @@ def check_pid_hash_collisions(
     candidate_pid: str,
     *,
     ignore_pid: str | None = None,
+    require_ascii: bool = True,
 ) -> list[str]:
-    """Return human-readable collision errors if candidate_pid collides in 64-bit or low-32-bit FNV-1."""
+    """Return human-readable collision errors if candidate_pid is invalid or collides in FNV-1 hash."""
     if not candidate_pid or not candidate_pid.startswith("PID_"):
         return ["角色 PID 必须以 'PID_' 开头且非空"]
-    if not re.fullmatch(r"PID_[A-Za-z0-9_\u3000-\u9FFF\uFF00-\uFFEF-]+", candidate_pid):
+    if require_ascii:
+        if not re.fullmatch(r"PID_[A-Za-z0-9_-]+", candidate_pid):
+            return [
+                f"新建角色 PID 仅支持 ASCII 字母、数字、下划线和连字符（MSBT 标签需为 ASCII 编码）: {candidate_pid!r}"
+            ]
+    elif not re.fullmatch(r"PID_[A-Za-z0-9_\u3000-\u9FFF\uFF00-\uFFEF-]+", candidate_pid):
         return [f"PID 含有不支持的控制字符或空白: {candidate_pid!r}"]
     tbl = person_bf.table("個人")
     if tbl is None:

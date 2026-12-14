@@ -119,16 +119,23 @@ def load_ui_settings() -> dict[str, str]:
             return {
                 "theme": data.get("theme", "light") if data.get("theme") in THEMES else "light",
                 "font_size": data.get("font_size", "normal") if data.get("font_size") in FONT_PRESETS else "normal",
+                "romfs_dir": str(data.get("romfs_dir") or ""),
             }
     except Exception:
         pass
-    return {"theme": "light", "font_size": "normal"}
+    return {"theme": "light", "font_size": "normal", "romfs_dir": ""}
 
 
-def save_ui_settings(theme: str, font_size: str) -> None:
+def save_ui_settings(theme: str, font_size: str, romfs_dir: str | None = None) -> None:
     try:
+        prev = load_ui_settings()
+        payload = {
+            "theme": theme,
+            "font_size": font_size,
+            "romfs_dir": prev.get("romfs_dir", "") if romfs_dir is None else str(romfs_dir),
+        }
         SETTINGS_PATH.write_text(
-            json.dumps({"theme": theme, "font_size": font_size}, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except OSError:

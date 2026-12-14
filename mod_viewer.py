@@ -212,6 +212,8 @@ class ModViewerApp(tk.Tk):
         ui_cfg = load_ui_settings()
         self._theme_key = tk.StringVar(value=ui_cfg["theme"])
         self._font_key = tk.StringVar(value=ui_cfg["font_size"])
+        saved_romfs = Path(ui_cfg["romfs_dir"]) if ui_cfg.get("romfs_dir") else None
+        self._romfs_dir: Path | None = saved_romfs if (saved_romfs and saved_romfs.is_dir()) else None
         self.palette: dict[str, str] = dict(THEMES[self._theme_key.get()])
         self.fonts: FontPack | None = None
         self._sidebar_visible = True
@@ -279,6 +281,10 @@ class ModViewerApp(tk.Tk):
         refresh_widget_theme(self, self.palette, self.fonts)
         if self._person_editor is not None:
             self._person_editor.apply_theme(self.palette)
+        if self._item_editor is not None:
+            self._item_editor.apply_theme(self.palette)
+        if self._skill_editor is not None:
+            self._skill_editor.apply_theme(self.palette)
         self._sync_nav_state()
 
     def _toggle_sidebar(self) -> None:
@@ -743,6 +749,20 @@ class ModViewerApp(tk.Tk):
             self._reload()
         return True
 
+    def set_romfs_dir(self, path: Path | None) -> None:
+        self._romfs_dir = path if (path and path.is_dir()) else None
+        save_ui_settings(
+            self._theme_key.get(),
+            self._font_key.get(),
+            romfs_dir=str(self._romfs_dir) if self._romfs_dir else "",
+        )
+        if self._person_editor is not None:
+            self._person_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
+        if self._item_editor is not None:
+            self._item_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
+        if self._skill_editor is not None:
+            self._skill_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
+
     def _pick_vanilla(self) -> None:
         picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
         if picked:
@@ -795,6 +815,8 @@ class ModViewerApp(tk.Tk):
                     self.status_var.set,
                     on_open_skill=self._open_skill_in_editor,
                     on_session_saved=self._sync_item_skill_views,
+                    romfs_dir=self._romfs_dir,
+                    on_romfs_change=self.set_romfs_dir,
                 )
                 self._item_editor.pack(fill="both", expand=True)
                 self._load_item_editor()
@@ -816,6 +838,8 @@ class ModViewerApp(tk.Tk):
                     self.palette,
                     self.status_var.set,
                     on_session_saved=self._sync_item_skill_views,
+                    romfs_dir=self._romfs_dir,
+                    on_romfs_change=self.set_romfs_dir,
                 )
                 self._skill_editor.pack(fill="both", expand=True)
                 self._load_skill_editor()
@@ -836,6 +860,8 @@ class ModViewerApp(tk.Tk):
                     self._body,
                     self.palette,
                     self.status_var.set,
+                    romfs_dir=self._romfs_dir,
+                    on_romfs_change=self.set_romfs_dir,
                 )
                 self._person_editor.pack(fill="both", expand=True)
                 self._load_person_editor()
