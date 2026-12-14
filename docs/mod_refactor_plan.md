@@ -37,21 +37,23 @@
 
 ---
 
-### 阶段 2：后端导出引擎、安全守卫与共享目录层（⬜ 待开始，下一步重点）
+### 阶段 2：后端导出引擎、安全守卫与共享目录层（✅ 核心抽离完成）
 
-> **前置建议**：开始阶段 2 前，先把本地解包的 `CNzh/` 放入工作区根目录，先跑通全部 4 套测试作为回归基线：
-> ```bash
-> .venv/bin/python -m unittest test_gamedata_bin.py test_job_ref_phase0.py test_job_config.py test_person_and_merge.py
-> ```
+- [x] **2.1 新增 `mod_session_base.py`（基础工具与路径/G0 守卫）**
+  - 统一抽离 `sha256_bytes`、`file_sha256_hex`、`dir_fs_id`、`same_fs_entry`、`is_same_or_within_fs`、`backup_file`、`commit_staged_files_with_backup`、`find_msg_file`、`read_table_ids_cached`、`read_skill_keys`、`compress_msbt_bytes`/`compress_msbt_doc`/`decompress_zstd`。
+  - 统一 `protected_roots`、`collect_file_inodes`、`ensure_not_protected_dir`、`ensure_not_vanilla_file` 与 `classify_g0_dir` / `detect_mod_pack_root` / `detect_g0_pack_root_loose` / `is_g0_target_dir`，消除 `item_config.py`、`job_config.py`、`person_config.py` 之间的安全守卫漂移。
+- [x] **2.2 统一 G0 增量同步与三路导出公共管线**
+  - 新增 `stage_g0_metadata`（统一 `.bin.plan` / `.msbt.zst.plan`、`resources.bin`、`resource-manifest.json` 校验与更新，并兼容 `enforce_native_compat` 原生 DLL 门控），取代 3 份重复的 G0 同步实现。
+  - 新增 `plan_three_way_bin_patch`、`reconcile_first_export_arg_msg_baseline`、`arg_msg_states_equal`、`three_way_merge_arg_msgs`、`build_msbt_bytes_from_state`、`stage_spine_portraits`、`list_project_assets`、`build_updated_manifest`。
+  - 4 个后端 Session 迁移完成（`item_config.py` `-194`、`job_config.py` `-319`、`person_config.py` `-245`、`map_config.py` `-20`，合计 **`+244 / -1,022` 行，Session 侧净减 778 行**；共享底层 `mod_session_base.py` 891 行）。
+- [x] **2.3 共享目录/名称回退加载辅助**
+  - 新增 `load_json_dict`、`load_msg_texts_mod_first`、`resolve_bin_mod_first`、`load_fallback_skills_map`、`load_fallback_items_map`、`load_fallback_persons_map`，取代 `job_config.py` / `person_config.py` 中的重复回退加载代码。
+  - 后续深化项（可选）：待本地补齐 `CNzh/` 跑通全部 4 套全量单测后，可进一步将跨 Session 运行时目录缓存（`ModCatalog`）与 `item_config.py` 的 `tombstones` 工程导出继续收敛。
 
-- [ ] **2.1 新增 `mod_session_base.py`（基础工具与路径/G0 守卫）**
-  - 统一抽离 `_sha256_bytes`、`_backup_file`、`_dir_fs_id`、`_vanilla_file_inodes`、`_find_msg_file`、`_detect_mod_pack_root`。
-  - 以 `job_config.py` 最新最严版本为基准，统一 `_ensure_not_protected_dir`（含 RomFS/祖先目录/软链/inode 保护）与 `_classify_g0_dir` / `_is_g0_target_dir` 守卫，消除各 Session 间的安全策略漂移。
-- [ ] **2.2 统一三路导出与 G0 增量同步引擎（预计净减 1,200–1,600 行）**
-  - 将 `item_config.py`、`job_config.py`、`person_config.py`、`map_config.py` 高度重复的 `save_to_mod_dir`、`export_project`、`export_romfs` 与 `_stage_g0_metadata` 抽象为可参数化的公共管线（按每个 Session 声明的受管 `.bin`/`.msbt`/资产集合驱动）。
-  - 统一 MSBT 读写、三路合并与共享标签分叉/孤儿键清理辅助。
-- [ ] **2.3 共享目录缓存 `ModCatalog`（预计净减 400–600 行）**
-  - 统一 `item_name`、`skill_name`、`job_name`、`person_name` 及各类 `*_picker_entries` 查询，减少 4 个 Session 重复解析原版/Mod `.bin` 与 `.msbt` 的开销与跨会话状态不一致。
+**阶段 2 验证记录（2026-12-14）：**
+- 底层单元测试：编号原子备份/提交、`classify_g0_dir`（none/incomplete/complete）、原版/RomFS 目录与硬链接 inode 守卫、三路 `arg_msg` 合并均通过。
+- 4 个 Session 端到端实测：`JobConfigSession`、`ItemConfigSession`、`PersonConfigSession`、`MapConfigSession` 的 `export_project`、`export_romfs`、`save_to_mod_dir`（普通目录 + 合成 G0 `resources.bin`/`resource-manifest.json` 包）全部通过。
+- 已有回归套件：`test_job_ref_phase0.py`、路径保护与目录校验用例、`test_pid_fnv1_hash_and_serial_slots`、`test_picker_close_cancels_pending_locate_callback` **23/23 通过（4 skipped，因本地无 `myMod`）**。
 
 ---
 

@@ -30,6 +30,7 @@ import g0_plan
 import gamedata_bin as gb
 import merge_adapters as ma
 import mod_project as mp
+import mod_session_base as msb
 import mod_tool as mt
 import msbt
 
@@ -319,17 +320,12 @@ def _norm_val(v: Any) -> Any:
     return v
 
 
-def _sha256_bytes(data: bytes) -> bytes:
-    return hashlib.sha256(data).digest()
+_sha256_bytes = msb.sha256_bytes
+_dir_fs_id = msb.dir_fs_id
 
 
 def _file_sha256_hex(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _dir_fs_id(path: Path) -> tuple[int, int]:
-    st = path.resolve().stat()
-    return (st.st_dev, st.st_ino)
 
 
 def _fnv1_64_low32(text: str) -> int:
@@ -400,33 +396,8 @@ def _coerce_job_field(fdef: gb.FieldDef, raw_val: Any) -> Any:
     return raw_val
 
 
-def _backup_file(path: Path, suffix: str = ".bak") -> Path | None:
-    if not path.is_file():
-        return None
-    bak = path.with_name(path.name + suffix)
-    if not bak.exists():
-        bak.write_bytes(path.read_bytes())
-        return bak
-    return None
-
-
-# Module-level mtime+size cache for read-only GameData table ID lookups (used for fast baseline snapshots)
-_TABLE_IDS_FILE_CACHE: dict[tuple[str, int, int, str], frozenset[str]] = {}
-
-
-def _read_table_ids_cached(path: Path, table_name: str) -> frozenset[str]:
-    try:
-        st = path.stat()
-    except OSError:
-        return frozenset()
-    key = (str(path.resolve()), st.st_mtime_ns, st.st_size, table_name)
-    cached = _TABLE_IDS_FILE_CACHE.get(key)
-    if cached is not None:
-        return cached
-    tbl = gb.read_bin(path).table(table_name)
-    res = frozenset(r.key for r in tbl.rows if r.key) if tbl is not None else frozenset()
-    _TABLE_IDS_FILE_CACHE[key] = res
-    return res
+_backup_file = msb.backup_file
+_read_table_ids_cached = msb.read_table_ids_cached
 
 
 def _read_msg_state(doc: msbt.MsbtDocument | None) -> dict[str, Any]:
@@ -680,27 +651,11 @@ class JobConfigSession:
 
     @staticmethod
     def _load_json_dict(path: Path) -> dict[str, Any]:
-        if not path.is_file():
-            return {}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        return msb.load_json_dict(path)
 
     @staticmethod
     def _find_msg_file(root: Path | None, fname: str) -> Path | None:
-        if root is None:
-            return None
-        for cand in (
-            root / "Msg" / "CNzh" / fname,
-            root / "CNzh" / fname,
-            root / "romfs" / "Msg" / "CNzh" / fname,
-            root / "g0-data" / "Msg" / "CNzh" / fname,
-        ):
-            if cand.is_file():
-                return cand
-        return None
+        return msb.find_msg_file(root, fname)
 
     def _rebuild_baseline_maps(self) -> None:
         vt = self.van_job.table("兵種")
@@ -1496,77 +1451,26 @@ class JobConfigSession:
     # Companion lookups & cached reverse-reference index (P3-7)
     # ------------------------------------------------------------------
     def _ensure_fallback_skills(self) -> dict[str, tuple[str, str]]:
-        if self._fallback_skills is not None:
-            return self._fallback_skills
-        out: dict[str, tuple[str, str]] = {}
-        mp_path = (
-            (self._find_msg_file(self.mod_data_root, "Skill.msbt.zst") if self.mod_data_root else None)
-            or self._find_msg_file(self.van_base_root, "Skill.msbt.zst")
-            or self._find_msg_file(HERE, "Skill.msbt.zst")
-        )
-        smsgs = msbt.load_doc(str(mp_path)).get_texts(preserve_args=False) if mp_path else {}
-        for fn in ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"):
-            sp = (self.mod_gd / fn) if (self.mod_gd and (self.mod_gd / fn).is_file()) else (self.van_gd / fn)
-            if not sp.is_file():
-                continue
-            tbl = gb.read_bin(sp).table("スキル")
-            if tbl:
-                for r in tbl.rows:
-                    if not r.key:
-                        continue
-                    nm = smsgs.get(str(r.values.get("名前", "")), "") or r.key.removeprefix("SID_")
-                    hp = smsgs.get(str(r.values.get("ヘルプ", "")), "")
-                    out[r.key] = (nm, hp)
-        self._fallback_skills = out
-        return out
+        if self._fallback_skills is None:
+            self._fallback_skills = msb.load_fallback_skills_map(
+                self.van_gd, self.mod_gd, self.mod_data_root, self.van_base_root, HERE
+            )
+        return self._fallback_skills
 
     def _ensure_fallback_items(self) -> dict[str, tuple[str, str, str, str]]:
-        if self._fallback_items is not None:
-            return self._fallback_items
-        import item_config as ic
-        out: dict[str, tuple[str, str, str, str]] = {}
-        mp_path = (
-            (self._find_msg_file(self.mod_data_root, "Item.msbt.zst") if self.mod_data_root else None)
-            or self._find_msg_file(self.van_base_root, "Item.msbt.zst")
-            or self._find_msg_file(HERE, "Item.msbt.zst")
-        )
-        imsgs = msbt.load_doc(str(mp_path)).get_texts(preserve_args=False) if mp_path else {}
-        for fn in ("Item.bin", "Item_P0.bin", "Item_P1.bin"):
-            ip = (self.mod_gd / fn) if (self.mod_gd and (self.mod_gd / fn).is_file()) else (self.van_gd / fn)
-            if not ip.is_file():
-                continue
-            tbl = gb.read_bin(ip).table("アイテム")
-            if tbl:
-                for r in tbl.rows:
-                    if not r.key or r.key.startswith(">") or r.key == "IID_無し":
-                        continue
-                    nm = imsgs.get(str(r.values.get("名前", "")), "") or r.key.removeprefix("IID_")
-                    hp = imsgs.get(str(r.values.get("ヘルプ", "")), "")
-                    fg, kl = ic.classify_item(r.key, int(r.values.get("種類", 15)), int(r.values.get("用途", 0)))
-                    out[r.key] = (nm, hp, fg, kl)
-        self._fallback_items = out
-        return out
+        if self._fallback_items is None:
+            import item_config as ic
+            self._fallback_items = msb.load_fallback_items_map(
+                self.van_gd, self.mod_gd, ic.classify_item, self.mod_data_root, self.van_base_root, HERE
+            )
+        return self._fallback_items
 
     def _ensure_fallback_persons(self) -> dict[str, str]:
-        if self._fallback_persons is not None:
-            return self._fallback_persons
-        out: dict[str, str] = {}
-        mp_path = (
-            (self._find_msg_file(self.mod_data_root, "Person.msbt.zst") if self.mod_data_root else None)
-            or self._find_msg_file(self.van_base_root, "Person.msbt.zst")
-            or self._find_msg_file(HERE, "Person.msbt.zst")
-        )
-        pmsgs = msbt.load_doc(str(mp_path)).get_texts(preserve_args=False) if mp_path else {}
-        pp = (self.mod_gd / "Person.bin") if (self.mod_gd and (self.mod_gd / "Person.bin").is_file()) else (self.van_gd / "Person.bin")
-        if pp.is_file():
-            tbl = gb.read_bin(pp).table("個人")
-            if tbl:
-                for r in tbl.rows:
-                    if not r.key:
-                        continue
-                    out[r.key] = pmsgs.get(str(r.values.get("名前", "")), "") or r.key.removeprefix("PID_")
-        self._fallback_persons = out
-        return out
+        if self._fallback_persons is None:
+            self._fallback_persons = msb.load_fallback_persons_map(
+                self.van_gd, self.mod_gd, self.mod_data_root, self.van_base_root, HERE
+            )
+        return self._fallback_persons
 
     def skill_name(self, sid: str) -> str:
         if not sid:
@@ -2156,146 +2060,32 @@ class JobConfigSession:
         }
 
     def _classify_g0_dir(self, *paths: Path) -> tuple[str, Path | None, str]:
-        """Classify whether any target path (or its symlink realpath / ancestors) belongs to a G0 Mod.
-
-        Returns `(state, pack_root, reason)` where `state` is:
-        - `"complete"`: valid G0 pack (`<pack_root>/resource-manifest.json` + `<pack_root>/g0-data/resources.bin`)
-        - `"incomplete"`: G0 markers present (`g0-data`, `resources.bin`, `resource-manifest.json`, or `*.plan`)
-          but pack layout is incomplete (must reject raw RomFS writes to avoid desync!)
-        - `"none"`: ordinary non-G0 directory
-        """
-        direct_dirs: set[Path] = set()
-        candidate_dirs: list[Path] = []
-        seen_dirs: set[Path] = set()
-
-        def _as_dir(p: Path) -> Path:
-            if p.is_dir():
-                return p
-            if p.is_file() or p.suffix.lower() in (".bin", ".zst", ".json", ".plan"):
-                return p.parent
-            return p
-
-        def _add_dir_chain(p: Path, *, is_direct: bool = False) -> None:
-            for base in (p, p.resolve()):
-                cur = _as_dir(base)
-                if is_direct:
-                    direct_dirs.add(cur)
-                for _ in range(4):
-                    if cur not in seen_dirs:
-                        seen_dirs.add(cur)
-                        candidate_dirs.append(cur)
-                    if cur.parent == cur:
-                        break
-                    cur = cur.parent
-
-        for raw_p in paths:
-            if raw_p is None:
-                continue
-            _add_dir_chain(raw_p, is_direct=True)
-            # Also inspect immediate resolved children if raw_p is an existing dir (e.g. symlinked GameData)
-            if raw_p.is_dir():
-                for sub_name in ("GameData", "Msg", "g0-data"):
-                    sub = raw_p / sub_name
-                    if sub.exists() or sub.is_symlink():
-                        _add_dir_chain(sub, is_direct=False)
-
-        g0_data_candidates: list[Path] = []
-        markers: list[str] = []
-        for d in candidate_dirs:
-            if d.name.lower() == "g0-data":
-                g0_data_candidates.append(d)
-                markers.append(f"g0-data 目录 ({d})")
-            if (d / "resources.bin").is_file():
-                markers.append(f"resources.bin ({d / 'resources.bin'})")
-                if d not in g0_data_candidates:
-                    g0_data_candidates.append(d)
-            if d in direct_dirs:
-                if (d / "resource-manifest.json").is_file():
-                    markers.append(f"resource-manifest.json ({d / 'resource-manifest.json'})")
-                    if (d / "g0-data").is_dir() and (d / "g0-data") not in g0_data_candidates:
-                        g0_data_candidates.append(d / "g0-data")
-                if (d / "g0-data").is_dir():
-                    markers.append(f"g0-data 子目录 ({d / 'g0-data'})")
-                    if (d / "g0-data") not in g0_data_candidates:
-                        g0_data_candidates.append(d / "g0-data")
-            for plan_name in ("Job.bin.plan", "Job.msbt.zst.plan"):
-                if (d / plan_name).is_file():
-                    markers.append(f"{plan_name} ({d / plan_name})")
-
-        if not markers:
-            return ("none", None, "")
-
-        for gd_root in g0_data_candidates:
-            gd_res = gd_root.resolve()
-            if (
-                gd_res.name.lower() == "g0-data"
-                and (gd_res / "resources.bin").is_file()
-                and (gd_res.parent / "resource-manifest.json").is_file()
-            ):
-                return ("complete", gd_res.parent, "")
-
-        # G0 markers found, but complete pack structure is missing
-        missing: list[str] = []
-        has_manifest = any(
-            (d / "resource-manifest.json").is_file()
-            for d in list(candidate_dirs) + [g.resolve().parent for g in g0_data_candidates]
-        )
-        if not has_manifest:
-            missing.append("外围 resource-manifest.json")
-        if not any((d / "resources.bin").is_file() for d in candidate_dirs):
-            missing.append("g0-data/resources.bin")
-        if not any(d.name.lower() == "g0-data" for d in candidate_dirs):
-            missing.append("g0-data 目录结构")
-        miss_txt = "、".join(missing) or "完整 G0 目录结构"
-        return (
-            "incomplete",
-            None,
-            f"检测到 G0 Mod 标记（{markers[0]}），但缺少 {miss_txt}；"
-            "为防止破坏 G0 .plan 与 resources.bin 一致性，拒绝按普通 RomFS 写入。",
-        )
+        return msb.classify_g0_dir(*paths, plan_names=("Job.bin.plan", "Job.msbt.zst.plan"))
 
     def _detect_mod_pack_root(self, data_root: Path) -> Path | None:
-        state, pack_root, _reason = self._classify_g0_dir(data_root, data_root / "GameData", data_root / "GameData" / "Job.bin")
-        return pack_root if state == "complete" else None
+        return msb.detect_mod_pack_root(
+            data_root,
+            extra_probe=data_root / "GameData" / "Job.bin",
+            plan_names=("Job.bin.plan", "Job.msbt.zst.plan"),
+        )
 
     def _is_g0_target_dir(self, *paths: Path) -> bool:
-        state, _pack_root, _reason = self._classify_g0_dir(*paths)
-        return state != "none"
+        return msb.is_g0_target_dir(*paths, plan_names=("Job.bin.plan", "Job.msbt.zst.plan"))
 
     def is_g0_mod(self) -> bool:
         return self.mod_data_root is not None and self._detect_mod_pack_root(self.mod_data_root) is not None
 
     def _protected_roots(self, *, protect_romfs: bool = True) -> list[Path]:
-        roots: list[Path] = [
+        return msb.protected_roots(
+            self.van_base_root,
             self.van_gd,
-            self.van_base_root / "CNzh",
-            self.van_base_root / "Msg" / "CNzh",
-            self.van_base_root / "Layout" / "Textures",
-            self.van_base_root / "UI" / "Face",
-        ]
-        if protect_romfs and self._romfs_root is not None:
-            roots.extend([
-                self._romfs_root,
-                self._romfs_root / "GameData",
-                self._romfs_root / "Msg" / "CNzh",
-                self._romfs_root / "Layout" / "Textures",
-                self._romfs_root / "UI" / "Face",
-            ])
-        return roots
+            self._romfs_root,
+            protect_romfs=protect_romfs,
+            include_romfs_root=True,
+        )
 
     def _vanilla_file_inodes(self, *, include_romfs: bool = True) -> set[tuple[int, int]]:
-        inodes: set[tuple[int, int]] = set()
-        for root in self._protected_roots(protect_romfs=include_romfs):
-            if not root.is_dir():
-                continue
-            for p in root.rglob("*"):
-                if p.is_file():
-                    try:
-                        st = p.stat()
-                        inodes.add((st.st_dev, st.st_ino))
-                    except OSError:
-                        pass
-        return inodes
+        return msb.collect_file_inodes(self._protected_roots(protect_romfs=include_romfs))
 
     def _ensure_not_protected_dir(
         self,
@@ -2305,14 +2095,15 @@ class JobConfigSession:
         protect_romfs: bool = True,
         forbid_ancestor: bool = False,
     ) -> None:
-        t_res = target_dir.resolve()
-        van_root_res = self.van_base_root.resolve()
-        if t_res == van_root_res or (forbid_ancestor and t_res in van_root_res.parents):
-            raise ValueError(f"禁止直接覆盖原版目录（{label}）：{target_dir}")
-        for van_sub in self._protected_roots(protect_romfs=protect_romfs):
-            v_res = van_sub.resolve()
-            if t_res == v_res or v_res in t_res.parents or (forbid_ancestor and t_res in v_res.parents):
-                raise ValueError(f"禁止直接覆盖原版/只读 RomFS 受保护目录（{label}）：{target_dir}")
+        msb.ensure_not_protected_dir(
+            target_dir,
+            label,
+            self.van_base_root,
+            self.van_gd,
+            self._romfs_root,
+            protect_romfs=protect_romfs,
+            forbid_ancestor=forbid_ancestor,
+        )
 
     def _ensure_not_vanilla_file(
         self,
@@ -2322,52 +2113,18 @@ class JobConfigSession:
         *,
         protect_romfs: bool = True,
     ) -> None:
-        res = dest.resolve()
-        van_root_res = self.van_base_root.resolve()
-        if res == van_root_res or res.parent == van_root_res:
-            raise ValueError(f"禁止覆盖原版目录文件（{label}）：{dest}")
-        for van_sub in self._protected_roots(protect_romfs=protect_romfs):
-            v_res = van_sub.resolve()
-            if res == v_res or v_res in res.parents:
-                raise ValueError(f"禁止覆盖原版/只读 RomFS 文件（{label}）：{dest}")
-        if dest.exists():
-            try:
-                st = dest.stat()
-                if (st.st_dev, st.st_ino) in van_inodes:
-                    raise ValueError(f"禁止通过硬链接/符号链接覆盖原版或只读 RomFS 文件（{label}）：{dest}")
-            except OSError:
-                pass
+        msb.ensure_not_vanilla_file(
+            dest,
+            label,
+            van_inodes,
+            self.van_base_root,
+            self.van_gd,
+            self._romfs_root,
+            protect_romfs=protect_romfs,
+        )
 
     def _commit_staged_files(self, staged: list[tuple[Path, bytes]]) -> None:
-        backups: list[tuple[Path, bytes | None]] = []
-        try:
-            for dest, blob in staged:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                old_bytes = dest.read_bytes() if dest.is_file() else None
-                backups.append((dest, old_bytes))
-                _backup_file(dest)
-                fd, tmp_name = tempfile.mkstemp(prefix=".job_save_", dir=str(dest.parent))
-                try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(blob)
-                    os.replace(tmp_name, dest)
-                except Exception:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-                    raise
-        except Exception:
-            for dest, old_bytes in reversed(backups):
-                try:
-                    if old_bytes is None:
-                        if dest.exists():
-                            dest.unlink()
-                    else:
-                        dest.write_bytes(old_bytes)
-                except OSError:
-                    pass
-            raise
+        msb.commit_staged_files_with_backup(staged)
 
     # ------------------------------------------------------------------
     # Export 1: Save back to active Mod dir (RomFS or G0)
@@ -2425,9 +2182,8 @@ class JobConfigSession:
 
             staged: list[tuple[Path, bytes]] = []
             updated_files: list[str] = []
-            new_hashes: dict[str, tuple[bytes, int, int]] = {}
-            expected_base_hashes: dict[str, bytes] = {}
-            expected_paths: dict[str, tuple[str, str]] = {}
+            g0_bins: list[tuple[str, Path, Path, bytes]] = []
+            g0_msgs: list[tuple[str, Path | None, Path, bytes, bytes | None]] = []
 
             if self.dirty_bin:
                 blob = gb.write_bin(self.cur_job)
@@ -2436,83 +2192,31 @@ class JobConfigSession:
                 staged.append((dest, blob))
                 updated_files.append(str(dest))
                 if is_g0:
-                    assert pack_root is not None
-                    van_bytes = (self.van_gd / "Job.bin").read_bytes()
-                    plan = g0_plan.ensure_g0_native_compatible(van_bytes, blob, rel_path="GameData/Job.bin")
-                    p_bytes = g0_plan.encode_table_plan(plan)
-                    p_dest = dest.with_name("Job.bin.plan")
-                    staged.append((p_dest, p_bytes))
-                    vpath = "GameData/Job.bin"
-                    expected_base_hashes[vpath] = _sha256_bytes(van_bytes)
-                    new_hashes[vpath] = (_sha256_bytes(blob), len(blob), len(p_bytes))
-                    expected_paths[vpath] = (
-                        dest.resolve().relative_to(pack_root.resolve()).as_posix(),
-                        p_dest.resolve().relative_to(pack_root.resolve()).as_posix(),
-                    )
+                    g0_bins.append(("GameData/Job.bin", self.van_gd / "Job.bin", dest, blob))
 
             if self.dirty_msg and self.cur_msg_doc is not None:
-                import zstandard
                 raw_msbt = self.cur_msg_doc.to_bytes()
-                zblob = zstandard.ZstdCompressor(level=19).compress(raw_msbt)
+                zblob = msb.compress_msbt_bytes(raw_msbt, level=19)
                 dest = data_root / "Msg" / "CNzh" / "Job.msbt.zst"
                 staged.append((dest, zblob))
                 updated_files.append(str(dest))
                 if is_g0:
-                    assert pack_root is not None
-                    if not self.van_msg_path or not self.van_msg_path.is_file():
-                        raise FileNotFoundError("缺少原版 CNzh/Job.msbt.zst，无法生成 G0 文本计划")
-                    van_raw = zstandard.ZstdDecompressor().decompressobj().decompress(self.van_msg_path.read_bytes())
-                    mplan = g0_plan.encode_message_plan(g0_plan.plan_message(van_raw, raw_msbt))
-                    p_dest = dest.with_name(dest.name + ".plan")
-                    staged.append((p_dest, mplan))
-                    vpath = "Msg/CNzh/Job.msbt.zst"
-                    expected_base_hashes[vpath] = _sha256_bytes(van_raw)
-                    new_hashes[vpath] = (_sha256_bytes(zblob), len(zblob), len(mplan))
-                    expected_paths[vpath] = (
-                        dest.resolve().relative_to(pack_root.resolve()).as_posix(),
-                        p_dest.resolve().relative_to(pack_root.resolve()).as_posix(),
-                    )
+                    g0_msgs.append(("Msg/CNzh/Job.msbt.zst", self.van_msg_path, dest, zblob, raw_msbt))
 
             g0_synced = False
-            if is_g0 and new_hashes:
+            if is_g0 and (g0_bins or g0_msgs):
                 assert pack_root is not None
-                res_out, matched = g0_plan.patch_resources_bin(
-                    res_bin.read_bytes(),
-                    {vp: h for vp, (h, _bl, _pl) in new_hashes.items()},
-                    expected_base_hashes=expected_base_hashes,
-                    expected_paths=expected_paths,
-                )
-                missing_res = sorted(set(new_hashes) - matched)
-                if missing_res:
-                    raise ValueError(
-                        "resources.bin 缺少对应条目，无法完成 G0 同步（请改用「导出 RomFS Mod」或「保存补丁工程」）："
-                        + ", ".join(missing_res)
+                staged.extend(
+                    msb.stage_g0_metadata(
+                        pack_root,
+                        data_root,
+                        bin_entries=g0_bins,
+                        msg_entries=g0_msgs,
+                        enforce_native_compat=True,
+                        verify_manifest_paths=False,
+                        missing_res_hint="请改用「导出 RomFS Mod」或「保存补丁工程」",
                     )
-                staged.append((res_bin, res_out))
-                manifest_path = pack_root / "resource-manifest.json"
-                if manifest_path.is_file():
-                    man = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    files = man.get("files")
-                    if not isinstance(files, list):
-                        raise ValueError("resource-manifest.json 格式无效：缺少 files 列表")
-                    matched_man: set[str] = set()
-                    for ent in files:
-                        vp = ent.get("path")
-                        if vp in new_hashes:
-                            dig, bl, pl = new_hashes[vp]
-                            ent["source_sha256"] = dig.hex()
-                            if "bytes" in ent:
-                                ent["bytes"] = bl
-                            if "plan_bytes" in ent:
-                                ent["plan_bytes"] = pl
-                            matched_man.add(vp)
-                    missing_man = sorted(set(new_hashes) - matched_man)
-                    if missing_man:
-                        raise ValueError(
-                            "resource-manifest.json 缺少对应条目（请改用「导出 RomFS Mod」）："
-                            + ", ".join(missing_man)
-                        )
-                    staged.append((manifest_path, (json.dumps(man, ensure_ascii=False, indent=2) + "\n").encode("utf-8")))
+                )
                 g0_synced = True
 
             for dest, _blob in staged:
@@ -2940,20 +2644,16 @@ class JobConfigSession:
                     raise ValueError("导出补丁工程校验失败：\n" + "\n".join(f"- {e}" for e in val["errors"][:10]))
 
             # 4. Merge manifest preserving all other modules' patches & assets
-            assets_root = out_dir / "assets" / "romfs"
-            existing_assets = sorted(
-                src.relative_to(assets_root).as_posix()
-                for src in (assets_root.rglob("*") if assets_root.is_dir() else ())
-                if src.is_file() and not mp.is_macos_metadata(src.name)
+            existing_assets = msb.list_project_assets(out_dir)
+            manifest = msb.build_updated_manifest(
+                existing,
+                name=name or existing.get("name", out_dir.name),
+                default_name=out_dir.name,
+                gd_patches=gd_patches,
+                msg_patches=msg_patches,
+                asset_files=existing_assets,
+                sort_patches=True,
             )
-            manifest = dict(existing)
-            manifest["schema"] = existing.get("schema", 1)
-            manifest["name"] = name or existing.get("name", out_dir.name)
-            manifest["gamedata_patches"] = sorted(gd_patches)
-            manifest["terrain_patches"] = existing.get("terrain_patches", [])
-            manifest["msg_patches"] = sorted(msg_patches)
-            manifest["asset_files"] = existing_assets
-            manifest["asset_files_count"] = len(existing_assets)
             writes.append((manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")))
 
             for dest, _b in writes:
@@ -2990,26 +2690,7 @@ class JobConfigSession:
     ) -> bytes:
         src_doc = base_doc if base_doc is not None else self.van_msg_doc
         assert src_doc is not None
-        doc = copy.deepcopy(src_doc)
-        merged_texts = merged_state["texts"]
-        raw_blobs = merged_state["raw_blobs"]
-        arg_labels = merged_state["arg_labels"]
-        arg_segments = merged_state["arg_segments"]
-        for lbl in list(doc.labels):
-            if lbl not in merged_texts:
-                doc.remove_label(lbl)
-        for lbl, txt in merged_texts.items():
-            blob = raw_blobs.get(lbl)
-            if blob is not None:
-                if lbl in doc.labels and doc.txt_entries[doc.labels[lbl]] == blob:
-                    continue
-                doc._set_blob(lbl, blob)
-            elif lbl in arg_segments:
-                doc.set_segments(lbl, arg_segments[lbl])
-            else:
-                doc.set_text(lbl, txt, encode_args=(lbl in arg_labels))
-        import zstandard
-        return zstandard.ZstdCompressor(level=19).compress(doc.to_bytes())
+        return msb.build_msbt_bytes_from_state(merged_state, src_doc)
 
     def export_romfs(self, out_romfs_dir: Path) -> dict[str, int]:
         """Export RomFS mod (`GameData/Job.bin` + `Msg/CNzh/Job.msbt.zst`) with full safety & repeat tracking."""

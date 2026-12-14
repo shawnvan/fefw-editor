@@ -20,6 +20,7 @@ import gamedata_bin as gb
 import map_config as mc
 import merge_adapters as ma
 import mod_project as mp
+import mod_session_base as msb
 import msbt
 import skill_config as skc
 
@@ -519,28 +520,8 @@ CREST_CONDITION_MAP: dict[int, tuple[str, str]] = {
 _ARG_TAG_RE = re.compile(r"\{(\d+)\}")
 
 
-def _sha256_bytes(data: bytes) -> bytes:
-    return hashlib.sha256(data).digest()
-
-
-def _backup_file(path: Path) -> Path | None:
-    """Create a .bak (or .bakN) backup atomically; clean up partial files on failure."""
-    if not path.is_file():
-        return None
-    bak = path.with_name(path.name + ".bak")
-    idx = 1
-    while bak.exists():
-        bak = path.with_name(f"{path.name}.bak{idx}")
-        idx += 1
-    tmp_bak = path.with_name(f".{bak.name}.tmp-{os.getpid()}")
-    try:
-        shutil.copy2(path, tmp_bak)
-        os.replace(tmp_bak, bak)
-    except Exception:
-        tmp_bak.unlink(missing_ok=True)
-        bak.unlink(missing_ok=True)
-        raise
-    return bak
+_sha256_bytes = msb.sha256_bytes
+_backup_file = msb.backup_file
 
 
 def _encode_arg_text(text: str) -> bytes:
@@ -863,13 +844,7 @@ class ItemConfigSession:
 
     @staticmethod
     def _detect_mod_pack_root(data_root: Path | None) -> Path | None:
-        if data_root is None:
-            return None
-        if data_root.name.lower() == "g0-data":
-            return data_root.parent
-        if (data_root / "resources.bin").is_file() or (data_root.parent / "resource-manifest.json").is_file():
-            return data_root.parent
-        return None
+        return msb.detect_g0_pack_root_loose(data_root)
 
     def is_g0_mod(self) -> bool:
         return self.mod_pack_root is not None and self.mod_data_root is not None and (
@@ -2382,33 +2357,15 @@ class ItemConfigSession:
 
     @staticmethod
     def _dir_fs_id(path: Path) -> tuple[int, int]:
-        st = os.stat(path)
-        return (st.st_dev, st.st_ino)
+        return msb.dir_fs_id(path)
 
     @staticmethod
     def _same_fs_entry(a: Path, b: Path) -> bool:
-        try:
-            return a.exists() and b.exists() and os.path.samefile(a, b)
-        except OSError:
-            return False
+        return msb.same_fs_entry(a, b)
 
     @staticmethod
     def _is_same_or_within_fs(cand: Path, base: Path) -> bool:
-        if not base.exists():
-            return False
-        cur = cand
-        while True:
-            if cur.exists():
-                try:
-                    if os.path.samefile(cur, base):
-                        return True
-                except OSError:
-                    pass
-            parent = cur.parent
-            if parent == cur:
-                break
-            cur = parent
-        return False
+        return msb.is_same_or_within_fs(cand, base)
 
     def _vanilla_baseline_dirs(self) -> list[Path]:
         dirs: list[Path] = []
@@ -2440,30 +2397,16 @@ class ItemConfigSession:
         return dirs
 
     def _vanilla_file_inodes(self) -> set[tuple[int, int]]:
-        inodes: set[tuple[int, int]] = set()
-        for fpath in (
-            self.van_item_path,
-            self.van_legion_path,
-            self.van_skill_path,
-            self.van_item_msg_path,
-            self.van_skill_msg_path,
-        ):
-            if fpath is not None and fpath.exists():
-                try:
-                    st = os.stat(fpath)
-                    inodes.add((st.st_dev, st.st_ino))
-                except OSError:
-                    pass
-        for bdir in self._vanilla_baseline_dirs():
-            for p in bdir.rglob("*"):
-                if not p.is_file():
-                    continue
-                try:
-                    st = os.stat(p)
-                    inodes.add((st.st_dev, st.st_ino))
-                except OSError:
-                    pass
-        return inodes
+        return msb.collect_file_inodes(
+            self._vanilla_baseline_dirs(),
+            extra_files=(
+                self.van_item_path,
+                self.van_legion_path,
+                self.van_skill_path,
+                self.van_item_msg_path,
+                self.van_skill_msg_path,
+            ),
+        )
 
     def _ensure_dest_not_vanilla_file(
         self,
@@ -2545,9 +2488,7 @@ class ItemConfigSession:
 
     @staticmethod
     def _file_sha256_hex(path: Path) -> str | None:
-        if not path.is_file():
-            return None
-        return _sha256_bytes(path.read_bytes()).hex()
+        return msb.file_sha256_hex(path)
 
     @staticmethod
     def _build_msg_baseline_patch(
@@ -3110,13 +3051,14 @@ class ItemConfigSession:
                 if p not in msg_patches:
                     msg_patches.append(p)
 
-            manifest = dict(existing)
-            manifest["schema"] = existing.get("schema", 1)
-            manifest["name"] = name if name is not None else existing.get("name", "custom-item-mod")
-            manifest["gamedata_patches"] = gd_patches
-            manifest.setdefault("terrain_patches", [])
-            manifest["msg_patches"] = msg_patches
-            manifest.setdefault("asset_files_count", 0)
+            manifest = msb.build_updated_manifest(
+                existing,
+                name=name,
+                default_name="custom-item-mod",
+                gd_patches=gd_patches,
+                msg_patches=msg_patches,
+                sort_patches=False,
+            )
             if manifest_exports:
                 manifest["item_editor_exports"] = manifest_exports
             else:
@@ -3368,33 +3310,7 @@ class ItemConfigSession:
                 self._ensure_dest_not_vanilla_file(dest, "保存回 Mod 目录", van_inodes=van_inodes)
 
             # Phase A: write all temp files first; Phase B: back up & replace with full rollback
-            tmp_paths: list[tuple[Path, Path]] = []
-            backups: list[tuple[Path, Path | None]] = []
-            replaced: list[tuple[Path, Path | None]] = []
-            try:
-                for dest, blob in staged:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_path = dest.with_name(f".{dest.name}.tmp-{os.getpid()}")
-                    tmp_paths.append((dest, tmp_path))
-                    tmp_path.write_bytes(blob)
-
-                for dest, tmp_path in tmp_paths:
-                    bak = _backup_file(dest)
-                    backups.append((dest, bak))
-                    os.replace(tmp_path, dest)
-                    replaced.append((dest, bak))
-            except Exception:
-                for _dest, tmp_path in tmp_paths:
-                    tmp_path.unlink(missing_ok=True)
-                for dest, bak in reversed(replaced):
-                    if bak is not None and bak.is_file():
-                        shutil.copy2(bak, dest)
-                    else:
-                        dest.unlink(missing_ok=True)
-                for _dest, bak in reversed(backups):
-                    if bak is not None and bak.is_file():
-                        bak.unlink(missing_ok=True)
-                raise
+            msb.commit_staged_files_with_backup(staged)
 
             # Update baseline & cached hashes ONLY for files actually written
             if same_mod_root:
@@ -3464,137 +3380,27 @@ class ItemConfigSession:
         skill_msg_bytes: bytes | None = None,
     ) -> list[tuple[Path, bytes]]:
         """Generate & validate .plan, resources.bin, and resource-manifest.json in memory."""
-        staged: list[tuple[Path, bytes]] = []
-        new_hashes: dict[str, tuple[bytes, int, int]] = {}
-        expected_base_hashes: dict[str, bytes] = {}
-        expected_paths: dict[str, tuple[str, str]] = {}
-
+        bin_entries: list[tuple[str, Path, Path, bytes]] = []
         if item_bytes is not None:
-            if not self.van_item_path.is_file():
-                raise FileNotFoundError(f"缺少原版基线文件，无法生成 G0 增量计划: {self.van_item_path}")
-            van_item_bytes = self.van_item_path.read_bytes()
-            expected_base_hashes["GameData/Item.bin"] = _sha256_bytes(van_item_bytes)
-            item_plan = g0_plan.plan_table(van_item_bytes, item_bytes)
-            plan_bytes = g0_plan.encode_table_plan(item_plan)
-            item_plan_dest = gd_dir / "Item.bin.plan"
-            staged.append((item_plan_dest, plan_bytes))
-            new_hashes["GameData/Item.bin"] = (_sha256_bytes(item_bytes), len(item_bytes), len(plan_bytes))
-            expected_paths["GameData/Item.bin"] = (
-                item_dest.relative_to(pack_root).as_posix(),
-                item_plan_dest.relative_to(pack_root).as_posix(),
-            )
-
+            bin_entries.append(("GameData/Item.bin", self.van_item_path, item_dest, item_bytes))
         if legion_bytes is not None:
-            if not self.van_legion_path.is_file():
-                raise FileNotFoundError(f"缺少原版 Legion.bin，无法生成 G0 增量计划: {self.van_legion_path}")
-            van_legion_bytes = self.van_legion_path.read_bytes()
-            expected_base_hashes["GameData/Legion.bin"] = _sha256_bytes(van_legion_bytes)
-            lplan_bytes = g0_plan.encode_table_plan(g0_plan.plan_table(van_legion_bytes, legion_bytes))
-            lplan_dest = gd_dir / "Legion.bin.plan"
-            staged.append((lplan_dest, lplan_bytes))
-            new_hashes["GameData/Legion.bin"] = (_sha256_bytes(legion_bytes), len(legion_bytes), len(lplan_bytes))
-            expected_paths["GameData/Legion.bin"] = (
-                legion_dest.relative_to(pack_root).as_posix(),
-                lplan_dest.relative_to(pack_root).as_posix(),
-            )
-
+            bin_entries.append(("GameData/Legion.bin", self.van_legion_path, legion_dest, legion_bytes))
         if skill_bytes is not None:
-            if not self.van_skill_path.is_file():
-                raise FileNotFoundError(f"缺少原版 Skill.bin，无法生成 G0 增量计划: {self.van_skill_path}")
-            van_skill_bytes = self.van_skill_path.read_bytes()
-            expected_base_hashes["GameData/Skill.bin"] = _sha256_bytes(van_skill_bytes)
-            splan_bytes = g0_plan.encode_table_plan(g0_plan.plan_table(van_skill_bytes, skill_bytes))
-            splan_dest = gd_dir / "Skill.bin.plan"
-            staged.append((splan_dest, splan_bytes))
-            new_hashes["GameData/Skill.bin"] = (_sha256_bytes(skill_bytes), len(skill_bytes), len(splan_bytes))
-            expected_paths["GameData/Skill.bin"] = (
-                skill_dest.relative_to(pack_root).as_posix(),
-                splan_dest.relative_to(pack_root).as_posix(),
-            )
+            bin_entries.append(("GameData/Skill.bin", self.van_skill_path, skill_dest, skill_bytes))
 
+        msg_entries: list[tuple[str, Path | None, Path, bytes, bytes | None]] = []
         if msg_bytes is not None:
-            if not self.van_item_msg_path or not self.van_item_msg_path.is_file():
-                raise FileNotFoundError("缺少原版 CNzh/Item.msbt.zst，无法生成 G0 文本增量计划")
-            import zstandard
-            dctx = zstandard.ZstdDecompressor()
-            van_raw = dctx.decompress(self.van_item_msg_path.read_bytes())
-            mod_raw = dctx.decompress(msg_bytes)
-            expected_base_hashes["Msg/CNzh/Item.msbt.zst"] = _sha256_bytes(van_raw)
-            mplan = g0_plan.encode_message_plan(g0_plan.plan_message(van_raw, mod_raw))
-            mplan_dest = msg_dest.with_name(msg_dest.name + ".plan")
-            staged.append((mplan_dest, mplan))
-            new_hashes["Msg/CNzh/Item.msbt.zst"] = (_sha256_bytes(msg_bytes), len(msg_bytes), len(mplan))
-            expected_paths["Msg/CNzh/Item.msbt.zst"] = (
-                msg_dest.relative_to(pack_root).as_posix(),
-                mplan_dest.relative_to(pack_root).as_posix(),
-            )
-
+            msg_entries.append(("Msg/CNzh/Item.msbt.zst", self.van_item_msg_path, msg_dest, msg_bytes, None))
         if skill_msg_bytes is not None and skill_msg_dest is not None:
-            if not self.van_skill_msg_path or not self.van_skill_msg_path.is_file():
-                raise FileNotFoundError("缺少原版 CNzh/Skill.msbt.zst，无法生成 G0 文本增量计划")
-            import zstandard
-            dctx = zstandard.ZstdDecompressor()
-            van_sraw = dctx.decompress(self.van_skill_msg_path.read_bytes())
-            mod_sraw = dctx.decompress(skill_msg_bytes)
-            expected_base_hashes["Msg/CNzh/Skill.msbt.zst"] = _sha256_bytes(van_sraw)
-            smplan = g0_plan.encode_message_plan(g0_plan.plan_message(van_sraw, mod_sraw))
-            smplan_dest = skill_msg_dest.with_name(skill_msg_dest.name + ".plan")
-            staged.append((smplan_dest, smplan))
-            new_hashes["Msg/CNzh/Skill.msbt.zst"] = (
-                _sha256_bytes(skill_msg_bytes),
-                len(skill_msg_bytes),
-                len(smplan),
-            )
-            expected_paths["Msg/CNzh/Skill.msbt.zst"] = (
-                skill_msg_dest.relative_to(pack_root).as_posix(),
-                smplan_dest.relative_to(pack_root).as_posix(),
+            msg_entries.append(
+                ("Msg/CNzh/Skill.msbt.zst", self.van_skill_msg_path, skill_msg_dest, skill_msg_bytes, None)
             )
 
-        res_bin = data_root / "resources.bin"
-        if not res_bin.is_file():
-            raise FileNotFoundError(f"G0 Mod 缺少索引文件 resources.bin: {res_bin}")
-        res_out, matched = g0_plan.patch_resources_bin(
-            res_bin.read_bytes(),
-            {vp: h for vp, (h, _bl, _pl) in new_hashes.items()},
-            expected_base_hashes=expected_base_hashes,
-            expected_paths=expected_paths,
+        return msb.stage_g0_metadata(
+            pack_root,
+            data_root,
+            bin_entries=bin_entries,
+            msg_entries=msg_entries,
+            enforce_native_compat=False,
+            verify_manifest_paths=True,
         )
-        missing_res = sorted(set(new_hashes) - matched)
-        if missing_res:
-            raise ValueError(f"resources.bin 缺少对应条目，无法完成 G0 同步: {', '.join(missing_res)}")
-        staged.append((res_bin, res_out))
-
-        manifest_path = pack_root / "resource-manifest.json"
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            files = manifest.get("files")
-            if not isinstance(files, list):
-                raise ValueError("resource-manifest.json 格式无效：缺少 files 列表")
-            matched_manifest: set[str] = set()
-            for ent in files:
-                vp = ent.get("path")
-                if vp in new_hashes:
-                    exp_src, exp_plan = expected_paths[vp]
-                    if "source" in ent and str(ent["source"]).replace("\\", "/") != exp_src:
-                        raise ValueError(
-                            f"resource-manifest.json 源文件路径与写入目标不一致 ({vp})："
-                            f"清单={ent['source']!r}，实际={exp_src!r}"
-                        )
-                    if "plan" in ent and str(ent["plan"]).replace("\\", "/") != exp_plan:
-                        raise ValueError(
-                            f"resource-manifest.json 计划路径与写入目标不一致 ({vp})："
-                            f"清单={ent['plan']!r}，实际={exp_plan!r}"
-                        )
-                    digest, b_len, p_len = new_hashes[vp]
-                    ent["source_sha256"] = digest.hex()
-                    if "bytes" in ent:
-                        ent["bytes"] = b_len
-                    if "plan_bytes" in ent:
-                        ent["plan_bytes"] = p_len
-                    matched_manifest.add(vp)
-            missing_manifest = sorted(set(new_hashes) - matched_manifest)
-            if missing_manifest:
-                raise ValueError(f"resource-manifest.json 缺少对应条目: {', '.join(missing_manifest)}")
-            staged.append((manifest_path, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")))
-
-        return staged

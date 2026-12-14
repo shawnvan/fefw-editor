@@ -27,6 +27,7 @@ import gamedata_bin as gb
 import item_config as ic
 import merge_adapters as ma
 import mod_project as mp
+import mod_session_base as msb
 import msbt
 
 PERSON_FILTER_CATEGORIES: tuple[str, ...] = (
@@ -443,22 +444,11 @@ class PersonConfigSession:
 
     @staticmethod
     def _load_json_dict(path: Path) -> dict[str, Any]:
-        if not path.is_file():
-            return {}
-        try:
-            obj = json.loads(path.read_text(encoding="utf-8"))
-            return obj if isinstance(obj, dict) else {}
-        except Exception:
-            return {}
+        return msb.load_json_dict(path)
 
     @staticmethod
     def _find_msg_file(root: Path | None, filename: str) -> Path | None:
-        if root is None:
-            return None
-        for cand in (root / "Msg" / "CNzh" / filename, root / "CNzh" / filename):
-            if cand.is_file():
-                return cand
-        return None
+        return msb.find_msg_file(root, filename)
 
     def _load_catalog_msgs(self, msbt_name: str, fallback_json: str) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -3196,32 +3186,15 @@ class PersonConfigSession:
         return t_sk_keys
 
     def _vanilla_file_inodes(self, *, include_romfs: bool = True) -> set[tuple[int, int]]:
-        inodes: set[tuple[int, int]] = set()
-        scan_roots: list[Path | None] = [
-            self.van_gd,
-            self.van_root / "CNzh",
-            self.van_root / "Msg" / "CNzh",
-            self.van_root / "Layout" / "Textures",
-            self.van_root / "UI" / "Face",
-        ]
-        if include_romfs and self.romfs_root is not None:
-            scan_roots.extend([
-                self.romfs_root / "GameData",
-                self.romfs_root / "Msg" / "CNzh",
-                self.romfs_root / "Layout" / "Textures",
-                self.romfs_root / "UI" / "Face",
-            ])
-        for root in scan_roots:
-            if root is None or not root.is_dir():
-                continue
-            for p in root.rglob("*"):
-                if p.is_file():
-                    try:
-                        st = p.stat()
-                        inodes.add((st.st_dev, st.st_ino))
-                    except OSError:
-                        pass
-        return inodes
+        return msb.collect_file_inodes(
+            msb.protected_roots(
+                self.van_root,
+                self.van_gd,
+                self.romfs_root,
+                protect_romfs=include_romfs,
+                include_romfs_root=False,
+            )
+        )
 
     def _ensure_not_protected_dir(
         self,
@@ -3230,27 +3203,15 @@ class PersonConfigSession:
         *,
         protect_romfs: bool = True,
     ) -> None:
-        t_res = target_dir.resolve()
-        van_root_res = self.van_root.resolve()
-        if t_res == van_root_res:
-            raise ValueError(f"拒绝写入原版目录 ({label}): {target_dir}")
-        for van_sub in (
+        msb.ensure_not_protected_dir(
+            target_dir,
+            label,
+            self.van_root,
             self.van_gd,
-            self.van_root / "CNzh",
-            self.van_root / "Msg" / "CNzh",
-            self.van_root / "Layout" / "Textures",
-            self.van_root / "UI" / "Face",
-        ):
-            v_res = van_sub.resolve()
-            if t_res == v_res or v_res in t_res.parents:
-                raise ValueError(f"拒绝写入原版受保护目录 ({label}): {target_dir}")
-        if protect_romfs and self.romfs_root is not None:
-            r_res = self.romfs_root.resolve()
-            if t_res == r_res or r_res in t_res.parents:
-                raise ValueError(
-                    f"拒绝覆盖只读游戏素材目录 (RomFS) ({label})：{target_dir} 与当前只读素材源目录冲突；"
-                    "如确需写入该目录，请先在「设置游戏素材目录 (RomFS)…」中清除或更换素材源配置。"
-                )
+            self.romfs_root,
+            protect_romfs=protect_romfs,
+            forbid_ancestor=False,
+        )
 
     def _ensure_not_vanilla(
         self,
@@ -3260,30 +3221,15 @@ class PersonConfigSession:
         *,
         protect_romfs: bool = True,
     ) -> None:
-        res = target.resolve()
-        van_root_res = self.van_root.resolve()
-        if res == van_root_res or res.parent == van_root_res:
-            raise ValueError(f"拒绝写入原版目录 ({label}): {target}")
-        for van_sub in (
+        msb.ensure_not_vanilla_file(
+            target,
+            label,
+            van_inodes,
+            self.van_root,
             self.van_gd,
-            self.van_root / "CNzh",
-            self.van_root / "Msg" / "CNzh",
-            self.van_root / "Layout" / "Textures",
-            self.van_root / "UI" / "Face",
-        ):
-            v_res = van_sub.resolve()
-            if res == v_res or v_res in res.parents:
-                raise ValueError(f"拒绝写入原版受保护目录 ({label}): {target}")
-        if protect_romfs and self.romfs_root is not None:
-            r_res = self.romfs_root.resolve()
-            if res == r_res or r_res in res.parents:
-                raise ValueError(
-                    f"拒绝覆盖只读游戏素材目录 (RomFS) ({label}): {target}"
-                )
-        if target.exists():
-            st = target.stat()
-            if (st.st_dev, st.st_ino) in van_inodes:
-                raise ValueError(f"目标文件与原版或只读素材源文件硬链接冲突 ({label}): {target}")
+            self.romfs_root,
+            protect_romfs=protect_romfs,
+        )
 
     def save_to_mod_dir(self, target_data_root: Path | None = None) -> dict[str, Any]:
         """Atomically save edited GameData/Msg/UI assets back to mod directory (syncing G0 metadata strictly)."""
@@ -3294,10 +3240,6 @@ class PersonConfigSession:
         data_root = mp.resolve_mod_data_root(Path(raw_target))
         staged: list[tuple[Path, bytes]] = []
         updated_files: list[str] = []
-
-        new_hashes: dict[str, tuple[bytes, int, int]] = {}
-        expected_base_hashes: dict[str, bytes] = {}
-        expected_paths: dict[str, tuple[str, str]] = {}
 
         pack_root: Path | None = None
         if data_root.name.lower() == "g0-data":
@@ -3348,6 +3290,9 @@ class PersonConfigSession:
                     action_label="保存",
                 )
 
+            g0_bins: list[tuple[str, Path, Path, bytes]] = []
+            g0_msgs: list[tuple[str, Path | None, Path, bytes, bytes | None]] = []
+
             for slot, rel in self._bin_specs.items():
                 if not self.dirty_bins[slot]:
                     continue
@@ -3355,117 +3300,39 @@ class PersonConfigSession:
                 blob = gb.write_bin(self.cur_bins[slot])
                 staged.append((dest, blob))
                 updated_files.append(str(dest))
-
-                vpath = f"GameData/{rel}"
                 if pack_root is not None:
-                    van_path = self.van_gd / rel
-                    if not van_path.is_file():
-                        raise FileNotFoundError(f"缺少原版基线文件，无法生成 G0 增量计划: {van_path}")
-                    van_bytes = van_path.read_bytes()
-                    plan = g0_plan.plan_table(van_bytes, blob)
-                    p_bytes = g0_plan.encode_table_plan(plan)
-                    p_dest = dest.with_name(dest.name + ".plan")
-                    staged.append((p_dest, p_bytes))
-                    expected_base_hashes[vpath] = hashlib.sha256(van_bytes).digest()
-                    new_hashes[vpath] = (hashlib.sha256(blob).digest(), len(blob), len(p_bytes))
-                    expected_paths[vpath] = (
-                        dest.relative_to(pack_root).as_posix(),
-                        p_dest.relative_to(pack_root).as_posix(),
-                    )
+                    g0_bins.append((f"GameData/{rel}", self.van_gd / rel, dest, blob))
 
             for mkey, fname in (("person", "Person.msbt.zst"), ("roster", "Roster.msbt.zst")):
                 if not self.dirty_msgs[mkey] or self.msg_docs[mkey] is None:
                     continue
-                import zstandard
                 raw_msbt = self.msg_docs[mkey].to_bytes()
-                zblob = zstandard.ZstdCompressor(level=19).compress(raw_msbt)
+                zblob = msb.compress_msbt_bytes(raw_msbt, level=19)
                 dest = data_root / "Msg" / "CNzh" / fname
                 staged.append((dest, zblob))
                 updated_files.append(str(dest))
-                vpath = f"Msg/CNzh/{fname}"
                 if pack_root is not None:
-                    van_mp = self.van_msg_paths[mkey]
-                    if not van_mp or not van_mp.is_file():
-                        raise FileNotFoundError(f"缺少原版 CNzh/{fname}，无法生成 G0 文本增量计划")
-                    van_raw = zstandard.ZstdDecompressor().decompress(van_mp.read_bytes())
-                    mplan = g0_plan.encode_message_plan(g0_plan.plan_message(van_raw, raw_msbt))
-                    p_dest = dest.with_name(dest.name + ".plan")
-                    staged.append((p_dest, mplan))
-                    expected_base_hashes[vpath] = hashlib.sha256(van_raw).digest()
-                    new_hashes[vpath] = (hashlib.sha256(zblob).digest(), len(zblob), len(mplan))
-                    expected_paths[vpath] = (
-                        dest.relative_to(pack_root).as_posix(),
-                        p_dest.relative_to(pack_root).as_posix(),
-                    )
+                    g0_msgs.append((f"Msg/CNzh/{fname}", self.van_msg_paths[mkey], dest, zblob, raw_msbt))
 
             g0_synced = False
-            if pack_root is not None and new_hashes:
-                if not res_bin.is_file():
-                    raise FileNotFoundError(f"G0 Mod 缺少索引文件 resources.bin: {res_bin}")
-                res_out, matched = g0_plan.patch_resources_bin(
-                    res_bin.read_bytes(),
-                    {vp: h for vp, (h, _bl, _pl) in new_hashes.items()},
-                    expected_base_hashes=expected_base_hashes,
-                    expected_paths=expected_paths,
-                )
-                missing_res = sorted(set(new_hashes) - matched)
-                if missing_res:
-                    raise ValueError(
-                        f"resources.bin 缺少对应条目，无法完成 G0 同步（请改用「导出 romfs/ Mod…」或「保存补丁工程…」）: "
-                        f"{', '.join(missing_res)}"
+            if pack_root is not None and (g0_bins or g0_msgs):
+                staged.extend(
+                    msb.stage_g0_metadata(
+                        pack_root,
+                        data_root,
+                        bin_entries=g0_bins,
+                        msg_entries=g0_msgs,
+                        enforce_native_compat=False,
+                        verify_manifest_paths=True,
+                        missing_res_hint="请改用「导出 romfs/ Mod…」或「保存补丁工程…」",
                     )
-                staged.append((res_bin, res_out))
-                manifest_path = pack_root / "resource-manifest.json"
-                if manifest_path.is_file():
-                    man = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    files = man.get("files")
-                    if not isinstance(files, list):
-                        raise ValueError("resource-manifest.json 格式无效：缺少 files 列表")
-                    matched_manifest: set[str] = set()
-                    for ent in files:
-                        vp = ent.get("path")
-                        if vp in new_hashes:
-                            exp_src, exp_plan = expected_paths[vp]
-                            if "source" in ent and str(ent["source"]).replace("\\", "/") != exp_src:
-                                raise ValueError(
-                                    f"resource-manifest.json 源文件路径与写入目标不一致 ({vp})："
-                                    f"清单={ent['source']!r}，实际={exp_src!r}"
-                                )
-                            if "plan" in ent and str(ent["plan"]).replace("\\", "/") != exp_plan:
-                                raise ValueError(
-                                    f"resource-manifest.json 计划路径与写入目标不一致 ({vp})："
-                                    f"清单={ent['plan']!r}，实际={exp_plan!r}"
-                                )
-                            dig, bl, pl = new_hashes[vp]
-                            ent["source_sha256"] = dig.hex()
-                            if "bytes" in ent:
-                                ent["bytes"] = bl
-                            if "plan_bytes" in ent:
-                                ent["plan_bytes"] = pl
-                            matched_manifest.add(vp)
-                    missing_manifest = sorted(set(new_hashes) - matched_manifest)
-                    if missing_manifest:
-                        raise ValueError(f"resource-manifest.json 缺少对应条目: {', '.join(missing_manifest)}")
-                    staged.append((manifest_path, (json.dumps(man, ensure_ascii=False, indent=2) + "\n").encode("utf-8")))
+                )
                 g0_synced = True
 
             # Stage Spine portrait files
-            for face_id, src_dir in self.staged_portraits.items():
-                info = ma.validate_spine_portrait_dir(src_dir, expected_face_id=face_id)
-                out_dir = data_root / "UI" / "Face" / face_id
-                for kind, src_p in info["files"].items():
-                    raw = src_p.read_bytes()
-                    if kind == "spdb":
-                        dest = out_dir / f"{face_id}.spdb"
-                        staged.append((dest, raw))
-                    else:
-                        dest = out_dir / f"{face_id}.{kind}.zst"
-                        if src_p.name.endswith(".zst"):
-                            staged.append((dest, raw))
-                        else:
-                            import zstandard
-                            staged.append((dest, zstandard.ZstdCompressor(level=12).compress(raw)))
-                    updated_files.append(str(dest))
+            for dest, blob, _rel in msb.stage_spine_portraits(self.staged_portraits, data_root):
+                staged.append((dest, blob))
+                updated_files.append(str(dest))
 
             # Clone Face*.arc.zst textures for forked FIDs when saving to a plain romfs mod
             face_arc_cnt = 0
@@ -3493,32 +3360,7 @@ class PersonConfigSession:
             for dest, _ in staged:
                 self._ensure_not_vanilla(dest, "保存回 Mod 目录", van_inodes, protect_romfs=protect_romfs)
 
-            tmp_paths: list[tuple[Path, Path]] = []
-            backups: list[tuple[Path, Path | None]] = []
-            replaced: list[tuple[Path, Path | None]] = []
-            try:
-                for dest, blob in staged:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    tp = dest.with_name(f".{dest.name}.tmp-{os.getpid()}")
-                    tmp_paths.append((dest, tp))
-                    tp.write_bytes(blob)
-                for dest, tp in tmp_paths:
-                    bak = ic._backup_file(dest)
-                    backups.append((dest, bak))
-                    os.replace(tp, dest)
-                    replaced.append((dest, bak))
-            except Exception:
-                for _d, tp in tmp_paths:
-                    tp.unlink(missing_ok=True)
-                for dest, bak in reversed(replaced):
-                    if bak is not None and bak.is_file():
-                        shutil.copy2(bak, dest)
-                    else:
-                        dest.unlink(missing_ok=True)
-                for _d, bak in reversed(backups):
-                    if bak is not None and bak.is_file():
-                        bak.unlink(missing_ok=True)
-                raise
+            msb.commit_staged_files_with_backup(staged)
 
             if same_mod_root:
                 self.mod_gd = gd_dir
@@ -3560,28 +3402,19 @@ class PersonConfigSession:
                 )
                 self._validate_target_skill_refs(check_bins, target_sk_bf, action_label="导出 romfs")
 
-            import zstandard
             for mkey, fname in (("person", "Person.msbt.zst"), ("roster", "Roster.msbt.zst")):
                 doc = self.msg_docs[mkey]
                 if doc is None:
                     continue
                 if self.dirty_msgs[mkey] or doc.get_texts() != self._van_msgs[mkey]:
                     dest = out_romfs_dir / "Msg" / "CNzh" / fname
-                    writes.append((dest, zstandard.ZstdCompressor(level=19).compress(doc.to_bytes())))
+                    writes.append((dest, msb.compress_msbt_doc(doc, level=19)))
                     counts["msg"] += 1
 
             all_portraits = {**self.existing_mod_portraits, **self.staged_portraits}
-            for face_id, src_dir in all_portraits.items():
-                info = ma.validate_spine_portrait_dir(src_dir, expected_face_id=face_id)
-                out_dir = out_romfs_dir / "UI" / "Face" / face_id
-                for kind, src_p in info["files"].items():
-                    raw = src_p.read_bytes()
-                    if kind == "spdb":
-                        writes.append((out_dir / f"{face_id}.spdb", raw))
-                    else:
-                        blob = raw if src_p.name.endswith(".zst") else zstandard.ZstdCompressor(level=12).compress(raw)
-                        writes.append((out_dir / f"{face_id}.{kind}.zst", blob))
-                    counts["assets"] += 1
+            for dest_p, blob, _rel in msb.stage_spine_portraits(all_portraits, out_romfs_dir):
+                writes.append((dest_p, blob))
+                counts["assets"] += 1
 
             face_writes, face_arc_cnt, face_warnings = self._build_forked_face_arc_writes(out_romfs_dir)
             writes.extend(face_writes)
@@ -3598,7 +3431,7 @@ class PersonConfigSession:
         project_dir = Path(project_dir)
         self._ensure_not_protected_dir(project_dir, "导出补丁工程", protect_romfs=True)
         project_dir.mkdir(parents=True, exist_ok=True)
-        proj_fs_id = ic.ItemConfigSession._dir_fs_id(project_dir)
+        proj_fs_id = msb.dir_fs_id(project_dir)
         van_inodes = self._vanilla_file_inodes(include_romfs=True)
 
         with self._export_lock, mp.project_export_lock(project_dir):
@@ -3616,49 +3449,27 @@ class PersonConfigSession:
             candidate_skill_check_bins: dict[str, gb.BinFile] = {}
 
             for slot, rel in self._bin_specs.items():
-                cur_bf = self.cur_bins[slot]
-                dest = project_dir / "patches" / "gamedata" / f"{rel}.patch.json"
-                disk_raw = dest.read_bytes() if dest.is_file() else None
-                disk_bf: gb.BinFile | None = None
-                if disk_raw is not None:
-                    disk_patch = json.loads(disk_raw.decode("utf-8"))
-                    disk_bf = mp.apply_bin_patch(self.van_bins[slot], disk_patch)
-
-                if snap is not None:
-                    prev_bf = snap["bins"][slot]
-                elif disk_bf is not None:
-                    prev_bf = ma.reconcile_first_export_bin_baseline(
-                        self.van_bins[slot], disk_bf, self.base_bins[slot],
-                    )
-                else:
-                    prev_bf = self.van_bins[slot]
-
-                if not gb.diff_bins(prev_bf, cur_bf).get("tables"):
+                plan = msb.plan_three_way_bin_patch(
+                    project_dir,
+                    rel,
+                    self.van_bins[slot],
+                    self.base_bins[slot],
+                    self.cur_bins[slot],
+                    snap["bins"][slot] if snap is not None else None,
+                    validate_growth=True,
+                )
+                if plan is None:
                     continue
-                expected_originals[dest] = disk_raw
-                if disk_bf is not None:
-                    merged_bytes, m_info = ma.merge_bin_three_way(prev_bf, disk_bf, cur_bf)
-                    if m_info.get("conflicts"):
-                        raise ValueError(f"导出补丁冲突 ({rel}): {m_info['conflicts'][:3]}")
-                    merged_bf = gb.read_bin(merged_bytes)
-                else:
-                    merged_bf = cur_bf
-
-                g_dups = ma.validate_growth_list_categories(merged_bf)
-                if g_dups:
-                    desc = "；".join(f"{d['group']} ({d['row']} x{d['count']})" for d in g_dups[:5])
-                    raise ValueError(f"导出成长表校验失败 ({rel})，分组存在重复类别: {desc}")
-
-                final_patch = mp.build_bin_patch(self.van_bins[slot], merged_bf)
-                if final_patch.get("tables"):
-                    writes.append((dest, json.dumps(final_patch, ensure_ascii=False, indent=2).encode("utf-8")))
+                expected_originals[plan["dest"]] = plan["disk_raw"]
+                if plan["action"] == "write":
+                    writes.append((plan["dest"], plan["patch_bytes"]))
                     if rel not in gd_patches:
                         gd_patches.append(rel)
                     if slot in ("person", "growth", "costume"):
-                        candidate_skill_check_bins[rel] = merged_bf
+                        candidate_skill_check_bins[rel] = plan["merged_bf"]
                 else:
-                    if disk_raw is not None:
-                        unlinks.append(dest)
+                    if plan["action"] == "unlink":
+                        unlinks.append(plan["dest"])
                     gd_patches = [p for p in gd_patches if p != rel]
 
             if candidate_skill_check_bins:
@@ -3703,66 +3514,24 @@ class PersonConfigSession:
                             )
                             disk_t, disk_a, disk_s = msbt.read_doc_arg_data(disk_doc, replace_tilde=True)
 
-                def _msg_sig(k: str, tm: dict[str, str], aset: set[str], smap: dict[str, list[str | int]]) -> tuple[Any, ...] | None:
-                    if k not in tm:
-                        return None
-                    return (tm[k], k in aset, smap.get(k))
-
                 if snap is not None:
                     psnap = snap["msgs"][mkey]
-                    prev_t = psnap["texts"]
-                    prev_a = psnap["arg_labels"]
-                    prev_s = psnap["arg_segments"]
+                    prev_t, prev_a, prev_s = psnap["texts"], psnap["arg_labels"], psnap["arg_segments"]
                 else:
-                    base_t = self._base_msgs[mkey]
-                    base_a = self._base_arg_labels[mkey]
-                    base_s = self._base_arg_segments[mkey]
-                    prev_t = {}
-                    prev_a = set()
-                    prev_s = {}
-                    for k in set(van_t) | set(base_t) | set(disk_t):
-                        if disk_raw is not None and _msg_sig(k, disk_t, disk_a, disk_s) == _msg_sig(k, base_t, base_a, base_s):
-                            st, sa, ss = base_t, base_a, base_s
-                        else:
-                            st, sa, ss = van_t, van_a, van_s
-                        if k in st:
-                            prev_t[k] = st[k]
-                            if k in sa:
-                                prev_a.add(k)
-                                if k in ss:
-                                    prev_s[k] = copy.deepcopy(ss[k])
+                    prev_t, prev_a, prev_s = msb.reconcile_first_export_arg_msg_baseline(
+                        van_t, van_a, van_s,
+                        self._base_msgs[mkey], self._base_arg_labels[mkey], self._base_arg_segments[mkey],
+                        disk_t, disk_a, disk_s,
+                        has_disk=(disk_raw is not None),
+                    )
 
-                if all(
-                    _msg_sig(k, prev_t, prev_a, prev_s) == _msg_sig(k, cur_t, cur_a, cur_s)
-                    for k in (set(prev_t) | set(cur_t))
-                ):
+                if msb.arg_msg_states_equal(prev_t, prev_a, prev_s, cur_t, cur_a, cur_s):
                     continue
                 expected_originals[dest] = disk_raw
 
-                merged_t: dict[str, str] = {}
-                merged_a: set[str] = set()
-                merged_s: dict[str, list[str | int]] = {}
-                msg_conflicts: list[str] = []
-                for k in sorted(set(prev_t) | set(disk_t) | set(cur_t)):
-                    bsig = _msg_sig(k, prev_t, prev_a, prev_s)
-                    isig = _msg_sig(k, disk_t, disk_a, disk_s)
-                    osig = _msg_sig(k, cur_t, cur_a, cur_s)
-                    if osig == bsig:
-                        chosen = (disk_t, disk_a, disk_s) if isig is not None else None
-                    elif isig == bsig or isig == osig:
-                        chosen = (cur_t, cur_a, cur_s) if osig is not None else None
-                    else:
-                        msg_conflicts.append(k)
-                        continue
-                    if chosen is not None:
-                        st, sa, ss = chosen
-                        merged_t[k] = st[k]
-                        if k in sa:
-                            merged_a.add(k)
-                            if k in ss:
-                                merged_s[k] = copy.deepcopy(ss[k])
-                if msg_conflicts:
-                    raise ValueError(f"导出文本补丁冲突 ({fname}): {', '.join(msg_conflicts[:5])}")
+                merged_t, merged_a, merged_s = msb.three_way_merge_arg_msgs(
+                    prev_t, prev_a, prev_s, disk_t, disk_a, disk_s, cur_t, cur_a, cur_s, fname=fname,
+                )
 
                 mrel = f"CNzh/{fname}"
                 if is_template_patch:
@@ -3787,42 +3556,28 @@ class PersonConfigSession:
                         unlinks.append(dest)
                     msg_patches = [p for p in msg_patches if p != mrel]
 
-            import zstandard
             assets_root = project_dir / "assets" / "romfs"
-            existing_assets: set[str] = set()
-            if assets_root.is_dir():
-                for src in assets_root.rglob("*"):
-                    if src.is_file() and not mp.is_macos_metadata(src.name):
-                        existing_assets.add(src.relative_to(assets_root).as_posix())
+            existing_assets = set(msb.list_project_assets(project_dir))
 
             all_portraits = {**self.existing_mod_portraits, **self.staged_portraits}
-            for face_id, src_dir in all_portraits.items():
-                info = ma.validate_spine_portrait_dir(src_dir, expected_face_id=face_id)
-                for kind, src_p in info["files"].items():
-                    raw = src_p.read_bytes()
-                    if kind == "spdb":
-                        rel_a = f"UI/Face/{face_id}/{face_id}.spdb"
-                        blob = raw
-                    else:
-                        rel_a = f"UI/Face/{face_id}/{face_id}.{kind}.zst"
-                        blob = raw if src_p.name.endswith(".zst") else zstandard.ZstdCompressor(level=12).compress(raw)
-                    writes.append((assets_root / rel_a, blob))
-                    existing_assets.add(rel_a)
+            for dest_p, blob, rel_a in msb.stage_spine_portraits(all_portraits, assets_root):
+                writes.append((dest_p, blob))
+                existing_assets.add(rel_a)
 
             face_writes, face_arc_cnt, face_warnings = self._build_forked_face_arc_writes(assets_root)
             for dest_f, blob in face_writes:
                 writes.append((dest_f, blob))
                 existing_assets.add(dest_f.relative_to(assets_root).as_posix())
 
-            asset_files = sorted(existing_assets)
-            manifest = dict(existing)
-            manifest["schema"] = existing.get("schema", 1)
-            manifest["name"] = name or existing.get("name", "custom-character-mod")
-            manifest["gamedata_patches"] = sorted(gd_patches)
-            manifest["terrain_patches"] = existing.get("terrain_patches", [])
-            manifest["msg_patches"] = sorted(msg_patches)
-            manifest["asset_files"] = asset_files
-            manifest["asset_files_count"] = len(asset_files)
+            manifest = msb.build_updated_manifest(
+                existing,
+                name=name or existing.get("name", "custom-character-mod"),
+                default_name="custom-character-mod",
+                gd_patches=gd_patches,
+                msg_patches=msg_patches,
+                asset_files=sorted(existing_assets),
+                sort_patches=True,
+            )
             writes.append((manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")))
 
             for dest, _blob in writes:
