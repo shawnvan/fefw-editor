@@ -2080,11 +2080,12 @@ class PersonAndMergeTests(unittest.TestCase):
             self.assertIn("4.1.24", veyle_sp.note)
 
         # Fallback to bundled icons/units/*.png when no Face.arc is available
-        resv_fb = ga.GameAssetResolver(vanilla_root=ROOT)
-        fb_kai = resv_fb.load_face_portrait("FID_カイ", pid="PID_カイ", name_zh="凯伊")
-        self.assertIsNotNone(fb_kai)
-        assert fb_kai is not None
-        self.assertEqual(fb_kai.source_kind, "bundled_icon")
+        with tempfile.TemporaryDirectory(prefix="fefw-no-arc-") as td_no_arc:
+            resv_fb = ga.GameAssetResolver(vanilla_root=Path(td_no_arc))
+            fb_kai = resv_fb.load_face_portrait("FID_カイ", pid="PID_カイ", name_zh="凯伊")
+            self.assertIsNotNone(fb_kai)
+            assert fb_kai is not None
+            self.assertEqual(fb_kai.source_kind, "bundled_icon")
 
         # 2. GUI visual preview & ABGR color swatch integration (all dialogs mocked to prevent blocking)
         def _fail_unexpected(*args, **kwargs):
@@ -2316,9 +2317,15 @@ class PersonAndMergeTests(unittest.TestCase):
             self.assertNotIn("face_arcs", disk_man_ok)
 
         # 2. Without any Face*.arc.zst available -> export_romfs & export_project emit explicit warnings
-        sess_no_arc = pc.PersonConfigSession(ROOT)
-        sess_no_arc.update_asset_appearance("PID_SC00_05_カイ", appearance_updates={"ボイス": "Kai1"})
         with tempfile.TemporaryDirectory(prefix="fefw-fork-warn-") as td2:
+            van_no_layout = Path(td2) / "van_no_layout"
+            van_no_layout.mkdir()
+            (van_no_layout / "GameData").symlink_to(GAMEDATA)
+            if (ROOT / "CNzh").is_dir():
+                (van_no_layout / "CNzh").symlink_to(ROOT / "CNzh")
+            sess_no_arc = pc.PersonConfigSession(van_no_layout)
+            sess_no_arc.update_asset_appearance("PID_SC00_05_カイ", appearance_updates={"ボイス": "Kai1"})
+
             out_dir2 = Path(td2) / "romfs_warn"
             cnt2 = sess_no_arc.export_romfs(out_dir2)
             self.assertEqual(cnt2["face_arcs"], 0)
@@ -2627,9 +2634,14 @@ class PersonAndMergeTests(unittest.TestCase):
                 (partial_out / "Layout" / "Textures" / "Face2.arc.zst").write_bytes(stripped_f2)
 
                 # 4a. Without romfs_root: cannot recover Face2 -> warns specifically about FID_SC00_05_カイ & Face2.arc.zst
+                van_no_layout = tmp_p / "van_no_layout"
+                van_no_layout.mkdir()
+                (van_no_layout / "GameData").symlink_to(GAMEDATA)
+                if (ROOT / "CNzh").is_dir():
+                    (van_no_layout / "CNzh").symlink_to(ROOT / "CNzh")
                 partial_no_base = tmp_p / "partial_no_base"
                 shutil.copytree(partial_out, partial_no_base)
-                s_nb = pc.PersonConfigSession(ROOT)
+                s_nb = pc.PersonConfigSession(van_no_layout)
                 s_nb.update_asset_appearance("PID_SC00_05_カイ", appearance_updates={"ボイス": "Kai1"})
                 cnt_nb = s_nb.export_romfs(partial_no_base)
                 joined_nb = "\n".join(cnt_nb["warnings"])
