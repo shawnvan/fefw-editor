@@ -335,6 +335,57 @@ def _align_rows(
     return matches
 
 
+def _merge_positional_rows_three_way(
+    table_name: str,
+    group_name: str,
+    base_rows: list[gb.Row],
+    inc_rows: list[gb.Row],
+    ours_rows: list[gb.Row],
+    conflicts: list[dict[str, Any]],
+) -> list[gb.Row]:
+    """Positional stage-index 3-way merge for fixed-stage grouped tables like `支援効果`."""
+    if len(base_rows) != len(inc_rows) or len(base_rows) != len(ours_rows):
+        conflicts.append({
+            "table": table_name,
+            "group": group_name,
+            "row": group_name,
+            "reason": (
+                f"fixed-stage row count mismatch: base={len(base_rows)}, "
+                f"incoming={len(inc_rows)}, ours={len(ours_rows)}"
+            ),
+        })
+        return [copy.deepcopy(r) for r in inc_rows]
+
+    out_rows: list[gb.Row] = []
+    for ri in range(len(base_rows)):
+        br, ir, or_ = base_rows[ri], inc_rows[ri], ours_rows[ri]
+        merged = copy.deepcopy(ir)
+        all_fields = list(dict.fromkeys([*br.values.keys(), *ir.values.keys(), *or_.values.keys()]))
+        for fn in all_fields:
+            bv = br.values.get(fn)
+            iv = ir.values.get(fn)
+            ov = or_.values.get(fn)
+            bn, in_, on = _norm_json(bv), _norm_json(iv), _norm_json(ov)
+            if on == bn:
+                continue
+            if in_ == bn or in_ == on:
+                merged.values[fn] = copy.deepcopy(ov)
+            else:
+                conflicts.append({
+                    "table": table_name,
+                    "group": group_name,
+                    "row": f"{group_name}[Lv{ri}]",
+                    "field": fn,
+                    "base": bv,
+                    "incoming": iv,
+                    "ours": ov,
+                    "reason": "both sides modified same field",
+                })
+        merged.idx = ri
+        out_rows.append(merged)
+    return out_rows
+
+
 def _merge_row_list_three_way(
     table_name: str,
     group_name: str,
@@ -610,16 +661,26 @@ def merge_bin_three_way(
                             {r.excel_row for gg in ot.groups if gg.name != g.name for r in gg.rows if r.excel_row > 0}
                             - {r.excel_row for gg in bt.groups if gg.name != g.name for r in gg.rows if r.excel_row > 0}
                         )
-                    g.rows = _merge_row_list_three_way(
-                        tbl.name,
-                        g.name,
-                        bg.rows,
-                        g.rows,
-                        og.rows,
-                        conflicts,
-                        reused_elsewhere_inc=reused_inc,
-                        reused_elsewhere_ours=reused_ours,
-                    )
+                    if tbl.name == "支援効果":
+                        g.rows = _merge_positional_rows_three_way(
+                            tbl.name,
+                            g.name,
+                            bg.rows,
+                            g.rows,
+                            og.rows,
+                            conflicts,
+                        )
+                    else:
+                        g.rows = _merge_row_list_three_way(
+                            tbl.name,
+                            g.name,
+                            bg.rows,
+                            g.rows,
+                            og.rows,
+                            conflicts,
+                            reused_elsewhere_inc=reused_inc,
+                            reused_elsewhere_ours=reused_ours,
+                        )
                     added_rows += max(0, len(g.rows) - before_n)
                 elif bg is not None and og is None:
                     # Deleted in ours; drop unless incoming modified the group
@@ -709,6 +770,20 @@ def _reconcile_row_list_baseline(
     group_name: str = "",
 ) -> list[gb.Row]:
     """Build a per-field/per-row baseline `prev` for first-time project export."""
+    if table_name == "支援効果" and len(van_rows) == len(disk_rows) == len(base_rows):
+        out_rows: list[gb.Row] = []
+        for ri in range(len(van_rows)):
+            v_row, d_row, b_row = van_rows[ri], disk_rows[ri], base_rows[ri]
+            p_row = copy.deepcopy(v_row)
+            for fname in v_row.values:
+                vv = _norm_json(v_row.values.get(fname))
+                dv = _norm_json(d_row.values.get(fname))
+                bv = _norm_json(b_row.values.get(fname))
+                if bv != vv and dv == bv:
+                    p_row.values[fname] = copy.deepcopy(b_row.values[fname])
+            p_row.idx = ri
+            out_rows.append(p_row)
+        return out_rows
     allowed_shop_ers: set[int] | None = None
     if table_name == "店":
         allowed_shop_ers = _shop_safe_excel_rows(group_name, van_rows, disk_rows, base_rows)

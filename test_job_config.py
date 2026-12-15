@@ -819,8 +819,8 @@ class TestJobConfigPhase1(unittest.TestCase):
                 self.assertEqual(len(ed.raw_tree.get_children()), 0)
                 self.assertEqual(len(ed.refs_tree.get_children()), 0)
 
-                # Switch to Tab 6 (全部字段与引用) -> loads on demand!
-                ed.tabs.select(6)
+                # Switch to 全部字段与引用 tab -> loads on demand!
+                ed.tabs.select(ed._tab_raw)
                 root.update_idletasks()
                 self.assertEqual(len(ed.raw_tree.get_children()), 134)
                 self.assertGreater(len(ed.refs_tree.get_children()), 0)
@@ -1961,6 +1961,954 @@ class TestJobConfigPhase1(unittest.TestCase):
                 )
             finally:
                 root.destroy()
+
+    # ------------------------------------------------------------------
+    # Phase 2: Support Effect Editor (支援効果) tests
+    # ------------------------------------------------------------------
+    def test_p2_support_effect_backend_edit_clone_undo_restore_delete(self) -> None:
+        js = jc.JobConfigSession(HERE)
+        names = js.support_group_names()
+        self.assertEqual(len(names), 8)
+        self.assertEqual(names[0], "無し")
+        self.assertFalse(js.support_group_is_editable("無し"))
+        self.assertTrue(js.support_group_is_editable("援護"))
+
+        # Empty 0-row group cannot be edited or cloned
+        with self.assertRaises(ValueError):
+            js.update_support_group_rows("無し", [])
+        with self.assertRaises(ValueError):
+            js.clone_support_group("無し", "新支援")
+
+        # s16 overflow rejected atomically (no partial mutation)
+        orig_rows = js.support_group_summary("援護")
+        bad_rows = [dict(r) for r in orig_rows]
+        bad_rows[1]["命中"] = 12
+        bad_rows[4]["物攻"] = 40000
+        with self.assertRaisesRegex(ValueError, "s16"):
+            js.update_support_group_rows("援護", bad_rows)
+        self.assertEqual(js.support_group_summary("援護"), orig_rows)
+        self.assertFalse(js.has_unsaved_changes())
+
+        # Valid edit including negative value
+        good_rows = [dict(r) for r in orig_rows]
+        good_rows[1]["命中"] = 12
+        good_rows[4]["攻速"] = -2
+        changed = js.update_support_group_rows("援護", good_rows)
+        self.assertEqual(set(changed), {(1, "命中"), (4, "攻速")})
+        self.assertEqual(js.support_group_origin("援護"), "session_edited")
+        self.assertTrue(js.dirty_bin)
+        self.assertTrue(any("支援组" in s for s in js.unsaved_summary()))
+
+        # Delta helper & copy helper
+        js.apply_support_group_delta("援護", 1, include_lv0=False)
+        self.assertEqual(js.support_group_summary("援護")[0]["命中"], 0)
+        self.assertEqual(js.support_group_summary("援護")[1]["命中"], 13)
+        js.copy_support_group_values("援護", "攻勢")
+        self.assertEqual(js.support_group_summary("援護"), js.support_group_summary("攻勢"))
+
+        # Undo restores to base (= vanilla here)
+        self.assertTrue(js.undo_support_group("援護"))
+        self.assertEqual(js.support_group_summary("援護"), orig_rows)
+        self.assertFalse(js.has_unsaved_changes())
+
+        # Clone independent support group and bind to JID_闘士
+        created = js.clone_support_group("攻勢", "斗士専用支援", assign_to_jid="JID_闘士")
+        self.assertEqual(created, "斗士専用支援")
+        self.assertEqual(js.support_group_origin(created), "session_added")
+        self.assertFalse(js.support_group_is_vanilla(created))
+        self.assertEqual(js.find_job_row("JID_闘士").values["支援効果"], created)
+        self.assertEqual(js.jobs_using_support(created), ["JID_闘士"])
+
+        # Duplicate name rejected
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            js.clone_support_group("攻勢", "斗士専用支援")
+
+        # Cannot delete vanilla group or referenced cloned group; undo also blocked while referenced
+        with self.assertRaisesRegex(ValueError, "不允许删除"):
+            js.delete_added_support_group("攻勢")
+        with self.assertRaisesRegex(ValueError, "JID_闘士"):
+            js.delete_added_support_group(created)
+        with self.assertRaisesRegex(ValueError, "JID_闘士"):
+            js.undo_support_group(created)
+
+        # Reassign JID_闘士 away -> delete succeeds cleanly
+        js.update_job_fields("JID_闘士", {"支援効果": "攻勢"})
+        js.delete_added_support_group(created)
+        self.assertNotIn(created, js.support_group_names())
+
+    def test_p2_support_effect_exports_g0_project_romfs_and_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # 1. Project export + rebuild with both edited vanilla group and cloned independent group
+            proj = tmp / "sup_proj"
+            js = jc.JobConfigSession(HERE)
+            rows = js.support_group_summary("魔道")
+            rows[4]["魔攻"] = 7
+            js.update_support_group_rows("魔道", rows)
+            js.clone_support_group("攻勢", "斗士独立支援", assign_to_jid="JID_闘士")
+            c_rows = js.support_group_summary("斗士独立支援")
+            c_rows[4]["攻速"] = 5
+            js.update_support_group_rows("斗士独立支援", c_rows)
+            js.export_project(proj)
+
+            rebuilt = tmp / "rebuilt_sup"
+            mp.build_mod(HERE, proj, rebuilt)
+            re_js = jc.JobConfigSession(HERE, rebuilt)
+            self.assertEqual(re_js.support_group_summary("魔道")[4]["魔攻"], 7)
+            self.assertIn("斗士独立支援", re_js.support_group_names())
+            self.assertEqual(re_js.support_group_summary("斗士独立支援")[4]["攻速"], 5)
+            self.assertEqual(re_js.find_job_row("JID_闘士").values["支援効果"], "斗士独立支援")
+            self.assertEqual(mt.verify_bin_bytes((rebuilt / "GameData" / "Job.bin").read_bytes()), [])
+
+            # 2. Repeat RomFS export ownership: pre-existing same support edit in target is preserved on undo,
+            # while our session-added cloned group is cleanly removed on undo!
+            romfs_out = tmp / "romfs_sup"
+            other = jc.JobConfigSession(HERE)
+            o_rows = other.support_group_summary("魔道")
+            o_rows[4]["魔攻"] = 7  # Pre-existing in target Mod
+            other.update_support_group_rows("魔道", o_rows)
+            o_rows2 = other.support_group_summary("飛兵")
+            o_rows2[4]["回避"] = 18  # Unrelated edit in target Mod
+            other.update_support_group_rows("飛兵", o_rows2)
+            other.export_romfs(romfs_out)
+
+            # Export our session (same 魔道 edit + new 斗士独立支援) to romfs_out
+            js.export_romfs(romfs_out)
+            mid = jc.JobConfigSession(HERE, romfs_out)
+            self.assertEqual(mid.support_group_summary("魔道")[4]["魔攻"], 7)
+            self.assertEqual(mid.support_group_summary("飛兵")[4]["回避"], 18)
+            self.assertIn("斗士独立支援", mid.support_group_names())
+
+            # Undo BOTH our 魔道 edit and our cloned group, then re-export ->
+            # target's pre-existing 魔道=7 and 飛兵=18 MUST remain, while our 斗士独立支援 is removed!
+            js.restore_support_group_vanilla("魔道")
+            van_fighter_sup = str(
+                next(r for r in js.van_job.table("兵種").rows if r.key == "JID_闘士").values.get("支援効果", "") or ""
+            )
+            js.update_job_fields("JID_闘士", {"支援効果": van_fighter_sup})
+            js.delete_added_support_group("斗士独立支援")
+            js.export_romfs(romfs_out)
+            after_undo = jc.JobConfigSession(HERE, romfs_out)
+            self.assertEqual(after_undo.support_group_summary("魔道")[4]["魔攻"], 7)
+            self.assertEqual(after_undo.support_group_summary("飛兵")[4]["回避"], 18)
+            self.assertNotIn("斗士独立支援", after_undo.support_group_names())
+            self.assertEqual(mt.verify_bin_bytes((romfs_out / "romfs" / "GameData" / "Job.bin").read_bytes()), [])
+
+            # 3. G0 save_to_mod_dir on copied myMod (if present) verifies G0 native compatibility + .plan sync
+            if MYMOD_ROOT.is_dir():
+                g0_copy = tmp / "g0_mod_sup"
+                shutil.copytree(MYMOD_ROOT, g0_copy)
+                g0_js = jc.JobConfigSession(HERE, g0_copy)
+                g0_js.clone_support_group("攻勢", "G0独立支援", assign_to_jid="JID_闘士")
+                rep = g0_js.save_to_mod_dir()
+                self.assertTrue(rep["g0_synced"])
+                self.assertEqual(mt.verify_bin_bytes((g0_copy / "g0-data" / "GameData" / "Job.bin").read_bytes()), [])
+                g0_re = jc.JobConfigSession(HERE, g0_copy)
+                self.assertIn("G0独立支援", g0_re.support_group_names())
+                self.assertEqual(g0_re.find_job_row("JID_闘士").values["支援効果"], "G0独立支援")
+
+    def test_p2_support_effect_gui_shared_warning_clone_edit_and_delete(self) -> None:
+        def _fail_modal(kind: str):
+            def _inner(*args, **kwargs):
+                raise AssertionError(f"Unexpected modal dialog ({kind}): args={args!r}")
+            return _inner
+
+        with (
+            mock.patch.object(messagebox, "showerror", side_effect=_fail_modal("showerror")),
+            mock.patch.object(messagebox, "showwarning", side_effect=_fail_modal("showwarning")),
+            mock.patch.object(messagebox, "showinfo", side_effect=_fail_modal("showinfo")),
+            mock.patch.object(messagebox, "askyesno", side_effect=_fail_modal("askyesno")),
+            mock.patch.object(messagebox, "askyesnocancel", side_effect=_fail_modal("askyesnocancel")),
+            mock.patch.object(filedialog, "askdirectory", side_effect=_fail_modal("askdirectory")),
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+                ed.pack(fill="both", expand=True)
+                ed.load_session(HERE)
+                root.update_idletasks()
+                assert ed.session is not None
+
+                # Select a job bound to shared group 魔道 (e.g., JID_修道士 or any job using 魔道)
+                mage_jobs = ed.session.jobs_using_support("魔道")
+                self.assertGreaterEqual(len(mage_jobs), 2)
+                self.assertTrue(ed.select_job_by_id(mage_jobs[0]))
+                ed._open_support_tab_for_current_job()
+                root.update_idletasks()
+                self.assertEqual(ed._cur_support_group, "魔道")
+                self.assertIn("共享", ed._sup_share_lbl.cget("text"))
+                self.assertEqual(len(ed.sup_users_tree.get_children()), len(mage_jobs))
+
+                # Clicking jump without selection shows hint; selecting another job jumps & opens Basic tab
+                with mock.patch.object(messagebox, "showinfo") as m_info:
+                    ed._jump_support_user_job()
+                    m_info.assert_called_once()
+                ed.sup_users_tree.selection_set(mage_jobs[1])
+                ed._jump_support_user_job()
+                self.assertEqual(ed._cur_jid, mage_jobs[1])
+                self.assertEqual(ed.tabs.index("current"), ed.tabs.index(ed._tab_basic_panel))
+                # Return to mage_jobs[0] on Support tab to continue edit/clone assertions
+                self.assertTrue(ed.select_job_by_id(mage_jobs[0]))
+                ed._open_support_tab_for_current_job()
+                root.update_idletasks()
+
+                # Editing shared group 魔道 triggers confirmation; declining preserves original value
+                orig_mag = ed.session.support_group_summary("魔道")[4]["魔攻"]
+                ed._sup_cell_vars[4]["魔攻"].set("9")
+                self.assertTrue(ed.has_unapplied_draft())
+                with mock.patch.object(messagebox, "askyesno", return_value=False) as m_no:
+                    self.assertFalse(ed._apply_support_group_edits())
+                    m_no.assert_called_once()
+                self.assertEqual(ed.session.support_group_summary("魔道")[4]["魔攻"], orig_mag)
+
+                # Confirming applies edit to shared group
+                with mock.patch.object(messagebox, "askyesno", return_value=True) as m_yes:
+                    self.assertTrue(ed._apply_support_group_edits())
+                    m_yes.assert_called_once()
+                self.assertEqual(ed.session.support_group_summary("魔道")[4]["魔攻"], 9)
+                self.assertFalse(ed.has_unapplied_draft())
+
+                # Clone independent support group for current job -> bound automatically, Tab 1 combo updated
+                with mock.patch.object(simpledialog, "askstring", return_value="独立魔道测试"):
+                    ed._clone_support_group_dialog(assign_current_job=True)
+                self.assertEqual(ed._cur_support_group, "独立魔道测试")
+                self.assertEqual(ed._basic_vars["支援効果"].get(), "独立魔道测试")
+                self.assertIn("独立魔道测试", ed._support_cb.cget("values"))
+                self.assertIn("独占", ed._sup_share_lbl.cget("text"))
+
+                # Editing exclusive group (1 user) applies WITHOUT triggering shared-group warning!
+                ed._sup_cell_vars[4]["攻速"].set("4")
+                self.assertTrue(ed._apply_support_group_edits())
+                self.assertEqual(ed.session.support_group_summary("独立魔道测试")[4]["攻速"], 4)
+
+                # Deleting while still bound shows error; rebinding to 魔道 then deleting succeeds
+                with (
+                    mock.patch.object(messagebox, "askyesno", return_value=True),
+                    mock.patch.object(messagebox, "showerror") as m_err,
+                ):
+                    ed._delete_current_support_group()
+                    m_err.assert_called_once()
+                self.assertIn("独立魔道测试", ed.session.support_group_names())
+
+                ed._sup_bind_var.set("魔道")
+                ed._apply_job_support_binding()
+                with mock.patch.object(messagebox, "askyesno", return_value=True):
+                    ed._delete_current_support_group()
+                self.assertNotIn("独立魔道测试", ed.session.support_group_names())
+            finally:
+                root.destroy()
+
+    # ------------------------------------------------------------------
+    # Phase 2: Batch Edit Modal & Engine tests
+    # ------------------------------------------------------------------
+    def test_p2_batch_edit_scopes_all_ops_clamp_dry_run_and_exports(self) -> None:
+        js = jc.JobConfigSession(HERE)
+
+        # 1. Scope resolution & placeholder exclusion
+        playable_only = js.resolve_batch_target_jids("playable", include_dismount=False, include_enemy=False)
+        playable_dm = js.resolve_batch_target_jids("playable", include_dismount=True, include_enemy=False)
+        all_jobs = js.resolve_batch_target_jids("all", include_dismount=True, include_enemy=True)
+        self.assertGreater(len(playable_only), 30)
+        self.assertGreater(len(playable_dm), len(playable_only))
+        self.assertGreater(len(all_jobs), len(playable_dm))
+        self.assertNotIn("JID_無し", all_jobs)
+
+        cur_with_dm = js.resolve_batch_target_jids("current", current_jid="JID_軽騎兵", include_dismount=True)
+        self.assertIn("JID_軽騎兵", cur_with_dm)
+        self.assertIn("JID_軽騎兵下馬", cur_with_dm)
+
+        # 2. Dry-run does not mutate cur_job
+        orig_hp_cap = js.find_job_row("JID_闘士").values["HP#3"]
+        dry = js.batch_edit_jobs(
+            ["JID_闘士", "JID_兵士"],
+            "stat_group",
+            {"group_suffix": "#3", "mode": "delta", "value": 20, "include_extra": False},
+            dry_run=True,
+        )
+        self.assertEqual(dry["changed_jobs"], 2)
+        self.assertEqual(js.find_job_row("JID_闘士").values["HP#3"], orig_hp_cap)
+        self.assertFalse(js.has_unsaved_changes())
+
+        # 3. Overflow with clamp=False fails atomically; clamp=True clamps without wrap-around
+        with self.assertRaisesRegex(ValueError, "超出合法范围"):
+            js.batch_edit_jobs(["JID_闘士", "JID_兵士"], "move", {"mode": "delta", "value": 500}, clamp=False)
+        self.assertFalse(js.has_unsaved_changes())
+
+        clamped = js.batch_edit_jobs(["JID_闘士", "JID_兵士"], "move", {"mode": "delta", "value": 500}, clamp=True)
+        self.assertGreater(clamped["clamped_count"], 0)
+        self.assertLessEqual(js.find_job_row("JID_闘士").values["移動"], 127)
+        self.assertGreater(js.find_job_row("JID_闘士").values["移動"], 0)
+
+        # 4. Exercise all remaining op types on clean session
+        js2 = jc.JobConfigSession(HERE)
+        # move total (adjusts 移動#2): min=6 raises 斗士(4->6) without reducing ヴァルキュリウム(7)
+        js2.batch_edit_jobs(["JID_闘士", "JID_ヴァルキュリウム"], "move", {"field": "total", "mode": "min", "value": 6})
+        r_f = js2.find_job_row("JID_闘士")
+        r_v = js2.find_job_row("JID_ヴァルキュリウム")
+        self.assertEqual(r_f.values["移動"] + r_f.values["移動#2"], 6)
+        self.assertEqual(r_v.values["移動"] + r_v.values["移動#2"], 7)
+        # move total set=8 sets exact total via 移動#2
+        js2.batch_edit_jobs(["JID_闘士"], "move", {"field": "total", "mode": "set", "value": 8})
+        self.assertEqual(r_f.values["移動"] + r_f.values["移動#2"], 8)
+        # move 移動#2 delta +1
+        js2.batch_edit_jobs(["JID_闘士"], "move", {"field": "移動#2", "mode": "delta", "value": 1})
+        self.assertEqual(r_f.values["移動"] + r_f.values["移動#2"], 9)
+
+        # sex unlock
+        r_sex = js2.batch_edit_jobs(playable_only, "sex", {"value": 0})
+        self.assertGreater(r_sex["changed_jobs"], 0)
+        self.assertTrue(all(js2.find_job_row(j).values["性別"] == 0 for j in playable_only))
+
+        # weapon unlock & clear_cc
+        js2.batch_edit_jobs(["JID_闘士"], "weapon", {"target": "magic", "mode": "unlock"})
+        self.assertGreaterEqual(js2.find_job_row("JID_闘士").values["黒魔"], 0)
+        self.assertGreaterEqual(js2.find_job_row("JID_闘士").values["白魔"], 0)
+        js2.batch_edit_jobs(["JID_軽騎兵"], "weapon", {"mode": "clear_cc"})
+        self.assertEqual(js2.find_job_row("JID_軽騎兵").values["槍#2"], 0)
+        self.assertEqual(js2.find_job_row("JID_軽騎兵").values["共有１"], jc.SHARED_CHOICE_NONE)
+
+        # skill add -> replace -> remove
+        js2.batch_edit_jobs(["JID_闘士", "JID_兵士"], "skill", {"field": "所持スキル", "mode": "add", "sid": "SID_剣術ＬＶ１"})
+        self.assertIn("SID_剣術ＬＶ１", js2.find_job_row("JID_闘士").values["所持スキル"])
+        js2.batch_edit_jobs(
+            ["JID_闘士", "JID_兵士"],
+            "skill",
+            {"field": "所持スキル", "mode": "replace", "old_sid": "SID_剣術ＬＶ１", "sid": "SID_剣術ＬＶ２"},
+        )
+        self.assertIn("SID_剣術ＬＶ２", js2.find_job_row("JID_闘士").values["所持スキル"])
+        self.assertNotIn("SID_剣術ＬＶ１", js2.find_job_row("JID_闘士").values["所持スキル"])
+        js2.batch_edit_jobs(["JID_闘士", "JID_兵士"], "skill", {"field": "所持スキル", "mode": "remove", "sid": "SID_剣術ＬＶ２"})
+        self.assertNotIn("SID_剣術ＬＶ２", js2.find_job_row("JID_闘士").values["所持スキル"])
+
+        # cc_cond remove_token & clear_both
+        dancer = "JID_踊り子"
+        if js2.find_job_row(dancer) is not None:
+            js2.batch_edit_jobs([dancer], "cc_cond", {"mode": "remove_token", "token": "1部"})
+            for grp in (js2.find_job_row(dancer).values.get("CC秘匿条件") or []):
+                self.assertNotIn("1部", grp)
+            js2.batch_edit_jobs([dancer], "cc_cond", {"mode": "clear_both"})
+            self.assertEqual(js2.find_job_row(dancer).values["CC必要条件"], [])
+            self.assertEqual(js2.find_job_row(dancer).values["CC秘匿条件"], [])
+
+        # cc_item clear & set
+        js2.batch_edit_jobs(["JID_軽騎兵"], "cc_item", {"mode": "clear"})
+        self.assertEqual(js2.find_job_row("JID_軽騎兵").values["CC必要アイテム"], "")
+        js2.batch_edit_jobs(["JID_闘士"], "cc_item", {"mode": "set", "iid": "IID_鉄の剣"})
+        self.assertEqual(js2.find_job_row("JID_闘士").values["CC必要アイテム"], "IID_鉄の剣")
+
+        # cc_banned remove_pid & clear
+        js2.update_job_fields("JID_闘士", {"CC禁止キャラ": ["PID_カイ", "PID_レダ"]})
+        js2.batch_edit_jobs(["JID_闘士"], "cc_banned", {"mode": "remove_pid", "pid": "PID_カイ"})
+        self.assertEqual(js2.find_job_row("JID_闘士").values["CC禁止キャラ"], ["PID_レダ"])
+        js2.batch_edit_jobs(["JID_闘士"], "cc_banned", {"mode": "clear"})
+        self.assertEqual(js2.find_job_row("JID_闘士").values["CC禁止キャラ"], [])
+
+        # 5. Export roundtrip: Project rebuild + G0 myMod save (no ref touched -> G0 compat PASS!)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = tmp / "batch_proj"
+            js2.export_project(proj)
+            rebuilt = tmp / "batch_rebuilt"
+            mp.build_mod(HERE, proj, rebuilt)
+            self.assertEqual(mt.verify_bin_bytes((rebuilt / "GameData" / "Job.bin").read_bytes()), [])
+            re_js = jc.JobConfigSession(HERE, rebuilt)
+            self.assertEqual(re_js.find_job_row("JID_闘士").values["CC必要アイテム"], "IID_鉄の剣")
+
+            if MYMOD_ROOT.is_dir():
+                g0_copy = tmp / "g0_batch"
+                shutil.copytree(MYMOD_ROOT, g0_copy)
+                g0_js = jc.JobConfigSession(HERE, g0_copy)
+                g0_js.batch_edit_jobs(playable_only, "sex", {"value": 0})
+                g0_js.batch_edit_jobs(playable_only, "move", {"mode": "delta", "value": 1})
+                rep = g0_js.save_to_mod_dir()
+                self.assertTrue(rep["g0_synced"])
+                self.assertEqual(mt.verify_bin_bytes((g0_copy / "g0-data" / "GameData" / "Job.bin").read_bytes()), [])
+
+    def test_p2_batch_edit_gui_modal_presets_preview_and_custom_picker(self) -> None:
+        def _fail_modal(kind: str):
+            def _inner(*args, **kwargs):
+                raise AssertionError(f"Unexpected modal dialog ({kind}): args={args!r}")
+            return _inner
+
+        with (
+            mock.patch.object(messagebox, "showerror", side_effect=_fail_modal("showerror")),
+            mock.patch.object(messagebox, "showwarning", side_effect=_fail_modal("showwarning")),
+            mock.patch.object(messagebox, "showinfo", side_effect=_fail_modal("showinfo")),
+            mock.patch.object(messagebox, "askyesno", side_effect=_fail_modal("askyesno")),
+            mock.patch.object(messagebox, "askyesnocancel", side_effect=_fail_modal("askyesnocancel")),
+            mock.patch.object(filedialog, "askdirectory", side_effect=_fail_modal("askdirectory")),
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+                ed.pack(fill="both", expand=True)
+                ed.load_session(HERE)
+                root.update_idletasks()
+                assert ed.session is not None
+                self.assertTrue(ed.select_job_by_id("JID_闘士"))
+                orig_move_bonus = ed.session.find_job_row("JID_闘士").values["移動#2"]
+
+                # Unapplied form draft triggers guard before opening batch dialog
+                ed._stat_vars["HP"].set("99")
+                with mock.patch.object(messagebox, "askyesnocancel", return_value=None) as m_cancel:
+                    ed._open_batch_edit_dialog()
+                    m_cancel.assert_called_once()
+                ed._discard_current_draft()
+                self.assertFalse(ed.has_unapplied_draft())
+
+                # Open Batch Edit dialog pre-selected on move, exercise all 8 op panels, preset fill, dry-run preview, custom multi-picker, and execute
+                def _drive_batch_dialog(dlg: tk.Toplevel) -> None:
+                    self.assertEqual(type(dlg).__name__, "_BatchEditJobsDialog")
+                    self.assertEqual(dlg._current_op_key(), "move")
+                    # Cycle through every op panel to ensure zero Tk errors
+                    for _k, lbl in dlg._OP_OPTIONS:
+                        dlg._op_var.set(lbl)
+                        dlg._rebuild_param_panel()
+                        root.update_idletasks()
+
+                    # Test custom multi-select picker
+                    dlg._scope_var.set(dlg._scope_key_to_label["custom"])
+                    dlg._on_scope_changed()
+
+                    def _pick_two(sub: tk.Toplevel) -> None:
+                        self.assertEqual(type(sub).__name__, "_MultiJobPickerDialog")
+                        sub._clear_all()
+                        for jid in ("JID_闘士", "JID_兵士"):
+                            sub.tree.selection_set(jid)
+                            sub._toggle_selected()
+                        sub._confirm()
+
+                    with mock.patch.object(dlg, "wait_window", side_effect=_pick_two):
+                        dlg._pick_custom_jobs()
+                    self.assertEqual(dlg._custom_jids, ["JID_闘士", "JID_兵士"])
+
+                    # Apply preset "全兵种移动力 +1（移动补正 移動#2 +1）" -> preview -> execute
+                    dlg._preset_var.set("全兵种移动力 +1（移动补正 移動#2 +1）")
+                    dlg._apply_selected_preset()
+                    prev_txt = dlg.preview_text.get("1.0", "end-1c")
+                    self.assertIn("JID_闘士", prev_txt)
+                    self.assertIn("JID_兵士", prev_txt)
+                    dlg._execute()
+
+                with mock.patch.object(ed, "wait_window", side_effect=_drive_batch_dialog):
+                    ed._open_batch_edit_dialog(initial_op="move")
+
+                self.assertEqual(ed.session.find_job_row("JID_闘士").values["移動#2"], orig_move_bonus + 1)
+                self.assertEqual(ed._stat_vars["移動#2"].get(), str(orig_move_bonus + 1))
+                self.assertFalse(ed.has_unapplied_draft())
+            finally:
+                root.destroy()
+
+    # ------------------------------------------------------------------
+    # Phase 2 Code Review Regression Tests (2 P1 + 5 P2)
+    # ------------------------------------------------------------------
+    def test_p2_review_p1_01_support_positional_three_way_merge_and_row_count_guard(self) -> None:
+        import copy
+        import merge_adapters as ma
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            romfs_dir = tmp / "romfs_p1_01"
+            proj_dir = tmp / "proj_p1_01"
+
+            # Step 1: Edit 魔道[Lv4].魔攻 3 -> 7 and export to RomFS + Project
+            js1 = jc.JobConfigSession(HERE)
+            r1 = js1.support_group_summary("魔道")
+            r1[4]["魔攻"] = 7
+            js1.update_support_group_rows("魔道", r1)
+            js1.export_romfs(romfs_dir)
+            js1.export_project(proj_dir)
+
+            # Step 2: Reopen exported Mod, edit 魔道[Lv4].魔攻 7 -> 9, re-export to SAME RomFS + Project
+            js2 = jc.JobConfigSession(HERE, romfs_dir)
+            r2 = js2.support_group_summary("魔道")
+            self.assertEqual(len(r2), 5)
+            self.assertEqual(r2[4]["魔攻"], 7)
+            r2[4]["魔攻"] = 9
+            js2.update_support_group_rows("魔道", r2)
+            js2.export_romfs(romfs_dir)
+            js2.export_project(proj_dir)
+
+            # Verify RomFS still has EXACTLY 5 stage rows [0, 1, 1, 2, 9] (NOT 6 rows!)
+            re_romfs = jc.JobConfigSession(HERE, romfs_dir)
+            rows_romfs = re_romfs.support_group_summary("魔道")
+            self.assertEqual(len(rows_romfs), 5)
+            self.assertEqual([r["魔攻"] for r in rows_romfs], [0, 1, 1, 2, 9])
+            self.assertEqual(mt.verify_bin_bytes((romfs_dir / "romfs" / "GameData" / "Job.bin").read_bytes()), [])
+
+            # Verify Project rebuild ALSO has EXACTLY 5 stage rows [0, 1, 1, 2, 9]
+            rebuilt = tmp / "rebuilt_p1_01"
+            mp.build_mod(HERE, proj_dir, rebuilt)
+            re_proj = jc.JobConfigSession(HERE, rebuilt)
+            rows_proj = re_proj.support_group_summary("魔道")
+            self.assertEqual(len(rows_proj), 5)
+            self.assertEqual([r["魔攻"] for r in rows_proj], [0, 1, 1, 2, 9])
+
+            # Direct 3-way merge checks: same stage different fields merge cleanly; same stage same field conflicts!
+            van_bf = gb.read_bin(VAN_JOB)
+            inc_bf = copy.deepcopy(van_bf)
+            inc_bf.table("支援効果").groups[5].rows[4].values["魔防"] = 8
+            ours_bf = copy.deepcopy(van_bf)
+            ours_bf.table("支援効果").groups[5].rows[4].values["魔攻"] = 9
+            m_ok_raw, rep_ok = ma.merge_bin_three_way(van_bf, inc_bf, ours_bf)
+            self.assertEqual(rep_ok["conflicts"], [])
+            m_ok = gb.read_bin(m_ok_raw)
+            self.assertEqual(len(m_ok.table("支援効果").groups[5].rows), 5)
+            self.assertEqual(m_ok.table("支援効果").groups[5].rows[4].values["魔攻"], 9)
+            self.assertEqual(m_ok.table("支援効果").groups[5].rows[4].values["魔防"], 8)
+
+            inc_conf = copy.deepcopy(van_bf)
+            inc_conf.table("支援効果").groups[5].rows[4].values["魔攻"] = 12
+            _m_conf_raw, rep_conf = ma.merge_bin_three_way(van_bf, inc_conf, ours_bf)
+            self.assertEqual(len(rep_conf["conflicts"]), 1)
+            self.assertEqual(rep_conf["conflicts"][0]["field"], "魔攻")
+
+            # Corrupted 6-row group is blocked by export validation, rejected by edit API, and safe in GUI
+            bad_mod = tmp / "bad_6row_mod"
+            bad_job = bad_mod / "romfs" / "GameData" / "Job.bin"
+            bad_job.parent.mkdir(parents=True, exist_ok=True)
+            bad_bf = copy.deepcopy(van_bf)
+            g_mag = next(g for g in bad_bf.table("支援効果").groups if g.name == "魔道")
+            g_mag.rows.append(copy.deepcopy(g_mag.rows[-1]))
+            bad_job.write_bytes(gb.write_bin(bad_bf))
+
+            bad_js = jc.JobConfigSession(HERE, bad_mod)
+            self.assertFalse(bad_js.support_group_is_editable("魔道"))
+            val = bad_js.validate_for_export()
+            self.assertTrue(any("阶段行" in e for e in val["errors"]))
+            with self.assertRaisesRegex(ValueError, "异常阶段行数"):
+                bad_js.update_support_group_rows("魔道", bad_js.support_group_summary("魔道"))
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+                ed.pack(fill="both", expand=True)
+                ed.set_session(bad_js)
+                ed._populate_support_group("魔道")
+                root.update_idletasks()
+                self.assertIn("异常阶段行数", ed._sup_share_lbl.cget("text"))
+                self.assertEqual(str(ed._sup_apply_btn.cget("state")), "disabled")
+                self.assertFalse(ed._apply_support_group_edits())
+            finally:
+                root.destroy()
+
+    def test_p2_review_p1_02_delete_custom_support_then_undo_job_no_dangling_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mod_dir = Path(td) / "mod_p1_02"
+            # 1. Create custom support group A, bind to JID_闘士, save Mod
+            js1 = jc.JobConfigSession(HERE)
+            js1.clone_support_group("攻勢", "自定义支援A", assign_to_jid="JID_闘士")
+            js1.export_romfs(mod_dir)
+
+            # 2. Reload Mod, rebind JID_闘士 -> 攻勢, delete A, then undo_job("JID_闘士")
+            js2 = jc.JobConfigSession(HERE, mod_dir)
+            self.assertEqual(js2.find_job_row("JID_闘士").values["支援効果"], "自定义支援A")
+            js2.update_job_fields("JID_闘士", {"支援効果": "攻勢"})
+            js2.delete_added_support_group("自定义支援A")
+            self.assertNotIn("自定义支援A", js2.support_group_names())
+
+            # Undo restores BOTH JID_闘士 binding AND its deleted baseline support group A!
+            self.assertTrue(js2.undo_job("JID_闘士"))
+            self.assertEqual(js2.find_job_row("JID_闘士").values["支援効果"], "自定义支援A")
+            self.assertIn("自定义支援A", js2.support_group_names())
+            js2.update_job_fields("JID_闘士", {"HP": 31})
+            js2.save_to_mod_dir()
+            re_js = jc.JobConfigSession(HERE, mod_dir)
+            self.assertIn("自定义支援A", re_js.support_group_names())
+            self.assertEqual(re_js.find_job_row("JID_闘士").values["支援効果"], "自定义支援A")
+
+            # 3. Validation must block (NOT downgrade to historical_warnings) if a baseline-valid group disappears
+            js3 = jc.JobConfigSession(HERE, mod_dir)
+            st = js3.support_table()
+            assert st is not None
+            st.groups = [g for g in st.groups if g.name != "自定义支援A"]
+            js3._reindex_support_groups(st)
+            val = js3.validate_for_export()
+            self.assertTrue(any("自定义支援A" in e for e in val["errors"]))
+            self.assertFalse(any("自定义支援A" in w for w in val["historical_warnings"]))
+            with self.assertRaisesRegex(ValueError, "自定义支援A"):
+                js3.save_to_mod_dir()
+
+    def test_p2_review_p2_03_apply_support_binding_preserves_matrix_draft(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+            ed.pack(fill="both", expand=True)
+            ed.load_session(HERE)
+            root.update_idletasks()
+            assert ed.session is not None
+
+            self.assertTrue(ed.select_job_by_id("JID_闘士"))
+            ed._populate_support_group("魔道")
+            root.update_idletasks()
+            ed._sup_cell_vars[4]["魔攻"].set("123")
+            self.assertTrue(ed._support_dirty)
+
+            ed._sup_bind_var.set("魔道")
+            ed._apply_job_support_binding()
+            # Unapplied matrix draft MUST be preserved while users tree updates to include JID_闘士
+            self.assertEqual(ed._sup_cell_vars[4]["魔攻"].get(), "123")
+            self.assertTrue(ed._support_dirty)
+            self.assertIn("JID_闘士", ed.sup_users_tree.get_children())
+        finally:
+            root.destroy()
+
+    def test_p2_review_p2_04_support_group_reindex_after_middle_delete_and_clone(self) -> None:
+        js = jc.JobConfigSession(HERE)
+        js.clone_support_group("攻勢", "支援A")
+        js.clone_support_group("攻勢", "支援B")
+        js.delete_added_support_group("支援A")
+        js.clone_support_group("攻勢", "支援C")
+
+        st = js.support_table()
+        assert st is not None
+        self.assertEqual([g.idx for g in st.groups], list(range(len(st.groups))))
+
+        # Roundtrip binary preserves contiguous indices with no duplicates
+        raw = gb.write_bin(js.cur_job)
+        rt = gb.read_bin(raw).table("支援効果")
+        assert rt is not None
+        self.assertEqual([g.idx for g in rt.groups], list(range(len(rt.groups))))
+        self.assertEqual(js.validate_for_export()["errors"], [])
+
+        # Duplicate idx is explicitly caught by validate_for_export
+        st.groups[-1].idx = st.groups[-2].idx
+        self.assertTrue(any("索引异常" in e for e in js.validate_for_export()["errors"]))
+
+    def test_p2_review_p2_05_batch_preview_invalidation_and_confirm_on_scope_change(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+            ed.pack(fill="both", expand=True)
+            ed.load_session(HERE)
+            root.update_idletasks()
+            assert ed.session is not None
+            self.assertTrue(ed.select_job_by_id("JID_闘士"))
+            orig_fighter_m2 = ed.session.find_job_row("JID_闘士").values["移動#2"]
+            orig_soldier_m2 = ed.session.find_job_row("JID_兵士").values["移動#2"]
+
+            def _drive_stale_preview(dlg: tk.Toplevel) -> None:
+                # 1. Preview on current job (1 job)
+                dlg._scope_var.set(dlg._scope_key_to_label["current"])
+                dlg._on_scope_changed()
+                dlg._preset_var.set("全兵种移动力 +1（移动补正 移動#2 +1）")
+                dlg._apply_selected_preset()
+                self.assertIsNotNone(dlg._last_preview_sig)
+
+                # 2. Switch scope to playable (60+ jobs) -> preview MUST become stale!
+                dlg._scope_var.set(dlg._scope_key_to_label["playable"])
+                dlg._on_scope_changed()
+                self.assertIsNone(dlg._last_preview_sig)
+                self.assertIn("已变化", dlg._prev_summary_lbl.cget("text"))
+
+                # 3. Clicking execute with stale preview MUST prompt confirm; declining mutates 0 jobs!
+                with mock.patch.object(messagebox, "askyesno", return_value=False) as m_no:
+                    dlg._execute()
+                    m_no.assert_called_once()
+                self.assertEqual(ed.session.find_job_row("JID_闘士").values["移動#2"], orig_fighter_m2)
+                self.assertEqual(ed.session.find_job_row("JID_兵士").values["移動#2"], orig_soldier_m2)
+                # After stale confirm updated preview, _last_preview_sig now matches; executing again proceeds!
+                self.assertIsNotNone(dlg._last_preview_sig)
+                dlg._execute()
+
+            with mock.patch.object(ed, "wait_window", side_effect=_drive_stale_preview):
+                ed._open_batch_edit_dialog()
+
+            self.assertEqual(ed.session.find_job_row("JID_闘士").values["移動#2"], orig_fighter_m2 + 1)
+            self.assertEqual(ed.session.find_job_row("JID_兵士").values["移動#2"], orig_soldier_m2 + 1)
+        finally:
+            root.destroy()
+
+    def test_p2_review_p2_06_batch_weapon_set_enforces_minus1_to_5_bounds(self) -> None:
+        js = jc.JobConfigSession(HERE)
+        orig_sword = js.find_job_row("JID_闘士").values["剣"]
+        # Pre-seed an untouched special value on another weapon field to ensure untouched fields stay preserved
+        js.find_job_row("JID_闘士").values["槍"] = 12
+
+        with self.assertRaisesRegex(ValueError, r"\[-1, 5\]"):
+            js.batch_edit_jobs(["JID_闘士"], "weapon", {"target": "剣", "mode": "set", "value": 100}, clamp=False)
+        self.assertEqual(js.find_job_row("JID_闘士").values["剣"], orig_sword)
+
+        rep_hi = js.batch_edit_jobs(["JID_闘士"], "weapon", {"target": "剣", "mode": "set", "value": 100}, clamp=True)
+        self.assertEqual(rep_hi["clamped_count"], 1)
+        self.assertEqual(js.find_job_row("JID_闘士").values["剣"], 5)
+        self.assertEqual(js.find_job_row("JID_闘士").values["槍"], 12)
+
+        rep_lo = js.batch_edit_jobs(["JID_闘士"], "weapon", {"target": "剣", "mode": "set", "value": -9}, clamp=True)
+        self.assertEqual(rep_lo["clamped_count"], 1)
+        self.assertEqual(js.find_job_row("JID_闘士").values["剣"], -1)
+
+    def test_p2_review_p2_07_batch_skill_replace_preserves_unrelated_duplicates(self) -> None:
+        js = jc.JobConfigSession(HERE)
+        js.update_job_fields("JID_闘士", {"所持スキル": ["SID_剣術ＬＶ１", "SID_剣術ＬＶ１", "SID_斧術ＬＶ１"]})
+
+        # 1. Replacing an absent skill must be a no-op (must NOT deduplicate unrelated SID_剣術ＬＶ１!)
+        r_noop = js.batch_edit_jobs(
+            ["JID_闘士"],
+            "skill",
+            {"field": "所持スキル", "mode": "replace", "old_sid": "SID_槍術ＬＶ１", "sid": "SID_弓術ＬＶ１"},
+        )
+        self.assertEqual(r_noop["changed_jobs"], 0)
+        self.assertEqual(
+            js.find_job_row("JID_闘士").values["所持スキル"],
+            ["SID_剣術ＬＶ１", "SID_剣術ＬＶ１", "SID_斧術ＬＶ１"],
+        )
+
+        # 2. Replacing SID_斧術ＬＶ１ -> SID_弓術ＬＶ１ preserves unrelated duplicate SID_剣術ＬＶ１
+        r_ok = js.batch_edit_jobs(
+            ["JID_闘士"],
+            "skill",
+            {"field": "所持スキル", "mode": "replace", "old_sid": "SID_斧術ＬＶ１", "sid": "SID_弓術ＬＶ１"},
+        )
+        self.assertEqual(r_ok["changed_jobs"], 1)
+        self.assertEqual(
+            js.find_job_row("JID_闘士").values["所持スキル"],
+            ["SID_剣術ＬＶ１", "SID_剣術ＬＶ１", "SID_弓術ＬＶ１"],
+        )
+
+        # 3. Replacing SID_弓術ＬＶ１ -> already-present SID_剣術ＬＶ１ drops old without adding a 3rd copy
+        r_dup = js.batch_edit_jobs(
+            ["JID_闘士"],
+            "skill",
+            {"field": "所持スキル", "mode": "replace", "old_sid": "SID_弓術ＬＶ１", "sid": "SID_剣術ＬＶ１"},
+        )
+        self.assertEqual(r_dup["changed_jobs"], 1)
+        self.assertEqual(
+            js.find_job_row("JID_闘士").values["所持スキル"],
+            ["SID_剣術ＬＶ１", "SID_剣術ＬＶ１"],
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 2 Round 2 Review Regression Tests (1 P1 + 3 P2 + 1 P3)
+    # ------------------------------------------------------------------
+    def test_p2_r2_p1_01_delete_baseline_support_export_then_undo_and_reclone_reexport(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            romfs_dir = tmp / "romfs_r2_p1"
+            proj_dir = tmp / "proj_r2_p1"
+
+            # Seed a Mod containing BOTH a bound group customA and an unbound group customU
+            seed = jc.JobConfigSession(HERE)
+            seed.clone_support_group("攻勢", "customA", assign_to_jid="JID_闘士")
+            seed.clone_support_group("援護", "customU")
+            seed.export_romfs(romfs_dir)
+            seed.export_project(proj_dir)
+
+            # Reopen Mod -> rebind JID_闘士 -> delete customA & customU -> export to RomFS + Project
+            js = jc.JobConfigSession(HERE, romfs_dir)
+            js.update_job_fields("JID_闘士", {"支援効果": "攻勢"})
+            js.delete_added_support_group("customA")
+            js.delete_added_support_group("customU")
+            js.export_romfs(romfs_dir)
+            js.export_project(proj_dir)
+            self.assertNotIn("customA", jc.JobConfigSession(HERE, romfs_dir).support_group_names())
+            self.assertNotIn("customU", jc.JobConfigSession(HERE, romfs_dir).support_group_names())
+
+            # Restore customA via undo_job("JID_闘士"), and re-clone identical unbound customU -> re-export BOTH!
+            self.assertTrue(js.undo_job("JID_闘士"))
+            self.assertIn("customA", js.support_group_names())
+            js.clone_support_group("援護", "customU")
+            js.export_romfs(romfs_dir)
+            js.export_project(proj_dir)
+
+            re_romfs = jc.JobConfigSession(HERE, romfs_dir)
+            self.assertIn("customA", re_romfs.support_group_names())
+            self.assertIn("customU", re_romfs.support_group_names())
+            self.assertEqual(re_romfs.find_job_row("JID_闘士").values["支援効果"], "customA")
+
+            rebuilt = tmp / "rebuilt_r2_p1"
+            mp.build_mod(HERE, proj_dir, rebuilt)
+            re_proj = jc.JobConfigSession(HERE, rebuilt)
+            self.assertIn("customA", re_proj.support_group_names())
+            self.assertIn("customU", re_proj.support_group_names())
+            self.assertEqual(re_proj.find_job_row("JID_闘士").values["支援効果"], "customA")
+
+            # Follow-up cell edit on restored customA also exports cleanly without conflict
+            a_rows = js.support_group_summary("customA")
+            a_rows[4]["物攻"] = 19
+            js.update_support_group_rows("customA", a_rows)
+            js.export_romfs(romfs_dir)
+            js.export_project(proj_dir)
+            self.assertEqual(jc.JobConfigSession(HERE, romfs_dir).support_group_summary("customA")[4]["物攻"], 19)
+
+    def test_p2_r2_p2_02_parenthesized_vanilla_ids_roundtrip_and_batch_pick(self) -> None:
+        js = jc.JobConfigSession(HERE)
+        parse = JobConfigEditorFrame._parse_ref_id
+
+        # Exhaustive format -> parse roundtrip across ALL vanilla JID / RID / IID / SID / PID entries
+        for jid in js.all_job_ids():
+            self.assertEqual(parse(f"{js.job_name(jid)} ({jid})"), jid)
+            self.assertEqual(parse(jid), jid)
+        for rid in js.all_ride_ids():
+            self.assertEqual(parse(f"{js.ride_name(rid)} ({rid})"), rid)
+            self.assertEqual(parse(rid), rid)
+        for iid, nm, _fg, _kl in js.item_picker_entries():
+            self.assertEqual(parse(f"{nm} ({iid})"), iid)
+            self.assertEqual(parse(iid), iid)
+        for sid, nm, _sm in js.skill_picker_entries():
+            self.assertEqual(parse(f"{nm} ({sid})"), sid)
+            self.assertEqual(parse(sid), sid)
+        for pid, nm in js.person_picker_entries():
+            self.assertEqual(parse(f"{nm} ({pid})"), pid)
+            self.assertEqual(parse(pid), pid)
+
+        # Explicit check on known parenthesized vanilla IDs, custom nested-prefix IDs, & legacy prefix format
+        self.assertEqual(parse("红花的魔力 (SID_SC11_09_イニオニ強化(コウカ))"), "SID_SC11_09_イニオニ強化(コウカ)")
+        self.assertEqual(parse("SID_SC11_09_イニオニ強化(コウカ)"), "SID_SC11_09_イニオニ強化(コウカ)")
+        self.assertEqual(parse("宿屋受付 (PID_拠点_宿屋(商業区)受付)"), "PID_拠点_宿屋(商業区)受付")
+        self.assertEqual(parse("铁剑{0} (IID_試作(IID_鉄の剣))"), "IID_試作(IID_鉄の剣)")
+        self.assertEqual(parse("IID_試作(IID_鉄の剣)"), "IID_試作(IID_鉄の剣)")
+        self.assertEqual(parse("IID_試作(IID_鉄の剣) (IID_試作(IID_鉄の剣))"), "IID_試作(IID_鉄の剣)")
+        self.assertEqual(parse("RID_デフォルト騎馬 (马)"), "RID_デフォルト騎馬")
+
+        # GUI batch skill pick with parenthesized SID writes exact SID into job row
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+            ed.pack(fill="both", expand=True)
+            ed.set_session(js)
+            self.assertTrue(ed.select_job_by_id("JID_闘士"))
+            target_sid = "SID_SC11_09_イニオニ強化(コウカ)"
+
+            def _pick_paren_skill(dlg: tk.Toplevel) -> None:
+                dlg._scope_var.set(dlg._scope_key_to_label["current"])
+                dlg._on_scope_changed()
+                dlg._op_var.set(dlg._op_key_to_label["skill"])
+                dlg._rebuild_param_panel()
+
+                def _choose_sid(sub: tk.Toplevel) -> None:
+                    sub.result = target_sid
+                    sub.destroy()
+
+                with mock.patch.object(dlg, "wait_window", side_effect=_choose_sid):
+                    dlg._pick_skill_into(dlg._sk_sid_var)
+                self.assertEqual(dlg._sk_sid_raw, target_sid)
+                dlg._refresh_preview()
+                dlg._execute()
+
+            with mock.patch.object(ed, "wait_window", side_effect=_pick_paren_skill):
+                ed._open_batch_edit_dialog()
+            self.assertIn(target_sid, js.find_job_row("JID_闘士").values["所持スキル"])
+            self.assertEqual(js.validate_for_export()["errors"], [])
+        finally:
+            root.destroy()
+
+    def test_p2_r2_p2_03_empty_support_or_ride_table_blocks_dangling_refs(self) -> None:
+        import copy
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            van_bf = gb.read_bin(VAN_JOB)
+
+            # 1. Empty 支援効果 table + invalid 支援効果 ref -> blocked!
+            sup_mod = tmp / "empty_sup_mod"
+            sup_bin = sup_mod / "romfs" / "GameData" / "Job.bin"
+            sup_bin.parent.mkdir(parents=True, exist_ok=True)
+            bf_s = copy.deepcopy(van_bf)
+            bf_s.table("支援効果").groups.clear()
+            bf_s.table("支援効果").rows.clear()
+            sup_bin.write_bytes(gb.write_bin(bf_s))
+
+            js_s = jc.JobConfigSession(HERE, sup_mod)
+            js_s.update_job_fields("JID_闘士", {"支援効果": "不存在支援組"})
+            val_s = js_s.validate_for_export()
+            self.assertTrue(any("不存在支援組" in e for e in val_s["errors"]))
+            with self.assertRaisesRegex(ValueError, "不存在支援組"):
+                js_s.save_to_mod_dir()
+
+            # 2. Empty 乗り物 table + invalid 乗り物 ref -> blocked!
+            ride_mod = tmp / "empty_ride_mod"
+            ride_bin = ride_mod / "romfs" / "GameData" / "Job.bin"
+            ride_bin.parent.mkdir(parents=True, exist_ok=True)
+            bf_r = copy.deepcopy(van_bf)
+            bf_r.table("乗り物").rows.clear()
+            ride_bin.write_bytes(gb.write_bin(bf_r))
+
+            js_r = jc.JobConfigSession(HERE, ride_mod)
+            js_r.update_job_fields("JID_闘士", {"乗り物": "RID_不存在坐骑"})
+            val_r = js_r.validate_for_export()
+            self.assertTrue(any("RID_不存在坐骑" in e for e in val_r["errors"]))
+            with self.assertRaisesRegex(ValueError, "RID_不存在坐骑"):
+                js_r.save_to_mod_dir()
+
+    def test_p2_r2_p2_04_batch_preview_detects_session_mutation_and_restores_grab(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+            ed.pack(fill="both", expand=True)
+            ed.load_session(HERE)
+            root.update_idletasks()
+            assert ed.session is not None
+            self.assertTrue(ed.select_job_by_id("JID_闘士"))
+
+            def _drive_mutation_check(dlg: tk.Toplevel) -> None:
+                dlg._scope_var.set(dlg._scope_key_to_label["current"])
+                dlg._on_scope_changed()
+                dlg._preset_var.set("全兵种移动力 +1（移动补正 移動#2 +1）")
+                dlg._apply_selected_preset()
+                self.assertIn("0→1", dlg.preview_text.get("1.0", "end-1c"))
+
+                # Verify sub-dialog restores modal grab_set() on close
+                with mock.patch.object(dlg, "grab_set") as m_grab:
+                    def _close_sub(sub: tk.Toplevel) -> None:
+                        sub.destroy()
+                    with mock.patch.object(dlg, "wait_window", side_effect=_close_sub):
+                        dlg._pick_custom_jobs()
+                    m_grab.assert_called_once()
+
+                # Underlying session changes between preview and execute -> MUST re-confirm!
+                ed.session.update_job_fields("JID_闘士", {"移動#2": 6})
+                with mock.patch.object(messagebox, "askyesno", return_value=False) as m_no:
+                    dlg._execute()
+                    m_no.assert_called_once()
+                    self.assertIn("6→7", m_no.call_args.args[1])
+                self.assertEqual(ed.session.find_job_row("JID_闘士").values["移動#2"], 6)
+                dlg.destroy()
+
+            with mock.patch.object(ed, "wait_window", side_effect=_drive_mutation_check):
+                ed._open_batch_edit_dialog()
+        finally:
+            root.destroy()
+
+    def test_p2_r2_p3_05_hash_in_support_group_name_no_ownership_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            romfs_dir = tmp / "romfs_hash"
+            proj_dir = tmp / "proj_hash"
+
+            js = jc.JobConfigSession(HERE)
+            js.clone_support_group("攻勢", "A")
+            js.clone_support_group("攻勢", "A#2")
+            r1 = js.support_group_summary("A#2")
+            r1[4]["物攻"] = 70
+            js.update_support_group_rows("A#2", r1)
+            js.export_romfs(romfs_dir)
+            js.export_project(proj_dir)
+
+            # Delete A and re-export -> MUST NOT clear ownership of A#2!
+            js.delete_added_support_group("A")
+            js.export_romfs(romfs_dir)
+            js.export_project(proj_dir)
+
+            # Further edit A#2 (70 -> 71) and re-export -> ZERO conflicts!
+            r2 = js.support_group_summary("A#2")
+            r2[4]["物攻"] = 71
+            js.update_support_group_rows("A#2", r2)
+            js.export_romfs(romfs_dir)
+            js.export_project(proj_dir)
+
+            self.assertEqual(jc.JobConfigSession(HERE, romfs_dir).support_group_summary("A#2")[4]["物攻"], 71)
+            rebuilt = tmp / "rebuilt_hash"
+            mp.build_mod(HERE, proj_dir, rebuilt)
+            self.assertEqual(jc.JobConfigSession(HERE, rebuilt).support_group_summary("A#2")[4]["物攻"], 71)
 
 
 if __name__ == "__main__":

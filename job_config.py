@@ -208,6 +208,99 @@ _CC_STATIC_LABELS: dict[str, str] = {
     **dict(CC_ROUTE_CONDITIONS),
 }
 
+SUPPORT_EMPTY_GROUP = "無し"
+
+SUPPORT_STAT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("物攻", "物理攻击"),
+    ("魔攻", "魔法攻击"),
+    ("物防", "物理防御"),
+    ("魔防", "魔法防御"),
+    ("命中", "命中"),
+    ("回避", "回避"),
+    ("必殺", "必杀"),
+    ("必避", "必避"),
+    ("攻速", "攻击速度"),
+)
+
+SUPPORT_STAGE_LABELS: tuple[str, ...] = (
+    "Lv0 (无支援)",
+    "Lv1 (C)",
+    "Lv2 (B)",
+    "Lv3 (A)",
+    "Lv4 (满级)",
+)
+
+WEAPON_BONUS_BOUNDS: tuple[int, int] = (-1, 5)
+
+BATCH_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "unlock_sex",
+        "label": "全兵种解除性别限制",
+        "op_type": "sex",
+        "params": {"value": 0},
+    },
+    {
+        "id": "caps_plus_20",
+        "label": "全兵种能力上限 +20",
+        "op_type": "stat_group",
+        "params": {"group_suffix": "#3", "mode": "delta", "value": 20, "include_extra": False},
+    },
+    {
+        "id": "move_plus_1",
+        "label": "全兵种移动力 +1（移动补正 移動#2 +1）",
+        "op_type": "move",
+        "params": {"field": "total", "mode": "delta", "value": 1},
+    },
+    {
+        "id": "move_plus_2",
+        "label": "全兵种移动力 +2（移动补正 移動#2 +2）",
+        "op_type": "move",
+        "params": {"field": "total", "mode": "delta", "value": 2},
+    },
+    {
+        "id": "move_min_6",
+        "label": "全兵种总移动力保底设为 6",
+        "op_type": "move",
+        "params": {"field": "total", "mode": "min", "value": 6},
+    },
+    {
+        "id": "growth_x1_5",
+        "label": "全兵种成长率 ×1.5",
+        "op_type": "stat_group",
+        "params": {"group_suffix": "#5", "mode": "scale", "value": 1.5, "include_extra": False},
+    },
+    {
+        "id": "clear_cc_item",
+        "label": "全兵种取消转职道具需求",
+        "op_type": "cc_item",
+        "params": {"mode": "clear"},
+    },
+    {
+        "id": "unlock_phys",
+        "label": "全兵种开放全部物理武器",
+        "op_type": "weapon",
+        "params": {"target": "phys", "mode": "unlock"},
+    },
+    {
+        "id": "unlock_magic",
+        "label": "全兵种开放黑/白魔法",
+        "op_type": "weapon",
+        "params": {"target": "magic", "mode": "unlock"},
+    },
+    {
+        "id": "clear_cc_cond",
+        "label": "全兵种清空转职必要/隐藏条件",
+        "op_type": "cc_cond",
+        "params": {"mode": "clear_both"},
+    },
+    {
+        "id": "clear_cc_banned",
+        "label": "全兵种清空禁止转职角色",
+        "op_type": "cc_banned",
+        "params": {"mode": "clear"},
+    },
+)
+
 SCALAR_TYPE_BOUNDS: dict[str, tuple[int, int]] = {
     "u8": (0, 255),
     "b8": (0, 255),
@@ -713,8 +806,18 @@ class JobConfigSession:
             jt_d = diff.get("兵種", {})
             n_mod = len(jt_d.get("modified", []))
             n_add = len(jt_d.get("added", []))
-            if n_mod or n_add:
-                parts.append(f"Job.bin ({n_mod} 修改" + (f" / {n_add} 新增" if n_add else "") + ")")
+            st_d = diff.get("支援効果", {})
+            st_groups = st_d.get("groups", {}) if isinstance(st_d, dict) else {}
+            n_sup = len(st_groups)
+            sub: list[str] = []
+            if n_mod:
+                sub.append(f"{n_mod} 兵种修改")
+            if n_add:
+                sub.append(f"{n_add} 兵种新增")
+            if n_sup:
+                sub.append(f"{n_sup} 支援组")
+            if sub:
+                parts.append(f"Job.bin ({' / '.join(sub)})")
             else:
                 parts.append("Job.bin")
         if self.dirty_msg:
@@ -880,6 +983,24 @@ class JobConfigSession:
             return []
         return [r.key for r in rt.rows if r.key]
 
+    @staticmethod
+    def _find_support_group(bf: gb.BinFile | None, group_name: str) -> gb.Group | None:
+        if bf is None or not group_name:
+            return None
+        st = bf.table("支援効果")
+        if st is None:
+            return None
+        return next((g for g in st.groups if g.name == group_name), None)
+
+    @staticmethod
+    def _support_rows_sig(grp: gb.Group | None) -> list[tuple[tuple[str, int], ...]] | None:
+        if grp is None:
+            return None
+        return [
+            tuple((k, int(r.values.get(k, 0))) for k, _ in SUPPORT_STAT_FIELDS)
+            for r in grp.rows
+        ]
+
     def support_group_names(self) -> list[str]:
         st = self.support_table()
         if st is None:
@@ -887,19 +1008,290 @@ class JobConfigSession:
         return [g.name for g in st.groups if g.name]
 
     def support_group_summary(self, group_name: str) -> list[dict[str, int]]:
+        grp = self._find_support_group(self.cur_job, group_name)
+        if grp is None:
+            return []
+        return [{k: int(r.values.get(k, 0)) for k, _ in SUPPORT_STAT_FIELDS} for r in grp.rows]
+
+    def vanilla_support_group_summary(self, group_name: str) -> list[dict[str, int]]:
+        grp = self._find_support_group(self.van_job, group_name)
+        if grp is None:
+            return []
+        return [{k: int(r.values.get(k, 0)) for k, _ in SUPPORT_STAT_FIELDS} for r in grp.rows]
+
+    def support_group_is_vanilla(self, group_name: str) -> bool:
+        return self._find_support_group(self.van_job, group_name) is not None
+
+    def support_group_is_editable(self, group_name: str) -> bool:
+        grp = self._find_support_group(self.cur_job, group_name)
+        return grp is not None and len(grp.rows) == len(SUPPORT_STAGE_LABELS) and group_name != SUPPORT_EMPTY_GROUP
+
+    @staticmethod
+    def _reindex_support_groups(st: gb.Table) -> None:
+        for gi, g in enumerate(st.groups):
+            g.idx = gi
+            for ri, r in enumerate(g.rows):
+                r.idx = ri
+
+    def support_group_origin(self, group_name: str) -> str:
+        cur_g = self._find_support_group(self.cur_job, group_name)
+        if cur_g is None:
+            return "missing"
+        base_g = self._find_support_group(self.base_job, group_name)
+        van_g = self._find_support_group(self.van_job, group_name)
+        cur_sig = self._support_rows_sig(cur_g)
+        if base_g is None:
+            return "session_added"
+        if cur_sig != self._support_rows_sig(base_g):
+            return "session_edited"
+        if van_g is None:
+            return "mod_added"
+        if cur_sig != self._support_rows_sig(van_g):
+            return "mod_modified"
+        return "vanilla"
+
+    def support_group_max_preview(self, group_name: str) -> str:
+        rows = self.support_group_summary(group_name)
+        if not rows:
+            return "无加成"
+        top = rows[-1]
+        nonzero = [f"{zh}{v:+d}" for k, zh in SUPPORT_STAT_FIELDS if (v := int(top.get(k, 0))) != 0]
+        return "、".join(nonzero) if nonzero else "全 0"
+
+    def all_support_group_statuses(self) -> list[dict[str, Any]]:
         st = self.support_table()
         if st is None:
             return []
-        grp = next((g for g in st.groups if g.name == group_name), None)
-        if grp is None:
-            return []
-        return [dict(r.values) for r in grp.rows]
+        users_by_grp: dict[str, list[str]] = {}
+        for r in self.jobs_table().rows:
+            if not r.key:
+                continue
+            g = str(r.values.get("支援効果", "") or "")
+            if g:
+                users_by_grp.setdefault(g, []).append(r.key)
+        out: list[dict[str, Any]] = []
+        for g in st.groups:
+            if not g.name:
+                continue
+            out.append({
+                "name": g.name,
+                "origin": self.support_group_origin(g.name),
+                "row_count": len(g.rows),
+                "users": users_by_grp.get(g.name, []),
+                "is_vanilla": self.support_group_is_vanilla(g.name),
+                "is_editable": len(g.rows) == len(SUPPORT_STAGE_LABELS) and g.name != SUPPORT_EMPTY_GROUP,
+                "preview": self.support_group_max_preview(g.name),
+            })
+        return out
 
     def jobs_using_support(self, group_name: str) -> list[str]:
         return [
             r.key for r in self.jobs_table().rows
             if str(r.values.get("支援効果", "") or "") == group_name
         ]
+
+    @staticmethod
+    def _coerce_support_s16(field_name: str, raw: Any) -> int:
+        if isinstance(raw, bool):
+            raise ValueError(f"支援效果字段「{field_name}」必须是整数，不能是布尔值")
+        s = str(raw).strip() if raw is not None else ""
+        if not s:
+            raise ValueError(f"支援效果字段「{field_name}」不能为空")
+        try:
+            iv = int(s, 0) if isinstance(raw, str) else int(raw)
+        except Exception as exc:
+            raise ValueError(f"支援效果字段「{field_name}」数值非法: {raw!r}") from exc
+        lo, hi = SCALAR_TYPE_BOUNDS["s16"]
+        if iv < lo or iv > hi:
+            raise ValueError(f"支援效果字段「{field_name}」超出 s16 范围 [{lo}, {hi}]: {iv}")
+        return iv
+
+    def update_support_group_rows(
+        self,
+        group_name: str,
+        rows_values: list[dict[str, Any]],
+    ) -> list[tuple[int, str]]:
+        """Atomically validate (s16 bounds) and update all rows of an existing 支援効果 group."""
+        grp = self._find_support_group(self.cur_job, group_name)
+        if grp is None:
+            raise KeyError(f"找不到支援效果分组: {group_name!r}")
+        if group_name == SUPPORT_EMPTY_GROUP or not grp.rows:
+            raise ValueError(f"支援效果分组「{group_name}」为 0 行空占位组，不可编辑数值")
+        if len(grp.rows) != len(SUPPORT_STAGE_LABELS):
+            raise ValueError(
+                f"支援效果分组「{group_name}」包含异常阶段行数（当前 {len(grp.rows)} 行，正常应为 {len(SUPPORT_STAGE_LABELS)} 行），禁止编辑"
+            )
+        if len(rows_values) != len(grp.rows):
+            raise ValueError(f"支援效果分组「{group_name}」需要 {len(grp.rows)} 个阶段行，收到 {len(rows_values)} 行")
+
+        # Validate every cell before mutating any row (atomic)
+        validated: list[dict[str, int]] = []
+        for ri, row_in in enumerate(rows_values):
+            if not isinstance(row_in, dict):
+                raise ValueError(f"第 {ri} 阶段数据格式非法")
+            coerced: dict[str, int] = {}
+            for k, zh in SUPPORT_STAT_FIELDS:
+                if k in row_in:
+                    coerced[k] = self._coerce_support_s16(f"Lv{ri}.{zh}", row_in[k])
+                else:
+                    coerced[k] = int(grp.rows[ri].values.get(k, 0))
+            validated.append(coerced)
+
+        changed: list[tuple[int, str]] = []
+        for ri, coerced in enumerate(validated):
+            r = grp.rows[ri]
+            for k, val in coerced.items():
+                if int(r.values.get(k, 0)) != val:
+                    r.values[k] = val
+                    changed.append((ri, k))
+        if changed:
+            self._edit_seq += 1
+            self._recompute_dirty_flags()
+        return changed
+
+    def apply_support_group_delta(
+        self,
+        group_name: str,
+        delta: int,
+        *,
+        include_lv0: bool = False,
+    ) -> list[tuple[int, str]]:
+        """Add `delta` to all non-zero (or all) cells across stages of a support group."""
+        grp = self._find_support_group(self.cur_job, group_name)
+        if grp is None:
+            raise KeyError(f"找不到支援效果分组: {group_name!r}")
+        if group_name == SUPPORT_EMPTY_GROUP or not grp.rows:
+            raise ValueError(f"支援效果分组「{group_name}」为 0 行空占位组，不可调整")
+        delta_i = self._coerce_support_s16("增量", delta)
+        next_rows: list[dict[str, int]] = []
+        for ri, r in enumerate(grp.rows):
+            vals = {k: int(r.values.get(k, 0)) for k, _ in SUPPORT_STAT_FIELDS}
+            if ri > 0 or include_lv0:
+                for k in vals:
+                    vals[k] = vals[k] + delta_i
+            next_rows.append(vals)
+        return self.update_support_group_rows(group_name, next_rows)
+
+    def copy_support_group_values(self, target_name: str, source_name: str) -> list[tuple[int, str]]:
+        """Copy all stage stat values from `source_name` into `target_name`."""
+        src = self._find_support_group(self.cur_job, source_name)
+        if src is None or not src.rows:
+            raise ValueError(f"源支援效果分组「{source_name}」不存在或无有效数据行")
+        src_rows = [{k: int(r.values.get(k, 0)) for k, _ in SUPPORT_STAT_FIELDS} for r in src.rows]
+        return self.update_support_group_rows(target_name, src_rows)
+
+    def clone_support_group(
+        self,
+        source_name: str,
+        new_name: str,
+        *,
+        assign_to_jid: str | None = None,
+    ) -> str:
+        """Clone an existing non-empty 支援効果 group into a new independent group."""
+        st = self.support_table()
+        if st is None:
+            raise RuntimeError("Job.bin 中缺少 支援効果 表")
+        src = self._find_support_group(self.cur_job, source_name)
+        if src is None:
+            raise KeyError(f"找不到源支援效果分组: {source_name!r}")
+        if source_name == SUPPORT_EMPTY_GROUP or len(src.rows) != len(SUPPORT_STAGE_LABELS):
+            raise ValueError(f"不能从无效或空占位分组「{source_name}」克隆，请选择含 {len(SUPPORT_STAGE_LABELS)} 个阶段的有效支援分组（如 援護、攻勢、魔道）")
+        clean_name = str(new_name or "").strip()
+        if not clean_name:
+            raise ValueError("新支援效果分组名称不能为空")
+        if any(ord(ch) < 32 for ch in clean_name):
+            raise ValueError("新支援效果分组名称不能包含控制字符")
+        if self._find_support_group(self.cur_job, clean_name) is not None:
+            raise ValueError(f"支援效果分组「{clean_name}」已存在，请换一个名称")
+        target_job_row: gb.Row | None = None
+        if assign_to_jid is not None:
+            target_job_row = self.find_job_row(assign_to_jid)
+            if target_job_row is None:
+                raise KeyError(f"找不到要绑定的兵种: {assign_to_jid}")
+
+        cloned = copy.deepcopy(src)
+        cloned.name = clean_name
+        for r in cloned.rows:
+            r.key = clean_name
+        st.groups.append(cloned)
+        self._reindex_support_groups(st)
+        if target_job_row is not None:
+            target_job_row.values["支援効果"] = clean_name
+        self._edit_seq += 1
+        self._recompute_dirty_flags()
+        return clean_name
+
+    def undo_support_group(self, group_name: str) -> bool:
+        """Undo current-session edits on `group_name` (or delete if added in this session and unused)."""
+        st = self.support_table()
+        if st is None:
+            return False
+        cur_idx = next((i for i, g in enumerate(st.groups) if g.name == group_name), None)
+        if cur_idx is None:
+            return False
+        base_g = self._find_support_group(self.base_job, group_name)
+        if base_g is None:
+            users = self.jobs_using_support(group_name)
+            if users:
+                preview = "、".join(f"{self.job_name(j)}({j})" for j in users[:6])
+                raise ValueError(
+                    f"支援效果分组「{group_name}」为本会话新增，但仍被 {len(users)} 个兵种引用（{preview}）；"
+                    "请先将这些兵种切换到其他支援组后再撤销/删除。"
+                )
+            st.groups.pop(cur_idx)
+            self._reindex_support_groups(st)
+            self._edit_seq += 1
+            self._recompute_dirty_flags()
+            return True
+        if self._support_rows_sig(st.groups[cur_idx]) == self._support_rows_sig(base_g):
+            return False
+        st.groups[cur_idx] = copy.deepcopy(base_g)
+        self._reindex_support_groups(st)
+        self._edit_seq += 1
+        self._recompute_dirty_flags()
+        return True
+
+    def restore_support_group_vanilla(self, group_name: str) -> bool:
+        """Restore a vanilla 支援効果 group back to vanilla values."""
+        st = self.support_table()
+        if st is None:
+            return False
+        cur_idx = next((i for i, g in enumerate(st.groups) if g.name == group_name), None)
+        if cur_idx is None:
+            return False
+        van_g = self._find_support_group(self.van_job, group_name)
+        if van_g is None:
+            raise ValueError(f"支援效果分组「{group_name}」不是原版分组，无法恢复原版（如需移除请使用「删除新增组」）")
+        if self._support_rows_sig(st.groups[cur_idx]) == self._support_rows_sig(van_g):
+            return False
+        st.groups[cur_idx] = copy.deepcopy(van_g)
+        self._reindex_support_groups(st)
+        self._edit_seq += 1
+        self._recompute_dirty_flags()
+        return True
+
+    def delete_added_support_group(self, group_name: str) -> None:
+        """Delete a non-vanilla (custom/cloned) 支援効果 group if no job references it."""
+        st = self.support_table()
+        if st is None:
+            raise RuntimeError("Job.bin 中缺少 支援効果 表")
+        cur_idx = next((i for i, g in enumerate(st.groups) if g.name == group_name), None)
+        if cur_idx is None:
+            raise KeyError(f"找不到支援效果分组: {group_name!r}")
+        if self.support_group_is_vanilla(group_name):
+            raise ValueError(f"原版支援效果分组「{group_name}」不允许删除")
+        users = self.jobs_using_support(group_name)
+        if users:
+            preview = "、".join(f"{self.job_name(j)}({j})" for j in users[:6])
+            more = f" 等 {len(users)} 个兵种" if len(users) > 6 else ""
+            raise ValueError(
+                f"无法删除支援效果分组「{group_name}」：仍有兵种正在引用（{preview}{more}）。\n"
+                "请先将这些兵种改绑为其他支援分组后再删除。"
+            )
+        st.groups.pop(cur_idx)
+        self._reindex_support_groups(st)
+        self._edit_seq += 1
+        self._recompute_dirty_flags()
 
     def classify_job(self, row: gb.Row, rev_dismount: dict[str, str] | None = None) -> str:
         if row.key == "JID_無し":
@@ -1314,6 +1706,360 @@ class JobConfigSession:
         applied = self.copy_from_job(partner, jid, sections=sections)
         return partner, applied
 
+    # ------------------------------------------------------------------
+    # Batch editing (atomic with dry-run preview & scalar clamping)
+    # ------------------------------------------------------------------
+    def resolve_batch_target_jids(
+        self,
+        scope: str,
+        *,
+        current_jid: str | None = None,
+        filtered_jids: list[str] | tuple[str, ...] | None = None,
+        custom_jids: list[str] | tuple[str, ...] | None = None,
+        include_dismount: bool = False,
+        include_enemy: bool = False,
+    ) -> list[str]:
+        """Resolve an ordered, deduplicated list of target JIDs for a batch edit scope."""
+        statuses = self.all_job_statuses()
+        st_by_jid = {st.jid: st for st in statuses}
+        order = [st.jid for st in statuses]
+        selected: set[str] = set()
+
+        if scope == "current":
+            if current_jid and current_jid in st_by_jid:
+                selected.add(current_jid)
+                if include_dismount:
+                    dm, _exp = self.dismount_of(current_jid)
+                    if dm and dm in st_by_jid:
+                        selected.add(dm)
+        elif scope == "filtered":
+            for jid in (filtered_jids or ()):
+                st = st_by_jid.get(jid)
+                if st is None or st.category == "placeholder":
+                    continue
+                selected.add(jid)
+                if include_dismount:
+                    dm, _exp = self.dismount_of(jid)
+                    if dm and dm in st_by_jid:
+                        selected.add(dm)
+        elif scope == "playable":
+            for st in statuses:
+                if st.category == "playable":
+                    selected.add(st.jid)
+                elif st.category == "dismount" and include_dismount:
+                    selected.add(st.jid)
+                elif st.category == "enemy" and include_enemy:
+                    selected.add(st.jid)
+        elif scope == "all":
+            for st in statuses:
+                if st.category == "placeholder":
+                    continue
+                if st.category == "dismount" and not include_dismount:
+                    continue
+                if st.category == "enemy" and not include_enemy:
+                    continue
+                selected.add(st.jid)
+        elif scope == "custom":
+            for jid in (custom_jids or ()):
+                if jid in st_by_jid:
+                    selected.add(jid)
+        else:
+            raise ValueError(f"未知批量作用范围: {scope!r}")
+
+        return [jid for jid in order if jid in selected]
+
+    def batch_edit_jobs(
+        self,
+        target_jids: list[str] | tuple[str, ...],
+        op_type: str,
+        params: dict[str, Any],
+        *,
+        clamp: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically preview (`dry_run=True`) or apply a batch operation across multiple jobs."""
+        seen: set[str] = set()
+        targets: list[tuple[str, gb.Row]] = []
+        for jid in target_jids:
+            if jid in seen:
+                continue
+            seen.add(jid)
+            row = self.find_job_row(jid)
+            if row is None:
+                raise KeyError(f"找不到目标兵种: {jid}")
+            targets.append((jid, row))
+
+        if not targets:
+            return {
+                "target_count": 0,
+                "changed_jobs": 0,
+                "changed_fields": 0,
+                "clamped_count": 0,
+                "changed_jids": [],
+                "sample_diffs": [],
+            }
+
+        clamped_count = 0
+
+        def _apply_scalar(
+            uname: str,
+            raw_new: int,
+            *,
+            bounds_override: tuple[int, int] | None = None,
+        ) -> int:
+            nonlocal clamped_count
+            fdef = self.field_def(uname)
+            type_lo, type_hi = SCALAR_TYPE_BOUNDS[fdef.ftype]
+            bounds = decode_extra_bounds(fdef)
+            lo = max(type_lo, int(bounds[0])) if bounds else type_lo
+            hi = min(type_hi, int(bounds[1])) if bounds else type_hi
+            if bounds_override is not None:
+                lo = max(lo, int(bounds_override[0]))
+                hi = min(hi, int(bounds_override[1]))
+            if raw_new < lo or raw_new > hi:
+                if clamp:
+                    clamped_count += 1
+                    return max(lo, min(hi, raw_new))
+                raise ValueError(f"字段 {uname} 结果 {raw_new} 超出合法范围 [{lo}, {hi}]")
+            return raw_new
+
+        # Validate operation parameters upfront
+        valid_stat_suffixes = {g[0]: g for g in STAT_GROUPS}
+        valid_weapon_jps = {jp for _i, jp, _zh, _c in WEAPON_APTITUDE_FIELDS}
+        valid_skill_fields = {sf for sf, _ in SKILL_ARRAY_FIELDS}
+
+        if op_type == "stat_group":
+            suf = str(params.get("group_suffix", ""))
+            if suf not in valid_stat_suffixes:
+                raise ValueError(f"未知能力组后缀: {suf!r}")
+            mode = str(params.get("mode", "delta"))
+            if mode not in ("delta", "scale", "set"):
+                raise ValueError(f"未知能力调整模式: {mode!r}")
+            raw_val = params.get("value")
+            if raw_val is None or isinstance(raw_val, bool):
+                raise ValueError("请输入有效的调整数值")
+            num_val = float(raw_val) if mode == "scale" else int(str(raw_val).strip(), 0) if isinstance(raw_val, str) else int(raw_val)
+            include_extra = bool(params.get("include_extra", False))
+            stat_list = STAT_FIELDS if include_extra else STAT_FIELDS[:9]
+        elif op_type == "move":
+            move_field = str(params.get("field", "移動"))
+            if move_field not in ("移動", "移動#2", "移動#3", "total"):
+                raise ValueError(f"未知移动力目标字段: {move_field!r}")
+            mode = str(params.get("mode", "delta"))
+            if mode not in ("delta", "set", "min"):
+                raise ValueError(f"未知移动力调整模式: {mode!r}")
+            raw_val = params.get("value")
+            if raw_val is None or isinstance(raw_val, bool):
+                raise ValueError("请输入有效的移动力数值")
+            num_val = int(str(raw_val).strip(), 0) if isinstance(raw_val, str) else int(raw_val)
+        elif op_type == "sex":
+            raw_val = params.get("value", 0)
+            sex_val = int(str(raw_val).strip(), 0) if isinstance(raw_val, str) else int(raw_val)
+            if sex_val not in SEX_LABELS:
+                raise ValueError(f"性别限制值非法: {sex_val!r}")
+        elif op_type == "weapon":
+            mode = str(params.get("mode", "unlock"))
+            if mode not in ("unlock", "set", "clear_cc"):
+                raise ValueError(f"未知武器资质调整模式: {mode!r}")
+            target_wp = str(params.get("target", "phys"))
+            if mode == "clear_cc":
+                wp_fields: list[str] = []
+            elif target_wp == "phys":
+                wp_fields = ["剣", "槍", "斧", "弓", "格闘"]
+            elif target_wp == "magic":
+                wp_fields = ["黒魔", "白魔"]
+            elif target_wp == "all":
+                wp_fields = ["剣", "槍", "斧", "弓", "格闘", "黒魔", "白魔"]
+            elif target_wp in valid_weapon_jps:
+                wp_fields = [target_wp]
+            else:
+                raise ValueError(f"未知武器/资质目标: {target_wp!r}")
+            if mode == "set":
+                raw_val = params.get("value", 0)
+                wp_set_val = int(str(raw_val).strip(), 0) if isinstance(raw_val, str) else int(raw_val)
+        elif op_type == "skill":
+            sk_field = str(params.get("field", ""))
+            if sk_field not in valid_skill_fields:
+                raise ValueError(f"未知技能数组字段: {sk_field!r}")
+            mode = str(params.get("mode", "add"))
+            if mode not in ("add", "remove", "replace"):
+                raise ValueError(f"未知技能批量操作模式: {mode!r}")
+            sid = str(params.get("sid", "") or "").strip()
+            old_sid = str(params.get("old_sid", "") or "").strip()
+            if not sid:
+                raise ValueError("请选择目标技能 SID")
+            if mode == "replace" and not old_sid:
+                raise ValueError("替换技能时必须选择原技能 SID")
+        elif op_type == "cc_cond":
+            mode = str(params.get("mode", "clear_both"))
+            if mode not in ("clear_req", "clear_hid", "clear_both", "remove_token"):
+                raise ValueError(f"未知转职条件操作模式: {mode!r}")
+            cond_token = str(params.get("token", "") or "").strip()
+            if mode == "remove_token" and not cond_token:
+                raise ValueError("移除指定条件时必须选择一个条件标记")
+        elif op_type == "cc_item":
+            mode = str(params.get("mode", "clear"))
+            if mode not in ("clear", "set"):
+                raise ValueError(f"未知转职道具操作模式: {mode!r}")
+            cc_iid = str(params.get("iid", "") or "").strip()
+            if mode == "set" and not cc_iid:
+                raise ValueError("统一设置转职道具时必须选择一个道具 IID")
+        elif op_type == "cc_banned":
+            mode = str(params.get("mode", "clear"))
+            if mode not in ("clear", "remove_pid"):
+                raise ValueError(f"未知禁止角色操作模式: {mode!r}")
+            ban_pid = str(params.get("pid", "") or "").strip()
+            if mode == "remove_pid" and not ban_pid:
+                raise ValueError("移除指定禁止角色时必须选择一个角色 PID")
+        else:
+            raise ValueError(f"未知批量操作类型: {op_type!r}")
+
+        staged: list[tuple[str, gb.Row, dict[str, Any]]] = []
+        sample_diffs: list[str] = []
+        changed_fields = 0
+
+        for jid, row in targets:
+            changes: dict[str, Any] = {}
+            if op_type == "stat_group":
+                for jp, _zh in stat_list:
+                    uname = f"{jp}{suf}"
+                    cur_v = int(row.values.get(uname, 0))
+                    if mode == "delta":
+                        nv = _apply_scalar(uname, cur_v + int(num_val))
+                    elif mode == "scale":
+                        nv = _apply_scalar(uname, int(round(cur_v * float(num_val))))
+                    else:
+                        nv = _apply_scalar(uname, int(num_val))
+                    if nv != cur_v:
+                        changes[uname] = nv
+            elif op_type == "move":
+                if move_field == "total":
+                    base_m = int(row.values.get("移動", 0))
+                    cur_b = int(row.values.get("移動#2", 0))
+                    cur_total = base_m + cur_b
+                    if mode == "delta":
+                        want_b = cur_b + int(num_val)
+                    elif mode == "set":
+                        want_b = int(num_val) - base_m
+                    else:
+                        want_b = (int(num_val) - base_m) if cur_total < int(num_val) else cur_b
+                    nv = _apply_scalar("移動#2", want_b)
+                    if nv != cur_b:
+                        changes["移動#2"] = nv
+                else:
+                    cur_v = int(row.values.get(move_field, 0))
+                    if mode == "delta":
+                        raw_nv = cur_v + int(num_val)
+                    elif mode == "set":
+                        raw_nv = int(num_val)
+                    else:
+                        raw_nv = max(cur_v, int(num_val))
+                    nv = _apply_scalar(move_field, raw_nv)
+                    if nv != cur_v:
+                        changes[move_field] = nv
+            elif op_type == "sex":
+                cur_v = int(row.values.get("性別", 0))
+                if sex_val != cur_v:
+                    changes["性別"] = sex_val
+            elif op_type == "weapon":
+                if mode == "clear_cc":
+                    for _i, jp, _zh, _c in WEAPON_APTITUDE_FIELDS:
+                        k2 = f"{jp}#2"
+                        if int(row.values.get(k2, 0)) != 0:
+                            changes[k2] = 0
+                    for sf in SHARED_CHOICE_FIELDS:
+                        if int(row.values.get(sf, SHARED_CHOICE_NONE)) != SHARED_CHOICE_NONE:
+                            changes[sf] = SHARED_CHOICE_NONE
+                elif mode == "unlock":
+                    for jp in wp_fields:
+                        if int(row.values.get(jp, -1)) < 0:
+                            changes[jp] = 0
+                else:
+                    for jp in wp_fields:
+                        nv = _apply_scalar(jp, wp_set_val, bounds_override=WEAPON_BONUS_BOUNDS)
+                        if int(row.values.get(jp, -1)) != nv:
+                            changes[jp] = nv
+            elif op_type == "skill":
+                cur_list = list(row.values.get(sk_field, []) or [])
+                if mode == "add":
+                    if sid not in cur_list:
+                        changes[sk_field] = cur_list + [sid]
+                elif mode == "remove":
+                    nxt = [x for x in cur_list if x != sid]
+                    if nxt != cur_list:
+                        changes[sk_field] = nxt
+                else:
+                    if old_sid != sid and old_sid in cur_list:
+                        already_has_new = sid in cur_list
+                        nxt: list[str] = []
+                        inserted_new = False
+                        for x in cur_list:
+                            if x == old_sid:
+                                if not already_has_new and not inserted_new:
+                                    nxt.append(sid)
+                                    inserted_new = True
+                            else:
+                                nxt.append(x)
+                        if nxt != cur_list:
+                            changes[sk_field] = nxt
+            elif op_type == "cc_cond":
+                if mode in ("clear_req", "clear_both") and (row.values.get("CC必要条件") or []):
+                    changes["CC必要条件"] = []
+                if mode in ("clear_hid", "clear_both") and (row.values.get("CC秘匿条件") or []):
+                    changes["CC秘匿条件"] = []
+                if mode == "remove_token":
+                    for cf in ("CC必要条件", "CC秘匿条件"):
+                        cur_grps = [list(g) for g in (row.values.get(cf) or [])]
+                        nxt_grps = [[t for t in g if t != cond_token] for g in cur_grps]
+                        nxt_grps = [g for g in nxt_grps if g]
+                        if nxt_grps != cur_grps:
+                            changes[cf] = nxt_grps
+            elif op_type == "cc_item":
+                cur_v = str(row.values.get("CC必要アイテム", "") or "")
+                want_v = "" if mode == "clear" else cc_iid
+                if want_v != cur_v:
+                    changes["CC必要アイテム"] = want_v
+            elif op_type == "cc_banned":
+                cur_list = list(row.values.get("CC禁止キャラ", []) or [])
+                if mode == "clear":
+                    if cur_list:
+                        changes["CC禁止キャラ"] = []
+                else:
+                    nxt = [p for p in cur_list if p != ban_pid]
+                    if nxt != cur_list:
+                        changes["CC禁止キャラ"] = nxt
+
+            if not changes:
+                continue
+            # Validate coerced values atomically before applying anything
+            _r, coerced = self._coerce_field_changes(jid, changes)
+            staged.append((jid, row, coerced))
+            changed_fields += len(coerced)
+            if len(sample_diffs) < 20:
+                items_str = ", ".join(
+                    f"{FIELD_LABELS_ZH.get(k, k)} {row.values.get(k)!r}→{v!r}"
+                    for k, v in list(coerced.items())[:3]
+                )
+                more = f" 等{len(coerced)}项" if len(coerced) > 3 else ""
+                sample_diffs.append(f"{self.job_name(jid)} ({jid}): {items_str}{more}")
+
+        if not dry_run and staged:
+            for _jid, row, coerced in staged:
+                for uname, val in coerced.items():
+                    row.values[uname] = copy.deepcopy(val)
+            self._prune_orphan_created_labels()
+            self._edit_seq += 1
+            self._recompute_dirty_flags()
+
+        return {
+            "target_count": len(targets),
+            "changed_jobs": len(staged),
+            "changed_fields": changed_fields,
+            "clamped_count": clamped_count,
+            "changed_jids": [jid for jid, _r, _c in staged],
+            "sample_diffs": sample_diffs,
+        }
+
     def _revert_job_labels(
         self,
         jid: str,
@@ -1362,6 +2108,26 @@ class JobConfigSession:
                 self._edited_msg_labels.pop(lbl, None)
         return changed
 
+    def _ensure_support_group_for_restore(self, target_sup: str, source_bf: gb.BinFile, source_label: str) -> bool:
+        """Ensure `target_sup` exists in `cur_job`'s 支援効果 table before restoring a job's binding.
+
+        If the group was deleted in this session but exists in `source_bf`, restore it automatically
+        and reindex groups so undo/restore never leaves a dangling `支援効果` reference.
+        """
+        if not target_sup:
+            return False
+        if self._find_support_group(self.cur_job, target_sup) is not None:
+            return False
+        src_g = self._find_support_group(source_bf, target_sup)
+        st = self.support_table()
+        if src_g is not None and st is not None:
+            st.groups.append(copy.deepcopy(src_g))
+            self._reindex_support_groups(st)
+            return True
+        raise ValueError(
+            f"无法恢复支援效果引用「{target_sup}」：当前 支援効果 表与{source_label}中均不存在该分组。"
+        )
+
     def undo_job(self, jid: str, *, revert_shared_text: bool = False) -> bool:
         """Revert `jid` back to the active Mod baseline without clobbering other jobs' MSBT edits."""
         row = self.find_job_row(jid)
@@ -1371,6 +2137,9 @@ class JobConfigSession:
         changed = False
         old_cur_labels = {str(row.values.get(f, "") or "") for f in ("名前", "ヘルプ")}
         if self._row_changed_fields(base_r, row):
+            base_sup = str(base_r.values.get("支援効果", "") or "")
+            if self._ensure_support_group_for_restore(base_sup, self.base_job, "底稿"):
+                changed = True
             row.values = copy.deepcopy(base_r.values)
             changed = True
         for lbl in old_cur_labels:
@@ -1394,6 +2163,9 @@ class JobConfigSession:
         changed = False
         old_cur_labels = {str(row.values.get(f, "") or "") for f in ("名前", "ヘルプ")}
         if self._row_changed_fields(van_r, row):
+            van_sup = str(van_r.values.get("支援効果", "") or "")
+            if self._ensure_support_group_for_restore(van_sup, self.van_job, "原版"):
+                changed = True
             row.values = copy.deepcopy(van_r.values)
             changed = True
         for lbl in old_cur_labels:
@@ -1415,6 +2187,8 @@ class JobConfigSession:
             return False
         if _norm_val(row.values.get(uname)) == _norm_val(van_r.values.get(uname)):
             return False
+        if uname == "支援効果":
+            self._ensure_support_group_for_restore(str(van_r.values.get("支援効果", "") or ""), self.van_job, "原版")
         row.values[uname] = copy.deepcopy(van_r.values[uname])
         self._prune_orphan_created_labels()
         self._edit_seq += 1
@@ -1970,7 +2744,40 @@ class JobConfigSession:
         rt = cand_bf.table("乗り物")
         valid_rids = {r.key for r in rt.rows if r.key} if rt is not None else set()
         st = cand_bf.table("支援効果")
-        valid_supports = {g.name for g in st.groups if g.name} if st is not None else set()
+        valid_supports: set[str] = set()
+        if st is not None:
+            lo16, hi16 = SCALAR_TYPE_BOUNDS["s16"]
+            seen_sup_idxs: set[int] = set()
+            for gi, g in enumerate(st.groups):
+                if not g.name:
+                    errors.append("支援効果 表包含空名称分组")
+                    continue
+                if g.name in valid_supports:
+                    errors.append(f"支援効果 表包含重复分组名称: {g.name!r}")
+                valid_supports.add(g.name)
+                if g.idx != gi or g.idx in seen_sup_idxs:
+                    errors.append(f"支援効果 分组「{g.name}」索引异常（idx={g.idx}，预期={gi}）")
+                seen_sup_idxs.add(g.idx)
+                if g.name == SUPPORT_EMPTY_GROUP:
+                    if len(g.rows) != 0:
+                        errors.append(f"支援効果 空占位分组「{g.name}」应为 0 行，实际为 {len(g.rows)} 行")
+                elif len(g.rows) != len(SUPPORT_STAGE_LABELS):
+                    errors.append(
+                        f"支援効果 分组「{g.name}」应固定为 {len(SUPPORT_STAGE_LABELS)} 个阶段行，实际为 {len(g.rows)} 行"
+                    )
+                for ri, sr in enumerate(g.rows):
+                    for sk, szh in SUPPORT_STAT_FIELDS:
+                        sv = sr.values.get(sk, 0)
+                        if isinstance(sv, bool) or not isinstance(sv, int) or sv < lo16 or sv > hi16:
+                            errors.append(f"支援効果.{g.name}[Lv{ri}].{szh} 超出 s16 范围: {sv!r}")
+        before_st = before_bf.table("支援効果") if before_bf is not None else None
+        prior_supports: frozenset[str] = (
+            frozenset(g.name for g in before_st.groups if g.name) if before_st is not None else frozenset()
+        )
+        before_rt = before_bf.table("乗り物") if before_bf is not None else None
+        prior_rids: frozenset[str] = (
+            frozenset(r.key for r in before_rt.rows if r.key) if before_rt is not None else frozenset()
+        )
         eff_msgs = target_msg_texts if target_msg_texts is not None else self._cur_msg_texts()
         # Use the independent dependency baseline captured at load/save time (immune to UI cache warmup order)
         prior_sids: frozenset[str] = self._baseline_skill_ids
@@ -2015,11 +2822,11 @@ class JobConfigSession:
                 elif val and val not in valid_jids:
                     errors.append(f"{r.key}.{rf}: 引用目标兵种不存在 {val!r}")
             rid = str(r.values.get("乗り物", "") or "")
-            if rid and valid_rids and rid not in valid_rids:
-                _report_ref_issue(r.key, "乗り物", rid, "坐骑 RID")
+            if rid and rid not in valid_rids:
+                _report_ref_issue(r.key, "乗り物", rid, "坐骑 RID", prior_valid_set=prior_rids)
             sup = str(r.values.get("支援効果", "") or "")
-            if sup and valid_supports and sup not in valid_supports:
-                _report_ref_issue(r.key, "支援効果", sup, "支援效果分组")
+            if sup and sup not in valid_supports:
+                _report_ref_issue(r.key, "支援効果", sup, "支援效果分组", prior_valid_set=prior_supports)
             for iid_field in ("CC必要アイテム", "CC表示武器"):
                 iid = str(r.values.get(iid_field, "") or "")
                 if iid and valid_iids and iid not in valid_iids:
@@ -2275,19 +3082,54 @@ class JobConfigSession:
         self,
         base_0: gb.BinFile,
         last_cur: gb.BinFile,
-        owned_fields: set[tuple[str, str, str]],
+        owned_fields: set[tuple[str, Any, str]],
     ) -> gb.BinFile:
-        """Construct the 3-way merge baseline containing ONLY field edits actually owned by this session."""
+        """Construct the 3-way merge baseline containing ONLY field/group edits actually owned by this session."""
         out = copy.deepcopy(base_0)
         if not owned_fields:
             return out
-        by_table: dict[str, dict[str, set[str]]] = {}
+        by_table: dict[str, dict[Any, set[str]]] = {}
         for tname, rkey, fname in owned_fields:
             by_table.setdefault(tname, {}).setdefault(rkey, set()).add(fname)
         for tname, row_fields in by_table.items():
             t_out = out.table(tname)
             t_cur = last_cur.table(tname)
             if t_out is None or t_cur is None:
+                continue
+            if t_out.kind == 2:
+                # 1. Remove any baseline groups whose deletion was owned & exported by this session
+                deleted_groups = {
+                    rkey[1]
+                    for rkey, fns in row_fields.items()
+                    if isinstance(rkey, tuple) and len(rkey) == 2 and rkey[0] == "group_del" and "__group__" in fns
+                }
+                if deleted_groups:
+                    t_out.groups = [g for g in t_out.groups if g.name not in deleted_groups]
+                out_gmap = {g.name: g for g in t_out.groups if g.name}
+                cur_gmap = {g.name: g for g in t_cur.groups if g.name}
+                # 2. Restore any session-owned added groups into the merge baseline
+                for rkey, fns in row_fields.items():
+                    if isinstance(rkey, tuple) and len(rkey) == 2 and rkey[0] == "group_add" and "__group__" in fns:
+                        gname = rkey[1]
+                        if gname not in out_gmap and gname in cur_gmap:
+                            copied = copy.deepcopy(cur_gmap[gname])
+                            t_out.groups.append(copied)
+                            out_gmap[gname] = copied
+                # 3. Restore per-row cell edits on owned groups using structured (kind, gname, row_idx) keys
+                for rkey, fns in row_fields.items():
+                    if not (isinstance(rkey, tuple) and len(rkey) == 3 and rkey[0] == "group_cell"):
+                        continue
+                    _tag, gname, ri = rkey
+                    g_out = out_gmap.get(gname)
+                    g_cur = cur_gmap.get(gname)
+                    if g_out is None or g_cur is None:
+                        continue
+                    if ri >= len(g_out.rows) or ri >= len(g_cur.rows):
+                        continue
+                    for fn in fns:
+                        if fn in g_cur.rows[ri].values:
+                            g_out.rows[ri].values[fn] = copy.deepcopy(g_cur.rows[ri].values[fn])
+                self._reindex_support_groups(t_out)
                 continue
             cur_map = {r.key: r for r in t_cur.rows if r.key}
             for r_out in t_out.rows:
@@ -2303,13 +3145,13 @@ class JobConfigSession:
 
     def _update_owned_bin_fields(
         self,
-        owned_fields: set[tuple[str, str, str]],
+        owned_fields: set[tuple[str, Any, str]],
         prev_bf: gb.BinFile,
         cur_bf: gb.BinFile,
         final_bf: gb.BinFile,
         initial_disk_bf: gb.BinFile,
-    ) -> set[tuple[str, str, str]]:
-        """Update session-owned Job.bin fields: only fields whose merged output differs from initial disk are owned."""
+    ) -> set[tuple[str, Any, str]]:
+        """Update session-owned Job.bin fields/groups: only items whose merged output differs from initial disk are owned."""
         next_owned = set(owned_fields)
         for t_prev in prev_bf.tables:
             tname = t_prev.name
@@ -2317,6 +3159,69 @@ class JobConfigSession:
             t_fin = final_bf.table(tname)
             t_ini = initial_disk_bf.table(tname)
             if t_cur is None or t_fin is None or t_ini is None:
+                continue
+            if t_prev.kind == 2:
+                prev_gmap = {g.name: g for g in t_prev.groups if g.name}
+                cur_gmap = {g.name: g for g in t_cur.groups if g.name}
+                fin_gmap = {g.name: g for g in t_fin.groups if g.name}
+                ini_gmap = {g.name: g for g in t_ini.groups if g.name}
+
+                def _discard_group_cells(target_gname: str) -> None:
+                    nonlocal next_owned
+                    next_owned = {
+                        item for item in next_owned
+                        if not (
+                            item[0] == tname
+                            and isinstance(item[1], tuple)
+                            and len(item[1]) == 3
+                            and item[1][0] == "group_cell"
+                            and item[1][1] == target_gname
+                        )
+                    }
+
+                for gname in set(prev_gmap) | set(cur_gmap):
+                    gp = prev_gmap.get(gname)
+                    gc = cur_gmap.get(gname)
+                    gf = fin_gmap.get(gname)
+                    gi = ini_gmap.get(gname)
+                    add_key = (tname, ("group_add", gname), "__group__")
+                    del_key = (tname, ("group_del", gname), "__group__")
+                    if gp is None and gc is not None:
+                        next_owned.discard(del_key)
+                        if gf is not None and gi is None:
+                            next_owned.add(add_key)
+                        else:
+                            next_owned.discard(add_key)
+                            _discard_group_cells(gname)
+                            if gf is not None and gi is not None:
+                                n_rows = min(len(gf.rows), len(gi.rows))
+                                for ri in range(n_rows):
+                                    rf, ri_row = gf.rows[ri], gi.rows[ri]
+                                    for fn in set(rf.values) | set(ri_row.values):
+                                        if _norm_val(rf.values.get(fn)) != _norm_val(ri_row.values.get(fn)):
+                                            next_owned.add((tname, ("group_cell", gname, ri), fn))
+                        continue
+                    if gp is not None and gc is None:
+                        next_owned.discard(add_key)
+                        _discard_group_cells(gname)
+                        if gf is None and gi is not None:
+                            next_owned.add(del_key)
+                        else:
+                            next_owned.discard(del_key)
+                        continue
+                    if gp is None or gc is None or gf is None or gi is None:
+                        continue
+                    n_rows = min(len(gp.rows), len(gc.rows), len(gf.rows), len(gi.rows))
+                    for ri in range(n_rows):
+                        rp, rc, rf, ri_row = gp.rows[ri], gc.rows[ri], gf.rows[ri], gi.rows[ri]
+                        for fn in set(rp.values) | set(rc.values):
+                            if _norm_val(rp.values.get(fn)) == _norm_val(rc.values.get(fn)):
+                                continue
+                            key = (tname, ("group_cell", gname, ri), fn)
+                            if _norm_val(rf.values.get(fn)) != _norm_val(ri_row.values.get(fn)):
+                                next_owned.add(key)
+                            else:
+                                next_owned.discard(key)
                 continue
             prev_map = {r.key: r for r in t_prev.rows if r.key}
             cur_map = {r.key: r for r in t_cur.rows if r.key}

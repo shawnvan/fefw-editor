@@ -190,6 +190,833 @@ class _ConditionGroupDialog(tk.Toplevel):
         self.destroy()
 
 
+class _MultiJobPickerDialog(tk.Toplevel):
+    """Searchable multi-select checklist dialog for selecting arbitrary JID_* targets."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        session: jc.JobConfigSession,
+        palette: dict[str, str],
+        *,
+        initial_jids: list[str] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("自定义多选兵种")
+        self.geometry("680x500")
+        self.minsize(560, 400)
+        self.configure(bg=palette["bg"])
+        self.transient(parent)
+        self.grab_set()
+        self.result: list[str] | None = None
+        self._session = session
+        self._statuses = [st for st in session.all_job_statuses() if st.category != "placeholder"]
+        self._checked: set[str] = set(initial_jids or ())
+
+        top = ttk.Frame(self, style="Card.TFrame", padding=(12, 10))
+        top.pack(fill="x")
+        r1 = ttk.Frame(top, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 6))
+        ttk.Label(r1, text="搜索兵种名称 / JID:", style="Card.TLabel").pack(side="left")
+        self._q = tk.StringVar()
+        self._q.trace_add("write", lambda *_a: self._refresh())
+        ent = ttk.Entry(r1, textvariable=self._q)
+        ent.pack(side="left", fill="x", expand=True, padx=(8, 8))
+        ent.focus_set()
+        self._count_lbl = ttk.Label(r1, text="", style="Muted.TLabel")
+        self._count_lbl.pack(side="right")
+
+        r2 = ttk.Frame(top, style="Card.TFrame")
+        r2.pack(fill="x")
+        self._inc_dm = tk.BooleanVar(value=False)
+        self._inc_en = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r2, text="显示下马形态", variable=self._inc_dm, command=self._refresh).pack(side="left")
+        ttk.Checkbutton(r2, text="显示敌方/魔兽", variable=self._inc_en, command=self._refresh).pack(side="left", padx=(8, 12))
+        ttk.Button(r2, text="全选当前列表", style="Small.TButton", command=self._select_all_visible).pack(side="left", padx=(0, 4))
+        ttk.Button(r2, text="清空勾选", style="Small.TButton", command=self._clear_all).pack(side="left")
+
+        wrap = ScrolledTreeview(self, columns=("rank", "cat", "jid"), show="tree headings", selectmode="browse")
+        wrap.pack(fill="both", expand=True, padx=12, pady=(4, 6))
+        self.tree = wrap.tree
+        self.tree.heading("#0", text="选择 / 兵种名称", anchor="w")
+        self.tree.heading("rank", text="阶位", anchor="w")
+        self.tree.heading("cat", text="分类", anchor="w")
+        self.tree.heading("jid", text="JID", anchor="w")
+        self.tree.column("#0", width=220, minwidth=140)
+        self.tree.column("rank", width=80, stretch=False)
+        self.tree.column("cat", width=80, stretch=False)
+        self.tree.column("jid", width=210, minwidth=130)
+        self.tree.bind("<ButtonRelease-1>", self._toggle_selected)
+        self.tree.bind("<space>", self._toggle_selected)
+
+        btns = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
+        btns.pack(fill="x")
+        ttk.Label(btns, text="提示：点击任意行即可勾选 / 取消勾选", style="Muted.TLabel").pack(side="left")
+        ttk.Button(btns, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="确定", style="Accent.TButton", command=self._confirm).pack(side="right")
+
+        self._refresh()
+
+    def _refresh(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        q = self._q.get().strip().lower()
+        inc_dm = self._inc_dm.get()
+        inc_en = self._inc_en.get()
+        cat_zh = {"playable": "可用", "dismount": "下马", "enemy": "敌方"}
+        for st in self._statuses:
+            if st.category == "dismount" and not inc_dm and st.jid not in self._checked:
+                continue
+            if st.category == "enemy" and not inc_en and st.jid not in self._checked:
+                continue
+            if q and q not in f"{st.zh_name} {st.jid}".lower():
+                continue
+            mark = "[✓]" if st.jid in self._checked else "[ ]"
+            self.tree.insert(
+                "",
+                "end",
+                iid=st.jid,
+                text=f"{mark} {st.zh_name}",
+                values=(jc.RANK_LABELS.get(st.rank, str(st.rank)), cat_zh.get(st.category, st.category), st.jid),
+            )
+        self._count_lbl.configure(text=f"已选 {len(self._checked)} 个兵种")
+
+    def _toggle_selected(self, _e=None) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        jid = sel[0]
+        if jid in self._checked:
+            self._checked.remove(jid)
+        else:
+            self._checked.add(jid)
+        st = next((s for s in self._statuses if s.jid == jid), None)
+        if st is not None:
+            mark = "[✓]" if jid in self._checked else "[ ]"
+            self.tree.item(jid, text=f"{mark} {st.zh_name}")
+        self._count_lbl.configure(text=f"已选 {len(self._checked)} 个兵种")
+
+    def _select_all_visible(self) -> None:
+        for jid in self.tree.get_children():
+            self._checked.add(jid)
+        self._refresh()
+
+    def _clear_all(self) -> None:
+        self._checked.clear()
+        self._refresh()
+
+    def _confirm(self) -> None:
+        order = [st.jid for st in self._statuses]
+        self.result = [jid for jid in order if jid in self._checked]
+        self.destroy()
+
+
+class _BatchEditJobsDialog(tk.Toplevel):
+    """Modal batch editor for Job.bin supporting scopes, presets, dry-run preview, and atomic apply."""
+
+    _SCOPE_OPTIONS: tuple[tuple[str, str], ...] = (
+        ("playable", "全部正常可用兵种"),
+        ("filtered", "当前左侧筛选结果"),
+        ("current", "当前选中兵种"),
+        ("all", "全部兵种（不含占位）"),
+        ("custom", "自定义多选兵种"),
+    )
+
+    _OP_OPTIONS: tuple[tuple[str, str], ...] = (
+        ("stat_group", "能力与成长（基础/补正/上限/成长率等）"),
+        ("move", "移动力（总移动 / 移動#2 / 移動 / 上限）"),
+        ("sex", "性别限制 (性別)"),
+        ("weapon", "武器与魔法资质"),
+        ("skill", "技能与战技"),
+        ("cc_cond", "转职条件 (CC必要/秘匿条件)"),
+        ("cc_item", "转职道具 (CC必要アイテム)"),
+        ("cc_banned", "禁止转职角色 (CC禁止キャラ)"),
+    )
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        session: jc.JobConfigSession,
+        palette: dict[str, str],
+        *,
+        current_jid: str | None = None,
+        filtered_jids: list[str] | None = None,
+        initial_op: str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("兵种批量修改")
+        self.geometry("760x660")
+        self.minsize(660, 560)
+        self.configure(bg=palette["bg"])
+        self.transient(parent)
+        self.grab_set()
+        self.p = palette
+        self.session = session
+        self._current_jid = current_jid
+        self._filtered_jids = list(filtered_jids or ())
+        self._custom_jids: list[str] = [current_jid] if current_jid else []
+        self.result: dict[str, Any] | None = None
+
+        self._scope_label_to_key = {lbl: k for k, lbl in self._SCOPE_OPTIONS}
+        self._scope_key_to_label = dict(self._SCOPE_OPTIONS)
+        self._op_label_to_key = {lbl: k for k, lbl in self._OP_OPTIONS}
+        self._op_key_to_label = dict(self._OP_OPTIONS)
+        self._preset_by_label = {pr["label"]: pr for pr in jc.BATCH_PRESETS}
+        self._cond_disp_to_tok: dict[str, str] = {}
+
+        # Main scrollable body + fixed footer buttons
+        self._scroll = ScrollablePanel(self, style="Card.TFrame", padding=12, palette=palette)
+        self._scroll.pack(fill="both", expand=True)
+        body = self._scroll.body
+
+        # Section 1: Scope
+        c_scope = SectionCard(body, title="1. 作用范围")
+        c_scope.pack(fill="x", pady=(0, 8))
+        sb = c_scope.content
+        sr1 = ttk.Frame(sb, style="Card.TFrame")
+        sr1.pack(fill="x", pady=(0, 4))
+        ttk.Label(sr1, text="目标范围:", style="Muted.TLabel").pack(side="left")
+        self._scope_var = tk.StringVar(value=self._scope_key_to_label["playable"])
+        self.scope_cb = ttk.Combobox(
+            sr1, textvariable=self._scope_var, state="readonly", width=24,
+            values=[lbl for _k, lbl in self._SCOPE_OPTIONS],
+        )
+        self.scope_cb.pack(side="left", padx=(6, 8))
+        self.scope_cb.bind("<<ComboboxSelected>>", self._on_scope_changed)
+        self._custom_btn = ttk.Button(
+            sr1, text="勾选兵种…", style="Small.TButton", command=self._pick_custom_jobs, state="disabled"
+        )
+        self._custom_btn.pack(side="left")
+
+        sr2 = ttk.Frame(sb, style="Card.TFrame")
+        sr2.pack(fill="x", pady=(0, 4))
+        self._inc_dismount_var = tk.BooleanVar(value=False)
+        self._inc_enemy_var = tk.BooleanVar(value=False)
+        self._clamp_var = tk.BooleanVar(value=True)
+        self._chk_dm = ttk.Checkbutton(
+            sr2, text="包含下马形态", variable=self._inc_dismount_var, command=self._update_scope_summary
+        )
+        self._chk_dm.pack(side="left")
+        self._chk_en = ttk.Checkbutton(
+            sr2, text="包含敌方/魔兽专用兵种", variable=self._inc_enemy_var, command=self._update_scope_summary
+        )
+        self._chk_en.pack(side="left", padx=(10, 10))
+        ttk.Checkbutton(sr2, text="数值越界时自动钳位至合法范围", variable=self._clamp_var).pack(side="left")
+
+        self._scope_summary_lbl = ttk.Label(sb, text="", style="Muted.TLabel", wraplength=660, justify="left")
+        self._scope_summary_lbl.pack(anchor="w")
+
+        # Section 2: Presets
+        c_pre = SectionCard(body, title="2. 常用预设方案（一键填入下方参数，可继续微调）")
+        c_pre.pack(fill="x", pady=(0, 8))
+        pr_row = c_pre.content
+        self._preset_var = tk.StringVar(value=jc.BATCH_PRESETS[0]["label"])
+        self.preset_cb = ttk.Combobox(
+            pr_row, textvariable=self._preset_var, state="readonly", width=34,
+            values=[pr["label"] for pr in jc.BATCH_PRESETS],
+        )
+        self.preset_cb.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(pr_row, text="填入预设并预览", style="Small.TButton", command=self._apply_selected_preset).pack(side="left")
+
+        # Section 3: Operation & dynamic parameter panel
+        c_op = SectionCard(body, title="3. 批量修改项目与参数")
+        c_op.pack(fill="x", pady=(0, 8))
+        ob = c_op.content
+        or1 = ttk.Frame(ob, style="Card.TFrame")
+        or1.pack(fill="x", pady=(0, 8))
+        ttk.Label(or1, text="修改分类:", style="Muted.TLabel").pack(side="left")
+        init_op_key = initial_op if initial_op in self._op_key_to_label else "stat_group"
+        self._op_var = tk.StringVar(value=self._op_key_to_label[init_op_key])
+        self.op_cb = ttk.Combobox(
+            or1, textvariable=self._op_var, state="readonly", width=34,
+            values=[lbl for _k, lbl in self._OP_OPTIONS],
+        )
+        self.op_cb.pack(side="left", padx=(6, 0))
+        self.op_cb.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_param_panel())
+
+        self._param_host = ttk.Frame(ob, style="Card.TFrame")
+        self._param_host.pack(fill="x")
+
+        # Parameter variables (persistent across rebuilds)
+        self._stat_grp_var = tk.StringVar(value=jc.STAT_GROUPS[2][1])  # Default: 能力上限
+        self._stat_mode_var = tk.StringVar(value="增加/减少 (+N)")
+        self._stat_val_var = tk.StringVar(value="20")
+        self._stat_extra_var = tk.BooleanVar(value=False)
+
+        self._move_field_options: list[tuple[str, str]] = [
+            ("total", "总移动力（通过调整 移動#2 达成，推荐）"),
+            ("移動#2", "移动补正 (移動#2，兵种额外移动加成)"),
+            ("移動", "基础移动力 (移動，原版多为 4)"),
+            ("移動#3", "移动力上限 (移動#3，原版为 99)"),
+        ]
+        self._move_field_var = tk.StringVar(value=self._move_field_options[0][1])
+        self._move_mode_var = tk.StringVar(value="增加/减少 (+N)")
+        self._move_val_var = tk.StringVar(value="1")
+
+        self._sex_val_var = tk.StringVar(value=f"0: {jc.SEX_LABELS[0]}")
+
+        self._wp_target_options: list[tuple[str, str]] = [
+            ("phys", "全部物理武器（剑/枪/斧/弓/格斗）"),
+            ("magic", "黑魔法与白魔法"),
+            ("all", "全部武器与魔法"),
+            *((jp, f"单项：{zh} ({jp})") for _i, jp, zh, _c in jc.WEAPON_APTITUDE_FIELDS),
+        ]
+        self._wp_target_var = tk.StringVar(value=self._wp_target_options[0][1])
+        self._wp_mode_var = tk.StringVar(value="开放使用（-1 改为 0）")
+        self._wp_val_var = tk.StringVar(value="0")
+
+        self._sk_field_options: list[tuple[str, str]] = [(sf, f"{zh} ({sf})") for sf, zh in jc.SKILL_ARRAY_FIELDS]
+        self._sk_field_var = tk.StringVar(value=self._sk_field_options[0][1])
+        self._sk_mode_var = tk.StringVar(value="添加技能")
+        self._sk_sid_var = tk.StringVar()
+        self._sk_old_sid_var = tk.StringVar()
+        self._sk_sid_raw: str = ""
+        self._sk_old_sid_raw: str = ""
+
+        self._cc_cond_mode_var = tk.StringVar(value="清空全部必要与隐藏条件")
+        self._cc_cond_tok_var = tk.StringVar()
+
+        self._cc_item_mode_var = tk.StringVar(value="取消转职道具需求（清空）")
+        self._cc_item_iid_var = tk.StringVar()
+        self._cc_item_iid_raw: str = ""
+
+        self._cc_ban_mode_var = tk.StringVar(value="清空禁止转职角色列表")
+        self._cc_ban_pid_var = tk.StringVar()
+        self._cc_ban_pid_raw: str = ""
+
+        # Section 4: Dry-run preview
+        c_prev = SectionCard(body, title="4. 变更预览（执行前先确认影响范围，不修改数据）")
+        c_prev.pack(fill="x")
+        pb = c_prev.content
+        pbar = ttk.Frame(pb, style="Card.TFrame")
+        pbar.pack(fill="x", pady=(0, 4))
+        ttk.Button(pbar, text="刷新变更预览", style="Small.TButton", command=self._refresh_preview).pack(side="left")
+        self._prev_summary_lbl = ttk.Label(pbar, text="点击「刷新变更预览」查看即将修改的兵种", style="Muted.TLabel")
+        self._prev_summary_lbl.pack(side="left", padx=(10, 0))
+        self.preview_text = tk.Text(pb, height=7, width=40, wrap="word", state="disabled")
+        self.preview_text.pack(fill="x")
+        style_text_widget(self.preview_text, palette, ("TkDefaultFont", 10))
+
+        # Footer action bar
+        foot = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
+        foot.pack(fill="x")
+        ttk.Button(foot, text="取消", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(foot, text="执行批量修改", style="Accent.TButton", command=self._execute).pack(side="right")
+
+        self._last_preview_sig: tuple[Any, ...] | None = None
+        for v in (
+            self._scope_var,
+            self._inc_dismount_var,
+            self._inc_enemy_var,
+            self._clamp_var,
+            self._op_var,
+            self._stat_grp_var,
+            self._stat_mode_var,
+            self._stat_val_var,
+            self._stat_extra_var,
+            self._move_field_var,
+            self._move_mode_var,
+            self._move_val_var,
+            self._sex_val_var,
+            self._wp_target_var,
+            self._wp_mode_var,
+            self._wp_val_var,
+            self._sk_field_var,
+            self._sk_mode_var,
+            self._sk_sid_var,
+            self._sk_old_sid_var,
+            self._cc_cond_mode_var,
+            self._cc_cond_tok_var,
+            self._cc_item_mode_var,
+            self._cc_item_iid_var,
+            self._cc_ban_mode_var,
+            self._cc_ban_pid_var,
+        ):
+            v.trace_add("write", self._invalidate_preview)
+
+        self._rebuild_param_panel()
+        self._update_scope_summary()
+
+    def _invalidate_preview(self, *_args: Any) -> None:
+        if self._last_preview_sig is not None:
+            self._last_preview_sig = None
+            self._prev_summary_lbl.configure(
+                text="⚠ 范围或参数已变化，请点击「刷新变更预览」（直接执行前会弹窗确认）"
+            )
+
+    def _current_scope_key(self) -> str:
+        return self._scope_label_to_key.get(self._scope_var.get(), "playable")
+
+    def _current_op_key(self) -> str:
+        return self._op_label_to_key.get(self._op_var.get(), "stat_group")
+
+    def _on_scope_changed(self, _e=None) -> None:
+        sk = self._current_scope_key()
+        if sk == "all":
+            self._inc_dismount_var.set(True)
+            self._inc_enemy_var.set(True)
+        elif sk == "playable":
+            self._inc_enemy_var.set(False)
+        self._custom_btn.configure(state="normal" if sk == "custom" else "disabled")
+        self._chk_dm.configure(state="disabled" if sk == "custom" else "normal")
+        self._chk_en.configure(state="normal" if sk in ("playable", "all") else "disabled")
+        self._update_scope_summary()
+
+    def _run_sub_dialog(self, dlg: tk.Toplevel) -> None:
+        """Wait for a modal sub-picker and restore grab/focus back to this batch dialog."""
+        self.wait_window(dlg)
+        try:
+            if self.winfo_exists():
+                self.grab_set()
+                self.lift()
+        except tk.TclError:
+            pass
+
+    def _pick_custom_jobs(self) -> None:
+        dlg = _MultiJobPickerDialog(self, self.session, self.p, initial_jids=self._custom_jids)
+        self._run_sub_dialog(dlg)
+        if dlg.result is not None:
+            self._custom_jids = dlg.result
+            self._invalidate_preview()
+            self._update_scope_summary()
+
+    def _resolve_targets(self) -> list[str]:
+        return self.session.resolve_batch_target_jids(
+            self._current_scope_key(),
+            current_jid=self._current_jid,
+            filtered_jids=self._filtered_jids,
+            custom_jids=self._custom_jids,
+            include_dismount=self._inc_dismount_var.get(),
+            include_enemy=self._inc_enemy_var.get(),
+        )
+
+    def _update_scope_summary(self) -> None:
+        jids = self._resolve_targets()
+        if not jids:
+            self._scope_summary_lbl.configure(text="当前范围未匹配到任何兵种（请调整范围或勾选兵种）。")
+            return
+        names = "、".join(self.session.job_name(j) for j in jids[:8])
+        more = f" 等共 {len(jids)} 个兵种" if len(jids) > 8 else f"（共 {len(jids)} 个兵种）"
+        self._scope_summary_lbl.configure(text=f"将作用于 {names}{more}")
+
+    def _apply_selected_preset(self) -> None:
+        pr = self._preset_by_label.get(self._preset_var.get())
+        if not pr:
+            return
+        op = pr["op_type"]
+        p = pr["params"]
+        self._op_var.set(self._op_key_to_label[op])
+        if op == "stat_group":
+            grp = next((g for g in jc.STAT_GROUPS if g[0] == p["group_suffix"]), jc.STAT_GROUPS[0])
+            self._stat_grp_var.set(grp[1])
+            m_map = {"delta": "增加/减少 (+N)", "scale": "倍率调整 (×倍率)", "set": "统一设值 (=N)"}
+            self._stat_mode_var.set(m_map[p["mode"]])
+            self._stat_val_var.set(str(p["value"]))
+            self._stat_extra_var.set(bool(p.get("include_extra", False)))
+        elif op == "move":
+            f_lbl = dict(self._move_field_options).get(p.get("field", "total"), self._move_field_options[0][1])
+            self._move_field_var.set(f_lbl)
+            mm_map = {"delta": "增加/减少 (+N)", "set": "统一设值 (=N)", "min": "最低保底 (不低于 N)"}
+            self._move_mode_var.set(mm_map.get(p["mode"], "增加/减少 (+N)"))
+            self._move_val_var.set(str(p["value"]))
+        elif op == "sex":
+            sv = int(p.get("value", 0))
+            self._sex_val_var.set(f"{sv}: {jc.SEX_LABELS.get(sv, '未知')}")
+        elif op == "weapon":
+            tgt_lbl = dict(self._wp_target_options).get(p.get("target", "phys"), self._wp_target_options[0][1])
+            self._wp_target_var.set(tgt_lbl)
+            wm_map = {"unlock": "开放使用（-1 改为 0）", "set": "统一设值 (-1~5)", "clear_cc": "清空转职资质要求"}
+            self._wp_mode_var.set(wm_map[p["mode"]])
+        elif op == "cc_cond":
+            cm_map = {
+                "clear_both": "清空全部必要与隐藏条件",
+                "clear_req": "仅清空必要条件 (CC必要条件)",
+                "clear_hid": "仅清空隐藏条件 (CC秘匿条件)",
+                "remove_token": "移除指定条件标记",
+            }
+            self._cc_cond_mode_var.set(cm_map[p["mode"]])
+        elif op == "cc_item":
+            self._cc_item_mode_var.set("取消转职道具需求（清空）" if p["mode"] == "clear" else "统一设为指定道具")
+        elif op == "cc_banned":
+            self._cc_ban_mode_var.set("清空禁止转职角色列表" if p["mode"] == "clear" else "移除指定禁止角色")
+        self._rebuild_param_panel()
+        self._refresh_preview()
+
+    def _rebuild_param_panel(self) -> None:
+        for ch in self._param_host.winfo_children():
+            ch.destroy()
+        op = self._current_op_key()
+        f = self._param_host
+
+        if op == "stat_group":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="目标能力组:", style="Muted.TLabel").pack(side="left")
+            ttk.Combobox(
+                r1, textvariable=self._stat_grp_var, state="readonly", width=22,
+                values=[g[1] for g in jc.STAT_GROUPS],
+            ).pack(side="left", padx=(6, 12))
+            ttk.Label(r1, text="方式:", style="Muted.TLabel").pack(side="left")
+            ttk.Combobox(
+                r1, textvariable=self._stat_mode_var, state="readonly", width=16,
+                values=("增加/减少 (+N)", "倍率调整 (×倍率)", "统一设值 (=N)"),
+            ).pack(side="left", padx=(6, 0))
+            r2 = ttk.Frame(f, style="Card.TFrame")
+            r2.pack(fill="x")
+            ttk.Label(r2, text="数值 / 倍率:", style="Muted.TLabel").pack(side="left")
+            ttk.Entry(r2, textvariable=self._stat_val_var, width=10).pack(side="left", padx=(6, 14))
+            ttk.Checkbutton(r2, text="包含视野与移动力（默认仅调整 9 项战斗属性）", variable=self._stat_extra_var).pack(side="left")
+
+        elif op == "move":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="目标字段:", style="Muted.TLabel").pack(side="left")
+            ttk.Combobox(
+                r1, textvariable=self._move_field_var, state="readonly", width=34,
+                values=[lbl for _k, lbl in self._move_field_options],
+            ).pack(side="left", padx=(6, 0))
+            r2 = ttk.Frame(f, style="Card.TFrame")
+            r2.pack(fill="x", pady=(0, 4))
+            ttk.Label(r2, text="调整方式:", style="Muted.TLabel").pack(side="left")
+            ttk.Combobox(
+                r2, textvariable=self._move_mode_var, state="readonly", width=18,
+                values=("增加/减少 (+N)", "统一设值 (=N)", "最低保底 (不低于 N)"),
+            ).pack(side="left", padx=(6, 12))
+            ttk.Label(r2, text="数值:", style="Muted.TLabel").pack(side="left")
+            ttk.Entry(r2, textvariable=self._move_val_var, width=10).pack(side="left", padx=(6, 0))
+            ttk.Label(
+                f,
+                text="说明：游戏面板总移动力 = 基础移动力(移動) + 移动补正(移動#2)；推荐优先调整「总移动力 / 移動#2」。",
+                style="Muted.TLabel",
+            ).pack(anchor="w")
+
+        elif op == "sex":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x")
+            ttk.Label(r1, text="统一设为性别限制:", style="Muted.TLabel").pack(side="left")
+            ttk.Combobox(
+                r1, textvariable=self._sex_val_var, state="readonly", width=18,
+                values=[f"{k}: {v}" for k, v in jc.SEX_LABELS.items()],
+            ).pack(side="left", padx=(6, 0))
+
+        elif op == "weapon":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="操作方式:", style="Muted.TLabel").pack(side="left")
+            cb_wm = ttk.Combobox(
+                r1, textvariable=self._wp_mode_var, state="readonly", width=22,
+                values=("开放使用（-1 改为 0）", "统一设值 (-1~5)", "清空转职资质要求"),
+            )
+            cb_wm.pack(side="left", padx=(6, 12))
+            cb_wm.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_param_panel())
+            if self._wp_mode_var.get() != "清空转职资质要求":
+                ttk.Label(r1, text="目标资质:", style="Muted.TLabel").pack(side="left")
+                ttk.Combobox(
+                    r1, textvariable=self._wp_target_var, state="readonly", width=24,
+                    values=[lbl for _k, lbl in self._wp_target_options],
+                ).pack(side="left", padx=(6, 0))
+            if self._wp_mode_var.get() == "统一设值 (-1~5)":
+                r2 = ttk.Frame(f, style="Card.TFrame")
+                r2.pack(fill="x")
+                ttk.Label(r2, text="设为数值 (-1=不可用, 0~5=可用及经验加成):", style="Muted.TLabel").pack(side="left")
+                ttk.Entry(r2, textvariable=self._wp_val_var, width=8).pack(side="left", padx=(6, 0))
+
+        elif op == "skill":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="技能分类:", style="Muted.TLabel").pack(side="left")
+            ttk.Combobox(
+                r1, textvariable=self._sk_field_var, state="readonly", width=22,
+                values=[lbl for _k, lbl in self._sk_field_options],
+            ).pack(side="left", padx=(6, 12))
+            ttk.Label(r1, text="操作:", style="Muted.TLabel").pack(side="left")
+            cb_sm = ttk.Combobox(
+                r1, textvariable=self._sk_mode_var, state="readonly", width=12,
+                values=("添加技能", "删除技能", "替换技能"),
+            )
+            cb_sm.pack(side="left", padx=(6, 0))
+            cb_sm.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_param_panel())
+
+            if self._sk_mode_var.get() == "替换技能":
+                r_old = ttk.Frame(f, style="Card.TFrame")
+                r_old.pack(fill="x", pady=(0, 4))
+                ttk.Label(r_old, text="原技能:", style="Muted.TLabel").pack(side="left")
+                ttk.Entry(r_old, textvariable=self._sk_old_sid_var, state="readonly").pack(
+                    side="left", fill="x", expand=True, padx=(6, 6)
+                )
+                ttk.Button(
+                    r_old, text="选择原技能…", style="Small.TButton",
+                    command=lambda: self._pick_skill_into(self._sk_old_sid_var),
+                ).pack(side="left")
+
+            r2 = ttk.Frame(f, style="Card.TFrame")
+            r2.pack(fill="x")
+            lbl_txt = "替换为技能:" if self._sk_mode_var.get() == "替换技能" else "目标技能:"
+            ttk.Label(r2, text=lbl_txt, style="Muted.TLabel").pack(side="left")
+            ttk.Entry(r2, textvariable=self._sk_sid_var, state="readonly").pack(
+                side="left", fill="x", expand=True, padx=(6, 6)
+            )
+            ttk.Button(
+                r2, text="选择技能…", style="Small.TButton",
+                command=lambda: self._pick_skill_into(self._sk_sid_var),
+            ).pack(side="left")
+
+        elif op == "cc_cond":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="操作:", style="Muted.TLabel").pack(side="left")
+            cb_cm = ttk.Combobox(
+                r1, textvariable=self._cc_cond_mode_var, state="readonly", width=26,
+                values=(
+                    "清空全部必要与隐藏条件",
+                    "仅清空必要条件 (CC必要条件)",
+                    "仅清空隐藏条件 (CC秘匿条件)",
+                    "移除指定条件标记",
+                ),
+            )
+            cb_cm.pack(side="left", padx=(6, 0))
+            cb_cm.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_param_panel())
+            if self._cc_cond_mode_var.get() == "移除指定条件标记":
+                r2 = ttk.Frame(f, style="Card.TFrame")
+                r2.pack(fill="x")
+                ttk.Label(r2, text="移除条件:", style="Muted.TLabel").pack(side="left")
+                opts = self.session.cc_condition_options("CC必要条件")
+                self._cond_disp_to_tok.clear()
+                vals: list[str] = []
+                for tok, zh, _cat in opts:
+                    disp = f"{zh} ({tok})" if zh and zh != tok else tok
+                    self._cond_disp_to_tok[disp] = tok
+                    vals.append(disp)
+                if vals and self._cc_cond_tok_var.get() not in self._cond_disp_to_tok:
+                    self._cc_cond_tok_var.set(vals[0])
+                ttk.Combobox(
+                    r2, textvariable=self._cc_cond_tok_var, state="readonly", values=vals
+                ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        elif op == "cc_item":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="操作:", style="Muted.TLabel").pack(side="left")
+            cb_im = ttk.Combobox(
+                r1, textvariable=self._cc_item_mode_var, state="readonly", width=24,
+                values=("取消转职道具需求（清空）", "统一设为指定道具"),
+            )
+            cb_im.pack(side="left", padx=(6, 0))
+            cb_im.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_param_panel())
+            if self._cc_item_mode_var.get() == "统一设为指定道具":
+                r2 = ttk.Frame(f, style="Card.TFrame")
+                r2.pack(fill="x")
+                ttk.Label(r2, text="目标道具:", style="Muted.TLabel").pack(side="left")
+                ttk.Entry(r2, textvariable=self._cc_item_iid_var, state="readonly").pack(
+                    side="left", fill="x", expand=True, padx=(6, 6)
+                )
+                ttk.Button(r2, text="选择道具…", style="Small.TButton", command=self._pick_item_for_batch).pack(side="left")
+
+        elif op == "cc_banned":
+            r1 = ttk.Frame(f, style="Card.TFrame")
+            r1.pack(fill="x", pady=(0, 4))
+            ttk.Label(r1, text="操作:", style="Muted.TLabel").pack(side="left")
+            cb_bm = ttk.Combobox(
+                r1, textvariable=self._cc_ban_mode_var, state="readonly", width=24,
+                values=("清空禁止转职角色列表", "移除指定禁止角色"),
+            )
+            cb_bm.pack(side="left", padx=(6, 0))
+            cb_bm.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_param_panel())
+            if self._cc_ban_mode_var.get() == "移除指定禁止角色":
+                r2 = ttk.Frame(f, style="Card.TFrame")
+                r2.pack(fill="x")
+                ttk.Label(r2, text="目标角色:", style="Muted.TLabel").pack(side="left")
+                ttk.Entry(r2, textvariable=self._cc_ban_pid_var, state="readonly").pack(
+                    side="left", fill="x", expand=True, padx=(6, 6)
+                )
+                ttk.Button(r2, text="选择角色…", style="Small.TButton", command=self._pick_person_for_batch).pack(side="left")
+
+    def _pick_skill_into(self, var: tk.StringVar) -> None:
+        is_old = var is self._sk_old_sid_var
+        cur_raw = self._sk_old_sid_raw if is_old else self._sk_sid_raw
+        init_sid = cur_raw or JobConfigEditorFrame._parse_ref_id(var.get()) or None
+        dlg = SkillPickerDialog(self, "选择技能", self.session.skill_picker_entries(), self.p, initial_value=init_sid)
+        self._run_sub_dialog(dlg)
+        if dlg.result is not None:
+            raw_id = str(dlg.result)
+            if is_old:
+                self._sk_old_sid_raw = raw_id
+            else:
+                self._sk_sid_raw = raw_id
+            var.set(f"{self.session.skill_name(raw_id)} ({raw_id})" if raw_id else "")
+
+    def _pick_item_for_batch(self) -> None:
+        init_iid = self._cc_item_iid_raw or JobConfigEditorFrame._parse_ref_id(self._cc_item_iid_var.get()) or None
+        dlg = ItemPickerDialog(self, "选择转职道具", self.session.item_picker_entries(), self.p, initial_value=init_iid)
+        self._run_sub_dialog(dlg)
+        if dlg.result is not None:
+            raw_id = str(dlg.result)
+            self._cc_item_iid_raw = raw_id
+            self._cc_item_iid_var.set(f"{self.session.item_name(raw_id)} ({raw_id})" if raw_id else "")
+
+    def _pick_person_for_batch(self) -> None:
+        dlg = _SimpleListPickerDialog(self, "选择要移除的禁止角色", self.session.person_picker_entries(), self.p)
+        self._run_sub_dialog(dlg)
+        if dlg.result is not None:
+            raw_id = str(dlg.result)
+            self._cc_ban_pid_raw = raw_id
+            self._cc_ban_pid_var.set(f"{self.session.person_name(raw_id)} ({raw_id})" if raw_id else "")
+
+    def _collect_op_and_params(self) -> tuple[str, dict[str, Any]]:
+        op = self._current_op_key()
+        if op == "stat_group":
+            grp = next((g for g in jc.STAT_GROUPS if g[1] == self._stat_grp_var.get()), jc.STAT_GROUPS[0])
+            mode_map = {"增加/减少 (+N)": "delta", "倍率调整 (×倍率)": "scale", "统一设值 (=N)": "set"}
+            return op, {
+                "group_suffix": grp[0],
+                "mode": mode_map[self._stat_mode_var.get()],
+                "value": self._stat_val_var.get().strip(),
+                "include_extra": self._stat_extra_var.get(),
+            }
+        if op == "move":
+            rev_mf = {lbl: k for k, lbl in self._move_field_options}
+            mm_map = {"增加/减少 (+N)": "delta", "统一设值 (=N)": "set", "最低保底 (不低于 N)": "min"}
+            return op, {
+                "field": rev_mf.get(self._move_field_var.get(), "total"),
+                "mode": mm_map.get(self._move_mode_var.get(), "delta"),
+                "value": self._move_val_var.get().strip(),
+            }
+        if op == "sex":
+            return op, {"value": jc.parse_enum_choice(self._sex_val_var.get())}
+        if op == "weapon":
+            wm_map = {"开放使用（-1 改为 0）": "unlock", "统一设值 (-1~5)": "set", "清空转职资质要求": "clear_cc"}
+            mode = wm_map[self._wp_mode_var.get()]
+            rev_wp = {lbl: k for k, lbl in self._wp_target_options}
+            params: dict[str, Any] = {"mode": mode, "target": rev_wp.get(self._wp_target_var.get(), "phys")}
+            if mode == "set":
+                params["value"] = self._wp_val_var.get().strip()
+            return op, params
+        if op == "skill":
+            rev_sk = {lbl: k for k, lbl in self._sk_field_options}
+            sm_map = {"添加技能": "add", "删除技能": "remove", "替换技能": "replace"}
+            sid_disp = self._sk_sid_var.get()
+            old_disp = self._sk_old_sid_var.get()
+            sid_val = (
+                self._sk_sid_raw
+                if (self._sk_sid_raw and sid_disp.endswith(f"({self._sk_sid_raw})"))
+                else JobConfigEditorFrame._parse_ref_id(sid_disp)
+            )
+            old_val = (
+                self._sk_old_sid_raw
+                if (self._sk_old_sid_raw and old_disp.endswith(f"({self._sk_old_sid_raw})"))
+                else JobConfigEditorFrame._parse_ref_id(old_disp)
+            )
+            return op, {
+                "field": rev_sk[self._sk_field_var.get()],
+                "mode": sm_map[self._sk_mode_var.get()],
+                "sid": sid_val,
+                "old_sid": old_val,
+            }
+        if op == "cc_cond":
+            cm_map = {
+                "清空全部必要与隐藏条件": "clear_both",
+                "仅清空必要条件 (CC必要条件)": "clear_req",
+                "仅清空隐藏条件 (CC秘匿条件)": "clear_hid",
+                "移除指定条件标记": "remove_token",
+            }
+            mode = cm_map[self._cc_cond_mode_var.get()]
+            return op, {"mode": mode, "token": self._cond_disp_to_tok.get(self._cc_cond_tok_var.get(), "")}
+        if op == "cc_item":
+            mode = "clear" if self._cc_item_mode_var.get().startswith("取消") else "set"
+            item_disp = self._cc_item_iid_var.get()
+            iid_val = (
+                self._cc_item_iid_raw
+                if (self._cc_item_iid_raw and item_disp.endswith(f"({self._cc_item_iid_raw})"))
+                else JobConfigEditorFrame._parse_ref_id(item_disp)
+            )
+            return op, {"mode": mode, "iid": iid_val}
+        if op == "cc_banned":
+            mode = "clear" if self._cc_ban_mode_var.get().startswith("清空") else "remove_pid"
+            ban_disp = self._cc_ban_pid_var.get()
+            pid_val = (
+                self._cc_ban_pid_raw
+                if (self._cc_ban_pid_raw and ban_disp.endswith(f"({self._cc_ban_pid_raw})"))
+                else JobConfigEditorFrame._parse_ref_id(ban_disp)
+            )
+            return op, {"mode": mode, "pid": pid_val}
+        raise ValueError(f"未知操作类型: {op}")
+
+    def _set_preview_text(self, text: str) -> None:
+        self.preview_text.configure(state="normal")
+        self.preview_text.delete("1.0", "end")
+        self.preview_text.insert("1.0", text)
+        self.preview_text.configure(state="disabled")
+
+    def _preview_signature(self, targets: list[str], op: str, params: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            tuple(targets),
+            op,
+            json.dumps(params, sort_keys=True, ensure_ascii=False),
+            bool(self._clamp_var.get()),
+            int(self.session._edit_seq),
+            int(self.session._session_rev),
+        )
+
+    def _render_preview_report(self, rep: dict[str, Any]) -> None:
+        clamp_note = f" · 钳位 {rep['clamped_count']} 项" if rep["clamped_count"] else ""
+        self._prev_summary_lbl.configure(
+            text=f"目标 {rep['target_count']} 个兵种 · 实际修改 {rep['changed_jobs']} 个（{rep['changed_fields']} 项字段{clamp_note}）"
+        )
+        if rep["sample_diffs"]:
+            more = f"\n…（其余 {rep['changed_jobs'] - len(rep['sample_diffs'])} 个兵种省略）" if rep["changed_jobs"] > len(rep["sample_diffs"]) else ""
+            self._set_preview_text("\n".join(rep["sample_diffs"]) + more)
+        else:
+            self._set_preview_text("当前参数下没有任何兵种字段会发生变化。")
+
+    def _refresh_preview(self) -> dict[str, Any] | None:
+        try:
+            targets = self._resolve_targets()
+            op, params = self._collect_op_and_params()
+            rep = self.session.batch_edit_jobs(targets, op, params, clamp=self._clamp_var.get(), dry_run=True)
+        except Exception as exc:
+            self._last_preview_sig = None
+            self._prev_summary_lbl.configure(text=f"参数校验未通过：{exc}")
+            self._set_preview_text(str(exc))
+            return None
+        self._render_preview_report(rep)
+        self._last_preview_sig = self._preview_signature(targets, op, params)
+        return rep
+
+    def _execute(self) -> None:
+        try:
+            targets = self._resolve_targets()
+            if not targets:
+                messagebox.showinfo("提示", "当前作用范围未匹配到任何兵种。", parent=self)
+                return
+            op, params = self._collect_op_and_params()
+            sig = self._preview_signature(targets, op, params)
+            preview = self.session.batch_edit_jobs(targets, op, params, clamp=self._clamp_var.get(), dry_run=True)
+            if preview["changed_jobs"] == 0:
+                self._render_preview_report(preview)
+                self._last_preview_sig = sig
+                messagebox.showinfo("无变化", "当前参数下没有需要修改的兵种字段。", parent=self)
+                return
+            if sig != self._last_preview_sig:
+                self._render_preview_report(preview)
+                self._last_preview_sig = sig
+                clamp_note = f"（含 {preview['clamped_count']} 项钳位）" if preview["clamped_count"] else ""
+                sample = "\n".join(preview["sample_diffs"][:6])
+                more = f"\n…（共 {preview['changed_jobs']} 个兵种）" if preview["changed_jobs"] > 6 else ""
+                if not messagebox.askyesno(
+                    "确认执行批量修改",
+                    f"范围或参数尚未预览或已变更。\n"
+                    f"最新预览将修改 {preview['changed_jobs']} / {preview['target_count']} 个兵种"
+                    f"（{preview['changed_fields']} 项字段{clamp_note}）：\n\n{sample}{more}\n\n确认执行？",
+                    parent=self,
+                ):
+                    return
+            rep = self.session.batch_edit_jobs(targets, op, params, clamp=self._clamp_var.get(), dry_run=False)
+        except Exception as exc:
+            messagebox.showerror("批量修改失败", str(exc), parent=self)
+            return
+        self.result = rep
+        self.destroy()
+
+
 class JobConfigEditorFrame(BaseModEditorFrame):
     """Main Tkinter editor panel for `Job.bin` & `Job.msbt.zst`."""
 
@@ -247,6 +1074,13 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._active_skill_cat = tk.StringVar(value="所持スキル")
         self._cc_vars: dict[str, tk.StringVar] = {}
         self._mount_vars: dict[str, tk.StringVar] = {}
+        self._sup_bind_var = tk.StringVar()
+        self._sup_group_var = tk.StringVar()
+        self._sup_cell_vars: list[dict[str, tk.StringVar]] = []
+        self._sup_cell_entries: list[dict[str, ttk.Entry]] = []
+        self._cur_support_group: str = ""
+        self._support_dirty: bool = False
+        self._support_populating: bool = False
         self._raw_search = tk.StringVar()
         self._raw_only_changed = tk.BooleanVar(value=False)
 
@@ -287,6 +1121,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._cur_jid = None
         self._rendered_rev = -1
         self._form_dirty = False
+        self._cur_support_group = ""
+        self._support_dirty = False
         self._raw_tab_loaded_key = None
         self._last_char_links = None
         self.asset_resolver.set_roots(
@@ -310,7 +1146,13 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._set_status(f"兵种编辑器就绪：共 {n_rows} 条兵种")
 
     def has_unapplied_draft(self) -> bool:
-        return bool(self.session and self._cur_jid and self._form_dirty)
+        return bool(
+            self.session
+            and (
+                (self._cur_jid and self._form_dirty)
+                or (self._cur_support_group and self._support_dirty)
+            )
+        )
 
     def has_unsaved_changes(self) -> bool:
         return bool((self.session and self.session.has_unsaved_changes()) or self.has_unapplied_draft())
@@ -580,19 +1422,25 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         ttk.Button(btns, text="撤销当前修改", style="Small.TButton", command=self._undo_current_job).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(btns, text="恢复原版", style="Small.TButton", command=self._restore_current_vanilla).pack(side="left")
+        ttk.Button(btns, text="恢复原版", style="Small.TButton", command=self._restore_current_vanilla).pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Button(btns, text="批量修改…", style="Small.TButton", command=self._open_batch_edit_dialog).pack(side="left")
 
-        # 7 Tabs
+        # 8 Tabs (keeping 全部字段与引用 as the rightmost tab)
         self.tabs = ModernTabs(parent, style="Card.TFrame")
         self.tabs.pack(fill="both", expand=True)
 
         self._tab_basic = self._make_scroll_tab("基础信息")
+        self._tab_basic_panel = self._scroll_panels[-1]
         self._tab_stats = self._make_scroll_tab("能力与成长")
         self._tab_weapons = self._make_scroll_tab("武器与资质")
         self._tab_skills = ttk.Frame(self.tabs, style="Card.TFrame")
         self.tabs.add(self._tab_skills, text="技能与战技")
         self._tab_cc = self._make_scroll_tab("转职与限制")
         self._tab_mount = self._make_scroll_tab("坐骑与移动")
+        self._tab_support = self._make_scroll_tab("支援效果")
+        self._tab_support_panel = self._scroll_panels[-1]
         self._tab_raw = ttk.Frame(self.tabs, style="Card.TFrame")
         self.tabs.add(self._tab_raw, text="全部字段与引用")
 
@@ -602,6 +1450,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._build_skills_tab(self._tab_skills)
         self._build_cc_tab(self._tab_cc)
         self._build_mount_tab(self._tab_mount)
+        self._build_support_tab(self._tab_support)
         self._build_raw_tab(self._tab_raw)
         self._bind_draft_tracers()
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
@@ -640,7 +1489,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             self._mark_form_dirty()
 
     def _discard_current_draft(self) -> None:
-        """Restore all form widgets back to the session's applied state and clear the draft flag."""
+        """Restore all form widgets (and support matrix draft) back to the session's applied state."""
+        if self.session and self._cur_support_group and self._support_dirty:
+            self._populate_support_group(self._cur_support_group)
+        self._support_dirty = False
         if self.session and self._cur_jid and self.session.find_job_row(self._cur_jid) is not None:
             self._populate_job(self._cur_jid)
         else:
@@ -653,23 +1505,36 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         *,
         refresh_on_apply: bool = True,
     ) -> tuple[bool, bool]:
-        """Prompt when unapplied form edits exist. Returns `(proceed, applied_now)`."""
+        """Prompt when unapplied form or support-matrix edits exist. Returns `(proceed, applied_now)`."""
         if not self.has_unapplied_draft():
             return (True, False)
+        parts: list[str] = []
+        if self._cur_jid and self._form_dirty:
+            parts.append(f"兵种表单 ({self._cur_jid})")
+        if self._cur_support_group and self._support_dirty:
+            parts.append(f"支援效果分组 ({self._cur_support_group})")
         ans = messagebox.askyesnocancel(
             "存在未应用的表单修改",
-            f"当前兵种 ({self._cur_jid}) 有尚未应用的表单修改。\n"
+            f"当前{'与'.join(parts)}有尚未应用的修改。\n"
             f"在「{action_label}」前是否先应用这些修改？\n\n"
             "• 是：先应用当前修改再继续\n"
-            "• 否：放弃当前表单草稿并继续\n"
-            "• 取消：留在当前兵种",
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前页面",
             parent=self,
         )
         if ans is None:
             return (False, False)
         if ans is True:
-            ok = self._apply_current_form(refresh_ui=refresh_on_apply)
-            return (ok, ok)
+            applied_any = False
+            if self._cur_support_group and self._support_dirty:
+                if not self._apply_support_group_edits():
+                    return (False, False)
+                applied_any = True
+            if self._cur_jid and self._form_dirty:
+                if not self._apply_current_form(refresh_ui=refresh_on_apply):
+                    return (False, False)
+                applied_any = True
+            return (True, applied_any)
         self._discard_current_draft()
         return (True, False)
 
@@ -732,7 +1597,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
 
     def _is_raw_tab_active(self) -> bool:
         try:
-            return int(self.tabs.index("current")) == 6
+            return int(self.tabs.index("current")) == int(self.tabs.index(self._tab_raw))
         except Exception:
             return False
 
@@ -788,8 +1653,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 elif u in ("ランク", "性別", "移動タイプ", "系統", "配備", "思考"):
                     self._basic_vars[u].set(jc.format_enum_value(u, int(row.values.get(u, 0))))
                 elif u == "支援効果":
-                    self._basic_vars["支援効果"].set(str(row.values.get("支援効果", "") or ""))
+                    sup_v = str(row.values.get("支援効果", "") or "")
+                    self._basic_vars["支援効果"].set(sup_v)
+                    self._sup_bind_var.set(sup_v)
                     self._update_support_hint()
+                    if self._cur_support_group:
+                        self._refresh_support_users_tree(self._cur_support_group)
                 elif u in ("難易度差分", "成長経験", "戦闘経験", "補正率", "アイコン名", "アセットフラグ"):
                     self._basic_vars[u].set(str(row.values.get(u, "")))
                 elif u == "継続ターン":
@@ -910,12 +1779,22 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             cb.grid(row=r, column=c + 1, sticky="ew", padx=(6, 0), pady=3)
             self._enum_combos[fname] = cb
 
-        # Support group + shared preview
+        # Support group + shared preview + quick jump to Support tab
         ttk.Label(m, text="支援效果 (支援効果):", style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=3)
         self._basic_vars["支援効果"] = tk.StringVar()
-        self._support_cb = ttk.Combobox(m, textvariable=self._basic_vars["支援効果"], width=13)
-        self._support_cb.grid(row=3, column=1, sticky="ew", padx=(6, 0), pady=3)
+        sup_cell = ttk.Frame(m, style="Card.TFrame")
+        sup_cell.grid(row=3, column=1, sticky="ew", padx=(6, 0), pady=3)
+        sup_cell.columnconfigure(0, weight=1)
+        self._support_cb = ttk.Combobox(sup_cell, textvariable=self._basic_vars["支援効果"], width=10, state="readonly")
+        self._support_cb.grid(row=0, column=0, sticky="ew")
         self._support_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_support_hint())
+        ttk.Button(
+            sup_cell,
+            text="编辑→",
+            style="Small.TButton",
+            width=5,
+            command=self._open_support_tab_for_current_job,
+        ).grid(row=0, column=1, padx=(4, 0))
 
         ttk.Label(m, text="难度差分 (難易度差分):", style="Muted.TLabel").grid(row=3, column=2, sticky="w", pady=3, padx=(8, 0))
         self._basic_vars["難易度差分"] = tk.StringVar()
@@ -1288,6 +2167,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         ttk.Button(
             pbar, text="同步成长与技能至对应形态", style="Small.TButton",
             command=lambda: self._sync_dismount_sections(("stat_group:", "stat_group:#3", "stat_group:#4", "stat_group:#5", "weapons", "skills")),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            pbar, text="批量修改移动力…", style="Small.TButton",
+            command=lambda: self._open_batch_edit_dialog(initial_op="move"),
         ).pack(side="left")
 
         c2 = SectionCard(parent, title="坐骑详细信息（读取自 Job.bin :: 乗り物 与坐骑目录）")
@@ -1301,7 +2184,140 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.dismount_diff_text.pack(fill="x")
 
     # ------------------------------------------------------------------
-    # Tab 7: 全部字段与引用
+    # Tab 7: 支援效果 (Job.bin :: 支援効果)
+    # ------------------------------------------------------------------
+    def _build_support_tab(self, parent: ttk.Frame) -> None:
+        # Card 1: Current job binding
+        c1 = SectionCard(parent, title="当前兵种关联的支援效果（兵種.支援効果）")
+        c1.pack(fill="x", pady=(0, 8))
+        b1 = c1.content
+        r1 = ttk.Frame(b1, style="Card.TFrame")
+        r1.pack(fill="x", pady=(0, 4))
+        ttk.Label(r1, text="当前兵种支援组:", style="Muted.TLabel").pack(side="left")
+        self._sup_bind_cb = ttk.Combobox(r1, textvariable=self._sup_bind_var, state="readonly", width=18)
+        self._sup_bind_cb.pack(side="left", padx=(6, 6))
+        ttk.Button(r1, text="应用绑定", style="Accent.TButton", command=self._apply_job_support_binding).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(r1, text="定位至当前组", style="Small.TButton", command=self._locate_current_job_support_group).pack(
+            side="left"
+        )
+
+        r1b = ttk.Frame(b1, style="Card.TFrame")
+        r1b.pack(fill="x")
+        ttk.Button(
+            r1b,
+            text="克隆为当前兵种独立分组…",
+            style="Small.TButton",
+            command=lambda: self._clone_support_group_dialog(assign_current_job=True),
+        ).pack(side="left", padx=(0, 8))
+        self._sup_bind_hint_lbl = ttk.Label(r1b, text="", style="Muted.TLabel")
+        self._sup_bind_hint_lbl.pack(side="left")
+
+        # Card 2: Support group 5x9 editor
+        c2 = SectionCard(parent, title="支援效果分组数值编辑（Job.bin :: 支援効果，s16 整数）")
+        c2.pack(fill="x", pady=(0, 8))
+        b2 = c2.content
+
+        sel_row = ttk.Frame(b2, style="Card.TFrame")
+        sel_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(sel_row, text="编辑分组:", style="Muted.TLabel").pack(side="left")
+        self._sup_group_cb = ttk.Combobox(sel_row, textvariable=self._sup_group_var, state="readonly", width=22)
+        self._sup_group_cb.pack(side="left", padx=(6, 8))
+        self._sup_group_cb.bind("<<ComboboxSelected>>", self._on_support_group_selected)
+        self._sup_origin_lbl = ttk.Label(sel_row, text="", style="Muted.TLabel")
+        self._sup_origin_lbl.pack(side="left")
+
+        op_row = ttk.Frame(b2, style="Card.TFrame")
+        op_row.pack(fill="x", pady=(0, 6))
+        ttk.Button(
+            op_row,
+            text="克隆当前组…",
+            style="Small.TButton",
+            command=lambda: self._clone_support_group_dialog(assign_current_job=False),
+        ).pack(side="left", padx=(0, 4))
+        self._sup_del_btn = ttk.Button(
+            op_row, text="删除新增组", style="Small.TButton", command=self._delete_current_support_group
+        )
+        self._sup_del_btn.pack(side="left", padx=(0, 4))
+        ttk.Button(op_row, text="撤销本组修改", style="Small.TButton", command=self._undo_current_support_group).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(
+            op_row, text="恢复本组原版", style="Small.TButton", command=self._restore_current_support_group_vanilla
+        ).pack(side="left")
+
+        self._sup_share_lbl = ttk.Label(b2, text="", style="Muted.TLabel", wraplength=540, justify="left")
+        self._sup_share_lbl.pack(anchor="w", pady=(0, 6))
+
+        # 5 stages x 9 stats fixed-width compact matrix
+        grid_f = ttk.Frame(b2, style="Card.TFrame")
+        grid_f.pack(fill="x", pady=(0, 6))
+        ttk.Label(grid_f, text="阶段", style="SectionTitle.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
+        for ci, (jp, zh) in enumerate(jc.SUPPORT_STAT_FIELDS, start=1):
+            grid_f.columnconfigure(ci, minsize=46)
+            short_zh = {"物理攻击": "物攻", "魔法攻击": "魔攻", "物理防御": "物防", "魔法防御": "魔防", "攻击速度": "攻速"}.get(zh, zh)
+            ttk.Label(grid_f, text=short_zh, style="Card.TLabel", justify="center").grid(
+                row=0, column=ci, sticky="n", padx=2, pady=3
+            )
+
+        self._sup_cell_vars = []
+        self._sup_cell_entries = []
+        for ri, st_lbl in enumerate(jc.SUPPORT_STAGE_LABELS):
+            ttk.Label(grid_f, text=st_lbl, style="Muted.TLabel").grid(row=ri + 1, column=0, sticky="w", padx=(0, 6), pady=1)
+            row_vars: dict[str, tk.StringVar] = {}
+            row_ents: dict[str, ttk.Entry] = {}
+            for ci, (jp, _zh) in enumerate(jc.SUPPORT_STAT_FIELDS, start=1):
+                sv = tk.StringVar(value="0")
+                sv.trace_add("write", self._mark_support_dirty)
+                ent = ttk.Entry(grid_f, textvariable=sv, width=4, justify="right", style="Stat.TEntry")
+                ent.grid(row=ri + 1, column=ci, sticky="", padx=2, pady=1)
+                row_vars[jp] = sv
+                row_ents[jp] = ent
+            self._sup_cell_vars.append(row_vars)
+            self._sup_cell_entries.append(row_ents)
+
+        apply_row = ttk.Frame(b2, style="Card.TFrame")
+        apply_row.pack(fill="x")
+        self._sup_apply_btn = ttk.Button(
+            apply_row, text="应用本组数值修改", style="Accent.TButton", command=self._apply_support_group_edits
+        )
+        self._sup_apply_btn.pack(side="left", padx=(0, 6))
+        self._sup_delta_btn = ttk.Button(
+            apply_row, text="Lv1~4 全项 +N", style="Small.TButton", command=self._quick_support_delta
+        )
+        self._sup_delta_btn.pack(side="left", padx=(0, 6))
+        self._sup_copy_btn = ttk.Button(
+            apply_row, text="从其他分组复制数值…", style="Small.TButton", command=self._copy_support_from_other
+        )
+        self._sup_copy_btn.pack(side="left")
+
+        # Card 3: Jobs sharing this support group
+        c3 = SectionCard(parent, title="关联同一支援效果组的兵种（双击或点按钮跳转）")
+        c3.pack(fill="x")
+        b3 = c3.content
+        bar3 = ttk.Frame(b3, style="Card.TFrame")
+        bar3.pack(fill="x", pady=(0, 4))
+        self._sup_users_count_lbl = ttk.Label(bar3, text="0 个关联兵种", style="Muted.TLabel")
+        self._sup_users_count_lbl.pack(side="left")
+        ttk.Button(bar3, text="跳转选中兵种 →", style="Small.TButton", command=self._jump_support_user_job).pack(side="right")
+
+        uwrap = ScrolledTreeview(b3, columns=("rank", "origin", "jid"), show="tree headings", selectmode="browse")
+        uwrap.pack(fill="x")
+        self.sup_users_tree = uwrap.tree
+        self.sup_users_tree.configure(height=5)
+        self.sup_users_tree.heading("#0", text="兵种名称", anchor="w")
+        self.sup_users_tree.heading("rank", text="阶位", anchor="w")
+        self.sup_users_tree.heading("origin", text="来源", anchor="w")
+        self.sup_users_tree.heading("jid", text="JID", anchor="w")
+        self.sup_users_tree.column("#0", width=150)
+        self.sup_users_tree.column("rank", width=70, stretch=False)
+        self.sup_users_tree.column("origin", width=90, stretch=False)
+        self.sup_users_tree.column("jid", width=180)
+        self.sup_users_tree.bind("<Double-1>", lambda _e: self._jump_support_user_job())
+
+    # ------------------------------------------------------------------
+    # Tab 8: 全部字段与引用
     # ------------------------------------------------------------------
     def _build_raw_tab(self, parent: ttk.Frame) -> None:
         paned = ttk.PanedWindow(parent, orient="vertical")
@@ -1386,20 +2402,40 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         s = raw.strip()
         if not s:
             return ""
-        # Support legacy "RID_xxx (马)" / "JID_xxx (名称)" prefix style as well as "中文名 (JID_xxx)"
-        for prefix in ("JID_", "IID_", "RID_", "SID_", "PID_"):
-            if s.startswith(prefix):
-                return s.split(" ", 1)[0].strip()
-        if "(" in s and s.endswith(")"):
-            inner = s.rsplit("(", 1)[1][:-1].strip()
-            if inner:
-                return inner
+        prefixes = ("JID_", "IID_", "RID_", "SID_", "PID_")
+        starts_prefixed = any(s.startswith(p) for p in prefixes)
+        if s.endswith(")"):
+            depth = 0
+            for idx in range(len(s) - 1, -1, -1):
+                ch = s[idx]
+                if ch == ")":
+                    depth += 1
+                elif ch == "(":
+                    depth -= 1
+                    if depth == 0:
+                        inner = s[idx + 1 : -1].strip()
+                        before = s[:idx].strip()
+                        has_sep = idx == 0 or s[idx - 1].isspace()
+                        # Standard "中文名 (PREFIX_...)" — outermost balanced trailing parens preserve nested prefixed IDs
+                        if inner and any(inner.startswith(p) for p in prefixes):
+                            if has_sep or not starts_prefixed:
+                                return inner
+                        # Legacy "PREFIX_... (中文名)" separated by whitespace
+                        if has_sep and before and any(before.startswith(p) for p in prefixes):
+                            return before
+                        # Non-prefixed fallback "显示名 (custom_id)"
+                        if has_sep and before and inner and not starts_prefixed:
+                            return inner
+                        break
         return s
 
     def _refresh_static_comboboxes(self) -> None:
         if not self.session:
             return
-        self._support_cb.configure(values=self.session.support_group_names())
+        sup_names = self.session.support_group_names()
+        self._support_cb.configure(values=sup_names)
+        self._sup_bind_cb.configure(values=sup_names)
+        self._sup_group_cb.configure(values=sup_names)
         ride_vals = [""] + [self._fmt_ride_ref(rid) for rid in self.session.all_ride_ids()]
         self._ride_cb.configure(values=ride_vals)
 
@@ -1642,7 +2678,18 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             self._refresh_mount_detail()
             self._refresh_dismount_diff()
 
-            # Tab 7: Raw fields & reverse refs (lazy-loaded on demand when tab 7 is active)
+            # Tab 7: Support effects
+            cur_sup = str(row.values.get("支援効果", "") or "")
+            self._sup_bind_var.set(cur_sup)
+            self._update_support_bind_hint(cur_sup)
+            if not self._support_dirty:
+                target_grp = cur_sup if cur_sup in self.session.support_group_names() else (
+                    self.session.support_group_names()[0] if self.session.support_group_names() else ""
+                )
+                if target_grp:
+                    self._populate_support_group(target_grp)
+
+            # Tab 8: Raw fields & reverse refs (lazy-loaded on demand when tab 8 is active)
             self._raw_tab_loaded_key = None
             if self._is_raw_tab_active():
                 self._refresh_raw_tab_if_active(force=True)
@@ -1674,15 +2721,448 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             return
         gname = self._basic_vars["支援効果"].get().strip()
         users = self.session.jobs_using_support(gname)
-        rows = self.session.support_group_summary(gname)
-        preview = ""
-        if rows:
-            last = rows[-1]
-            nz = [f"{k}+{v}" for k, v in last.items() if v]
-            preview = f" · 满级加成: {', '.join(nz) or '无'}"
+        preview = self.session.support_group_max_preview(gname)
         self._support_hint_lbl.configure(
-            text=f"支援组「{gname or '無し'}」被 {len(users)} 个兵种共享{preview}"
+            text=f"支援组「{gname or '無し'}」被 {len(users)} 个兵种共享 · 满级加成: {preview}"
         )
+        self._update_support_bind_hint(gname)
+
+    def _update_support_bind_hint(self, gname: str) -> None:
+        if not self.session:
+            return
+        users = self.session.jobs_using_support(gname)
+        preview = self.session.support_group_max_preview(gname)
+        self._sup_bind_hint_lbl.configure(text=f"满级加成: {preview} · 共 {len(users)} 个兵种使用")
+
+    def _open_support_tab_for_current_job(self) -> None:
+        if not self.session:
+            return
+        gname = self._basic_vars["支援効果"].get().strip()
+        self.tabs.select(self._tab_support_panel)
+        if gname and gname in self.session.support_group_names() and gname != self._cur_support_group:
+            if self._guard_support_draft(f"切换到支援组 {gname}"):
+                self._populate_support_group(gname)
+
+    def _mark_support_dirty(self, *_args: Any) -> None:
+        if self._support_populating or not self.session or not self._cur_support_group:
+            return
+        if not self._support_dirty:
+            self._support_dirty = True
+            self._update_dirty_lbl()
+
+    def _guard_support_draft(self, action_label: str) -> bool:
+        if not self._support_dirty or not self._cur_support_group:
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的支援效果修改",
+            f"当前支援效果分组「{self._cur_support_group}」有尚未应用的数值修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前分组",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True:
+            return self._apply_support_group_edits()
+        self._support_dirty = False
+        self._populate_support_group(self._cur_support_group)
+        self._update_dirty_lbl()
+        return True
+
+    def _populate_support_group(self, group_name: str) -> None:
+        if not self.session or not group_name:
+            return
+        self._support_populating = True
+        try:
+            self._cur_support_group = group_name
+            self._sup_group_var.set(group_name)
+            origin_map = {
+                "vanilla": "原版",
+                "mod_modified": "Mod 修改",
+                "mod_added": "Mod 新增",
+                "session_edited": "本次修改",
+                "session_added": "本次新增",
+            }
+            orig = self.session.support_group_origin(group_name)
+            editable = self.session.support_group_is_editable(group_name)
+            is_van = self.session.support_group_is_vanilla(group_name)
+            self._sup_origin_lbl.configure(text=f"状态: {origin_map.get(orig, orig)}")
+            self._sup_del_btn.configure(state="disabled" if is_van else "normal")
+            self._sup_apply_btn.configure(state="normal" if editable else "disabled")
+            self._sup_delta_btn.configure(state="normal" if editable else "disabled")
+            self._sup_copy_btn.configure(state="normal" if editable else "disabled")
+
+            rows = self.session.support_group_summary(group_name)
+            for ri, row_vars in enumerate(self._sup_cell_vars):
+                for jp, sv in row_vars.items():
+                    ent = self._sup_cell_entries[ri][jp]
+                    if editable and ri < len(rows):
+                        sv.set(str(rows[ri].get(jp, 0)))
+                        ent.configure(state="normal")
+                    else:
+                        sv.set("-")
+                        ent.configure(state="disabled")
+
+            self._refresh_support_share_banner(group_name)
+            self._refresh_support_users_tree(group_name)
+            self._support_dirty = False
+        finally:
+            self._support_populating = False
+        self._update_dirty_lbl()
+
+    def _refresh_support_share_banner(self, group_name: str) -> None:
+        if not self.session or not group_name:
+            return
+        editable = self.session.support_group_is_editable(group_name)
+        rows = self.session.support_group_summary(group_name)
+        users = self.session.jobs_using_support(group_name)
+        if not editable:
+            if group_name != jc.SUPPORT_EMPTY_GROUP and len(rows) != len(jc.SUPPORT_STAGE_LABELS):
+                self._sup_share_lbl.configure(
+                    text=(
+                        f"⚠ 分组「{group_name}」包含异常阶段行数（当前 {len(rows)} 行，正常应为 "
+                        f"{len(jc.SUPPORT_STAGE_LABELS)} 行），已禁止编辑；请恢复原版或检查源 Job.bin。"
+                    ),
+                    foreground=self.p.get("removed", "#e06c75"),
+                )
+            else:
+                self._sup_share_lbl.configure(
+                    text=f"「{group_name}」为原版 0 行空占位分组，不可编辑数值；如需为当前兵种配置支援加成，请先在上方切换分组或克隆已有分组。",
+                    foreground=self.p["muted"],
+                )
+        elif len(users) >= 2:
+            names_preview = "、".join(self.session.job_name(j) for j in users[:6])
+            more = f" 等 {len(users)} 个兵种" if len(users) > 6 else f"（共 {len(users)} 个兵种）"
+            self._sup_share_lbl.configure(
+                text=f"⚠ 当前分组「{group_name}」由 {names_preview}{more} 共享，直接修改将同时影响全部关联兵种；如需仅修改当前兵种，请点击「克隆为当前兵种独立分组…」。",
+                foreground=self.p.get("modified", "#e0a94f"),
+            )
+        elif len(users) == 1:
+            self._sup_share_lbl.configure(
+                text=f"当前分组「{group_name}」仅被 {self.session.job_name(users[0])} ({users[0]}) 独占使用，可安全独立编辑。",
+                foreground=self.p.get("added", "#4caf7d"),
+            )
+        else:
+            self._sup_share_lbl.configure(
+                text=f"当前分组「{group_name}」暂未被任何兵种引用。",
+                foreground=self.p["muted"],
+            )
+
+    def _refresh_support_users_tree(self, group_name: str) -> None:
+        self.sup_users_tree.delete(*self.sup_users_tree.get_children())
+        if not self.session or not group_name:
+            self._sup_users_count_lbl.configure(text="0 个关联兵种")
+            return
+        users = self.session.jobs_using_support(group_name)
+        self._sup_users_count_lbl.configure(text=f"共 {len(users)} 个兵种使用分组「{group_name}」")
+        for jid in users:
+            st = self.session.job_status(jid)
+            self.sup_users_tree.insert(
+                "",
+                "end",
+                iid=jid,
+                text=st.zh_name,
+                values=(jc.RANK_LABELS.get(st.rank, str(st.rank)), st.origin_status, jid),
+            )
+
+    def _on_support_group_selected(self, _e=None) -> None:
+        if not self.session:
+            return
+        want = self._sup_group_var.get().strip()
+        if not want or want == self._cur_support_group:
+            return
+        if not self._guard_support_draft(f"切换到支援组 {want}"):
+            self._sup_group_var.set(self._cur_support_group)
+            return
+        self._populate_support_group(want)
+
+    def _locate_current_job_support_group(self) -> None:
+        if not self.session or not self._cur_jid:
+            return
+        row = self.session.find_job_row(self._cur_jid)
+        if row is None:
+            return
+        gname = str(row.values.get("支援効果", "") or "")
+        if gname and gname in self.session.support_group_names() and gname != self._cur_support_group:
+            if not self._guard_support_draft(f"定位至支援组 {gname}"):
+                return
+            self._populate_support_group(gname)
+
+    def _apply_job_support_binding(self) -> None:
+        if not self.session or not self._cur_jid:
+            return
+        new_grp = self._sup_bind_var.get().strip()
+        if not new_grp:
+            return
+        if not self._guard_overlapping_draft(["支援効果"], "修改当前兵种支援效果组"):
+            return
+        try:
+            self.session.update_job_fields(self._cur_jid, {"支援効果": new_grp})
+            self._sync_fields_to_widgets(["支援効果"])
+            self._sup_bind_var.set(new_grp)
+            self._update_support_bind_hint(new_grp)
+            if self._cur_support_group:
+                # Preserve any unapplied 5x9 matrix draft; only refresh share warning & users list
+                self._refresh_support_share_banner(self._cur_support_group)
+                self._refresh_support_users_tree(self._cur_support_group)
+            self._set_status(f"已将 {self._cur_jid} 支援效果组绑定为「{new_grp}」")
+        except Exception as exc:
+            messagebox.showerror("绑定支援组失败", str(exc), parent=self)
+
+    def _confirm_shared_support_edit(self, group_name: str, action_desc: str) -> bool:
+        assert self.session is not None
+        users = self.session.jobs_using_support(group_name)
+        if len(users) < 2:
+            return True
+        preview = "、".join(f"{self.session.job_name(j)}({j})" for j in users[:8])
+        more = f" 等共 {len(users)} 个兵种" if len(users) > 8 else f"（共 {len(users)} 个兵种）"
+        return bool(
+            messagebox.askyesno(
+                "确认修改共享支援效果组",
+                f"支援效果分组「{group_name}」当前被多个兵种共享：\n{preview}{more}\n\n"
+                f"继续执行「{action_desc}」将同时影响上述全部兵种。\n"
+                "如果只想修改当前兵种，请点「否」后改用「克隆为当前兵种独立分组…」。\n\n确认继续？",
+                parent=self,
+            )
+        )
+
+    def _apply_support_group_edits(self) -> bool:
+        if not self.session or not self._cur_support_group:
+            return False
+        gname = self._cur_support_group
+        if not self.session.support_group_is_editable(gname):
+            return False
+        cur_rows = self.session.support_group_summary(gname)
+        new_rows: list[dict[str, str]] = []
+        for ri in range(len(cur_rows)):
+            new_rows.append({jp: self._sup_cell_vars[ri][jp].get().strip() for jp, _ in jc.SUPPORT_STAT_FIELDS})
+        # Check if anything actually changed before prompting for shared-group confirmation
+        try:
+            changed_preview = False
+            for ri, rdict in enumerate(new_rows):
+                for jp, zh in jc.SUPPORT_STAT_FIELDS:
+                    iv = self.session._coerce_support_s16(f"Lv{ri}.{zh}", rdict[jp])
+                    if iv != cur_rows[ri].get(jp, 0):
+                        changed_preview = True
+        except Exception as exc:
+            messagebox.showerror("支援效果数值校验失败", str(exc), parent=self)
+            return False
+
+        if not changed_preview:
+            self._support_dirty = False
+            self._update_dirty_lbl()
+            return True
+        if not self._confirm_shared_support_edit(gname, f"保存分组「{gname}」数值修改"):
+            return False
+        try:
+            changed = self.session.update_support_group_rows(gname, new_rows)
+            self._support_dirty = False
+            self._populate_support_group(gname)
+            self._update_support_hint()
+            self._notify_changed()
+            self._set_status(f"已更新支援效果组「{gname}」（{len(changed)} 项数值变化）")
+            return True
+        except Exception as exc:
+            messagebox.showerror("应用支援效果修改失败", str(exc), parent=self)
+            return False
+
+    def _quick_support_delta(self) -> None:
+        if not self.session or not self._cur_support_group:
+            return
+        gname = self._cur_support_group
+        if not self.session.support_group_is_editable(gname):
+            return
+        if not self._guard_support_draft("全项增减"):
+            return
+        delta = simpledialog.askinteger(
+            "Lv1~4 全项增减",
+            f"对支援组「{gname}」的 Lv1~Lv4 全部 9 项属性增减多少？（可填负数）",
+            parent=self,
+        )
+        if delta is None or delta == 0:
+            return
+        if not self._confirm_shared_support_edit(gname, f"Lv1~4 全项 {delta:+d}"):
+            return
+        try:
+            changed = self.session.apply_support_group_delta(gname, delta, include_lv0=False)
+            self._populate_support_group(gname)
+            self._update_support_hint()
+            self._notify_changed()
+            self._set_status(f"已对支援组「{gname}」应用 {delta:+d}（{len(changed)} 项变化）")
+        except Exception as exc:
+            messagebox.showerror("快捷调整失败", str(exc), parent=self)
+
+    def _copy_support_from_other(self) -> None:
+        if not self.session or not self._cur_support_group:
+            return
+        gname = self._cur_support_group
+        if not self.session.support_group_is_editable(gname):
+            return
+        if not self._guard_support_draft("从其他分组复制数值"):
+            return
+        entries = [
+            (st["name"], f"{st['name']}（满级: {st['preview']}）")
+            for st in self.session.all_support_group_statuses()
+            if st["is_editable"] and st["name"] != gname
+        ]
+        if not entries:
+            return
+        dlg = _SimpleListPickerDialog(self, "选择源支援效果分组", entries, self.p)
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        if not self._confirm_shared_support_edit(gname, f"从「{dlg.result}」复制全部数值"):
+            return
+        try:
+            changed = self.session.copy_support_group_values(gname, dlg.result)
+            self._populate_support_group(gname)
+            self._update_support_hint()
+            self._notify_changed()
+            self._set_status(f"已从「{dlg.result}」复制支援数值到「{gname}」（{len(changed)} 项变化）")
+        except Exception as exc:
+            messagebox.showerror("复制失败", str(exc), parent=self)
+
+    def _clone_support_group_dialog(self, *, assign_current_job: bool) -> None:
+        if not self.session:
+            return
+        if not self._guard_support_draft("克隆独立支援效果组"):
+            return
+        if assign_current_job and not self._cur_jid:
+            return
+        if assign_current_job and not self._guard_overlapping_draft(["支援効果"], "克隆并绑定独立支援效果组"):
+            return
+
+        # Pick source group: prefer current job's group (when assign_current_job) or active editor group;
+        # fall back to first editable group if current is empty 0-row 無し.
+        src = ""
+        if assign_current_job and self._cur_jid:
+            row = self.session.find_job_row(self._cur_jid)
+            if row is not None:
+                cand = str(row.values.get("支援効果", "") or "")
+                if self.session.support_group_is_editable(cand):
+                    src = cand
+        if not src and self._cur_support_group and self.session.support_group_is_editable(self._cur_support_group):
+            src = self._cur_support_group
+        if not src:
+            editable = [st["name"] for st in self.session.all_support_group_statuses() if st["is_editable"]]
+            if not editable:
+                messagebox.showerror("无法克隆", "未找到有效的非空支援效果分组作为模板。", parent=self)
+                return
+            src = editable[0]
+
+        base_sug = f"{self.session.job_name(self._cur_jid)}専用" if (assign_current_job and self._cur_jid) else f"{src}_独立"
+        existing = set(self.session.support_group_names())
+        sug = base_sug
+        idx = 2
+        while sug in existing:
+            sug = f"{base_sug}{idx}"
+            idx += 1
+
+        new_name = simpledialog.askstring(
+            "克隆独立支援效果组",
+            f"基于模板分组「{src}」创建新支援效果分组。\n"
+            + (f"创建后将自动绑定到当前兵种 {self.session.job_name(self._cur_jid)} ({self._cur_jid})。\n" if (assign_current_job and self._cur_jid) else "")
+            + "请输入新分组名称：",
+            initialvalue=sug,
+            parent=self,
+        )
+        if not new_name:
+            return
+        try:
+            created = self.session.clone_support_group(
+                src,
+                new_name,
+                assign_to_jid=self._cur_jid if assign_current_job else None,
+            )
+            self._refresh_static_comboboxes()
+            if assign_current_job and self._cur_jid:
+                self._sync_fields_to_widgets(["支援効果"])
+                self._sup_bind_var.set(created)
+                self._update_support_bind_hint(created)
+            self._populate_support_group(created)
+            self._update_support_hint()
+            self._notify_changed()
+            self._set_status(f"已克隆独立支援效果组「{created}」（模板: {src}）")
+        except Exception as exc:
+            messagebox.showerror("克隆支援效果组失败", str(exc), parent=self)
+
+    def _undo_current_support_group(self) -> None:
+        if not self.session or not self._cur_support_group:
+            return
+        gname = self._cur_support_group
+        had_draft = self._support_dirty
+        try:
+            undone = self.session.undo_support_group(gname)
+        except Exception as exc:
+            messagebox.showerror("撤销支援组失败", str(exc), parent=self)
+            return
+        if undone or had_draft:
+            self._support_dirty = False
+            self._refresh_static_comboboxes()
+            names = self.session.support_group_names()
+            next_g = gname if gname in names else (names[0] if names else "")
+            if next_g:
+                self._populate_support_group(next_g)
+            self._update_support_hint()
+            self._notify_changed()
+            self._set_status(f"已撤销支援效果组「{gname}」的本次修改")
+
+    def _restore_current_support_group_vanilla(self) -> None:
+        if not self.session or not self._cur_support_group:
+            return
+        gname = self._cur_support_group
+        if not self.session.support_group_is_vanilla(gname):
+            messagebox.showinfo("提示", f"「{gname}」为新增分组，无原版数据；如需移除请使用「删除新增组」。", parent=self)
+            return
+        if not self._confirm_shared_support_edit(gname, f"恢复分组「{gname}」为原版数值"):
+            return
+        try:
+            restored = self.session.restore_support_group_vanilla(gname)
+            if restored or self._support_dirty:
+                self._support_dirty = False
+                self._populate_support_group(gname)
+                self._update_support_hint()
+                self._notify_changed()
+                self._set_status(f"已将支援效果组「{gname}」恢复为原版数值")
+        except Exception as exc:
+            messagebox.showerror("恢复原版失败", str(exc), parent=self)
+
+    def _delete_current_support_group(self) -> None:
+        if not self.session or not self._cur_support_group:
+            return
+        gname = self._cur_support_group
+        if self.session.support_group_is_vanilla(gname):
+            messagebox.showinfo("提示", f"原版支援效果分组「{gname}」不允许删除。", parent=self)
+            return
+        if not messagebox.askyesno("确认删除新增支援组", f"确定删除自定义支援效果分组「{gname}」？", parent=self):
+            return
+        try:
+            self.session.delete_added_support_group(gname)
+            self._support_dirty = False
+            self._refresh_static_comboboxes()
+            names = self.session.support_group_names()
+            next_g = names[1] if len(names) > 1 else (names[0] if names else "")
+            if next_g:
+                self._populate_support_group(next_g)
+            self._update_support_hint()
+            self._notify_changed()
+            self._set_status(f"已删除新增支援效果组「{gname}」")
+        except Exception as exc:
+            messagebox.showerror("删除失败", str(exc), parent=self)
+
+    def _jump_support_user_job(self) -> None:
+        if not self.session:
+            return
+        sel = self.sup_users_tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在下方列表中选中一个兵种。", parent=self)
+            return
+        target_jid = sel[0]
+        if self.select_job_by_id(target_jid):
+            self.tabs.select(self._tab_basic_panel)
+            self._set_status(f"已跳转至兵种：{self.session.job_name(target_jid)} ({target_jid})")
 
     # ------------------------------------------------------------------
     # Applying form changes & undo/restore
@@ -1795,9 +3275,14 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_jid:
             return
         had_draft = self.has_unapplied_draft()
-        undone = self.session.undo_job(self._cur_jid)
+        try:
+            undone = self.session.undo_job(self._cur_jid)
+        except Exception as exc:
+            messagebox.showerror("撤销失败", str(exc), parent=self)
+            return
         if undone or had_draft:
             self._form_dirty = False
+            self._refresh_static_comboboxes()
             self._refresh_job_list(keep_jid=self._cur_jid)
             self._populate_job(self._cur_jid)
             self._notify_changed()
@@ -1809,13 +3294,46 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not messagebox.askyesno("确认恢复原版", f"将 {self._cur_jid} 恢复为原版数值与原版文本键，确认继续？", parent=self):
             return
         had_draft = self.has_unapplied_draft()
-        restored = self.session.restore_job_vanilla(self._cur_jid)
+        try:
+            restored = self.session.restore_job_vanilla(self._cur_jid)
+        except Exception as exc:
+            messagebox.showerror("恢复原版失败", str(exc), parent=self)
+            return
         if restored or had_draft:
             self._form_dirty = False
+            self._refresh_static_comboboxes()
             self._refresh_job_list(keep_jid=self._cur_jid)
             self._populate_job(self._cur_jid)
             self._notify_changed()
             self._set_status(f"已将 {self._cur_jid} 恢复为原版")
+
+    def _open_batch_edit_dialog(self, *, initial_op: str | None = None) -> None:
+        if not self.session:
+            return
+        if not self._guard_unapplied_draft("打开批量修改"):
+            return
+        filtered = list(self.job_tree.get_children())
+        dlg = _BatchEditJobsDialog(
+            self,
+            self.session,
+            self.p,
+            current_jid=self._cur_jid,
+            filtered_jids=filtered,
+            initial_op=initial_op,
+        )
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        rep = dlg.result
+        self._refresh_job_list(keep_jid=self._cur_jid)
+        if self._cur_jid and self.session.find_job_row(self._cur_jid) is not None:
+            self._populate_job(self._cur_jid)
+        self._refresh_raw_tab_if_active(force=True)
+        self._notify_changed()
+        clamp_note = f"，钳位 {rep['clamped_count']} 项" if rep.get("clamped_count") else ""
+        self._set_status(
+            f"批量修改完成：共修改 {rep['changed_jobs']} 个兵种（{rep['changed_fields']} 项字段{clamp_note}）"
+        )
 
     # ------------------------------------------------------------------
     # Quick ops: stats, weapons, skills, CC, mount/dismount
@@ -2532,6 +4050,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
     # Save & Export actions
     # ------------------------------------------------------------------
     def _ensure_form_applied(self) -> bool:
+        if self._support_dirty and not self._apply_support_group_edits():
+            return False
         return (not self._cur_jid) or bool(self._apply_current_form())
 
     def _save_to_mod(self) -> None:
