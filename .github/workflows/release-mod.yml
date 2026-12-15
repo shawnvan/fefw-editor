@@ -1,0 +1,276 @@
+# Builds the Windows .exe and the Linux binary of the Mod Workbench (mod_viewer.py)
+# plus a source zip, then publishes a GitHub release. The save editor keeps its
+# own workflow and tags (release.yml, v*); this one only answers to mod-v* tags.
+#
+# Release a new version:
+#   1. bump __version__ in mod_viewer.py (e.g. "0.1.0") and commit
+#   2. git tag mod-v0.1.0 && git push origin mod-v0.1.0
+# A tag ending in -draft (mod-v0.1.0-draft) builds the same packages but opens a
+# draft release named mod-v0.1.0 instead of publishing, so they can be checked first.
+# Run workflow from the Actions tab does the same with a typed tag; GitHub only
+# offers it once this file is on the default branch.
+name: Mod Workbench release
+
+on:
+  push:
+    tags: ["mod-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to create / release, e.g. mod-v0.1.0 (add -draft for a draft release)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Check the tag matches the version in mod_viewer.py
+        shell: python
+        run: |
+          import os, re, sys
+          src = open("mod_viewer.py", encoding="utf8").read()
+          version = re.search(r'__version__ = "(.+?)"', src).group(1)
+          tag = os.environ["TAG"]
+          draft = tag.endswith("-draft")
+          if draft:
+              tag = tag[:-len("-draft")]
+          if tag != "mod-v" + version:
+              sys.exit(f"Tag {tag} does not match __version__ = {version!r} in mod_viewer.py. "
+                       f"Bump __version__ or release mod-v{version}.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"RELEASE_TAG={tag}\n")
+          print(f"Releasing {tag}{' (draft)' if draft else ''}")
+
+      - name: Check the workbench modules import and the catalogues load
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          import game_assets as ga
+          import mod_viewer
+
+          # A release bundles the decoders, so in-game icon and portrait previews are never optional.
+          assert ga.HAS_ZSTD and ga.HAS_PILLOW and ga.HAS_TEXDEC, "zstandard, Pillow and texture2ddecoder are required"
+
+          def load(name):
+              return json.loads(Path(name).read_text(encoding="utf-8"))
+
+          ids = {name: load(f"{name}_ids.json") for name in ("unit", "item", "job", "skill")}
+          assert all(isinstance(rows, dict) and rows for rows in ids.values()), list(ids)
+          names = load("chinese_names.json")
+          assert all(names[key] for key in ("items", "skills", "classes", "units")), list(names)
+          assert load("ride_details.json")
+          print(f"Mod Workbench {mod_viewer.__version__}: modules import, catalogues load")
+
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name "FEFW Mod Workbench"
+          --icon "icons/app.ico"
+          --add-data "icons/units;icons/units"
+          --add-data "unit_ids.json;." --add-data "item_ids.json;." --add-data "job_ids.json;." --add-data "skill_ids.json;."
+          --add-data "chinese_names.json;." --add-data "ride_details.json;."
+          mod_viewer.py
+
+      - name: Check the bundled workbench
+        shell: python
+        env:
+          EXE: dist/FEFW Mod Workbench.exe
+        run: |
+          import os
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+
+          archive = CArchiveReader(os.environ["EXE"])
+          assert "mod_viewer" in archive.toc, "entry script not bundled"
+          modules = {}
+          binaries = []
+          for name, entry in archive.toc.items():
+              binaries.append(name.replace("\\", "/"))
+              if entry[-1] == "z":
+                  modules.update(archive.open_embedded_archive(name).toc)
+          for module in ("gamedata_bin", "msbt", "mod_project", "mod_session_base", "merge_adapters",
+                         "game_assets", "person_assets", "g0_plan", "map_canvas", "item_config",
+                         "item_config_ui", "job_config", "job_config_ui", "person_config",
+                         "person_config_ui", "map_config", "map_config_ui", "skill_config",
+                         "skill_config_ui", "mod_ui_theme", "mod_ui_widgets", "fefw_core", "tkinter",
+                         "tkinter.ttk", "PIL.Image", "PIL.PngImagePlugin", "texture2ddecoder",
+                         "zstandard"):
+              assert module in modules, f"module not bundled: {module}"
+          # Extension modules may sit in lib-dynload/ (PyInstaller 6) or at the top level (.pyd on Windows).
+          leaves = {name.rsplit("/", 1)[-1] for name in binaries}
+          for prefix in ("_imaging.", "_texture2ddecoder.", "backend_c.", "_tkinter."):
+              assert any(leaf.startswith(prefix) for leaf in leaves), f"binary not bundled: {prefix}*"
+          for path in ("unit_ids.json", "item_ids.json", "job_ids.json", "skill_ids.json",
+                       "chinese_names.json", "ride_details.json", "icons/units/dante.png"):
+              assert archive.extract(path) == Path(path).read_bytes(), f"bundled file differs: {path}"
+          print(f"Bundled workbench complete: {len(modules)} modules, {len(archive.toc)} entries")
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "FEFW-Mod-Workbench-$env:RELEASE_TAG"
+          $stage = "stage/$name"
+          New-Item -ItemType Directory -Force "$stage" | Out-Null
+          Copy-Item "dist/FEFW Mod Workbench.exe", README.md -Destination $stage
+          # Development notes are export-ignored in .gitattributes, so take docs/ from git.
+          git archive --format zip -o docs.zip HEAD docs
+          Expand-Archive docs.zip -DestinationPath $stage
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path "stage/$name" -DestinationPath "out/$name-windows.zip"
+          git archive --format zip --prefix "$name-source/" -o "out/$name-source.zip" HEAD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*.zip
+
+  linux:
+    # Built on the oldest supported Ubuntu so the binary's glibc floor (2.35) is
+    # low enough for current Arch, Fedora, Debian 12+, Mint 21+ and so on.
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tk8.6 libtk8.6
+          pip install -r requirements.txt pyinstaller==6.11.1
+
+      - name: Check the tag matches the version in mod_viewer.py
+        shell: python
+        run: |
+          import os, re, sys
+          src = open("mod_viewer.py", encoding="utf8").read()
+          version = re.search(r'__version__ = "(.+?)"', src).group(1)
+          tag = os.environ["TAG"]
+          draft = tag.endswith("-draft")
+          if draft:
+              tag = tag[:-len("-draft")]
+          if tag != "mod-v" + version:
+              sys.exit(f"Tag {tag} does not match __version__ = {version!r} in mod_viewer.py. "
+                       f"Bump __version__ or release mod-v{version}.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"RELEASE_TAG={tag}\n")
+          print(f"Releasing {tag}{' (draft)' if draft else ''}")
+
+      - name: Build binary
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name fefw-mod-workbench
+          --add-data "icons/units:icons/units"
+          --add-data "unit_ids.json:." --add-data "item_ids.json:." --add-data "job_ids.json:." --add-data "skill_ids.json:."
+          --add-data "chinese_names.json:." --add-data "ride_details.json:."
+          mod_viewer.py
+
+      - name: Check the bundled workbench
+        shell: python
+        env:
+          EXE: dist/fefw-mod-workbench
+        run: |
+          import os
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+
+          archive = CArchiveReader(os.environ["EXE"])
+          assert "mod_viewer" in archive.toc, "entry script not bundled"
+          modules = {}
+          binaries = []
+          for name, entry in archive.toc.items():
+              binaries.append(name.replace("\\", "/"))
+              if entry[-1] == "z":
+                  modules.update(archive.open_embedded_archive(name).toc)
+          for module in ("gamedata_bin", "msbt", "mod_project", "mod_session_base", "merge_adapters",
+                         "game_assets", "person_assets", "g0_plan", "map_canvas", "item_config",
+                         "item_config_ui", "job_config", "job_config_ui", "person_config",
+                         "person_config_ui", "map_config", "map_config_ui", "skill_config",
+                         "skill_config_ui", "mod_ui_theme", "mod_ui_widgets", "fefw_core", "tkinter",
+                         "tkinter.ttk", "PIL.Image", "PIL.PngImagePlugin", "texture2ddecoder",
+                         "zstandard"):
+              assert module in modules, f"module not bundled: {module}"
+          # Extension modules may sit in lib-dynload/ (PyInstaller 6) or at the top level (.pyd on Windows).
+          leaves = {name.rsplit("/", 1)[-1] for name in binaries}
+          for prefix in ("_imaging.", "_texture2ddecoder.", "backend_c.", "_tkinter."):
+              assert any(leaf.startswith(prefix) for leaf in leaves), f"binary not bundled: {prefix}*"
+          for path in ("unit_ids.json", "item_ids.json", "job_ids.json", "skill_ids.json",
+                       "chinese_names.json", "ride_details.json", "icons/units/dante.png"):
+              assert archive.extract(path) == Path(path).read_bytes(), f"bundled file differs: {path}"
+          print(f"Bundled workbench complete: {len(modules)} modules, {len(archive.toc)} entries")
+
+      - name: Check the binary starts
+        run: |
+          sudo apt-get install -y xvfb
+          Xvfb :99 -screen 0 1280x800x24 &
+          sleep 2
+          DISPLAY=:99 timeout 15 ./dist/fefw-mod-workbench > run.log 2>&1 || code=$?
+          cat run.log
+          # timeout's 124 means the window was still open after 15 s, i.e. it started.
+          test "${code:-0}" = 124
+          # Tk reports a failed callback on stderr; the workbench starts silently even without game data.
+          if grep -q "Traceback" run.log; then exit 1; fi
+
+      - name: Package
+        run: |
+          name="FEFW-Mod-Workbench-$RELEASE_TAG"
+          stage="stage/$name"
+          mkdir -p "$stage" out
+          cp dist/fefw-mod-workbench README.md "$stage/"
+          # Development notes are export-ignored in .gitattributes, so take docs/ from git.
+          git archive --format tar HEAD docs | tar -x -C "$stage"
+          tar -C stage -czf "out/$name-linux-x86_64.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/*.tar.gz
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Resolve the release tag
+        run: echo "RELEASE_TAG=${TAG%-draft}" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          # The tag may not exist yet (draft, or a manual run from a branch); create it on this commit.
+          target_commitish: ${{ github.sha }}
+          name: Fortune's Weave Mod Workbench ${{ env.RELEASE_TAG }}
+          body_path: .github/release-mod-notes.md
+          generate_release_notes: true
+          # The save editor stays the repository's "Latest" release.
+          make_latest: false
+          draft: ${{ endsWith(env.TAG, '-draft') }}
+          files: |
+            out/*.zip
+            out/*.tar.gz

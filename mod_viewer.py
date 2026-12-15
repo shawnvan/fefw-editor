@@ -40,6 +40,7 @@ from person_config_ui import PersonConfigEditorFrame
 from skill_config_ui import SkillConfigEditorFrame
 
 HERE = Path(__file__).resolve().parent
+__version__ = "0.1.0"
 
 FILE_DESCRIPTIONS: dict[str, str] = {
     "AI.bin": "AI 行为指令与个体 AI 参数",
@@ -205,7 +206,7 @@ class ModViewerApp(tk.Tk):
         initial_mode: str | None = None,
     ) -> None:
         super().__init__()
-        self.title("FEFW Mod 工作台 · GameData 浏览器与编辑器")
+        self.title(f"FEFW Mod 工作台 · GameData 浏览器与编辑器 · v{__version__}")
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         win_w = min(1480, max(1120, sw - 80))
         win_h = min(940, max(720, sh - 100))

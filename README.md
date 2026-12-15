@@ -206,6 +206,23 @@ The byte layout and the behaviour of the two bytes were worked out by
 
 If you know where any of these live, contributions are welcome.
 
+## Mod 工作台（Mod Workbench）
+
+Mod 工作台（`mod_viewer.py`）是独立于存档编辑器的另一个窗口，用于查看和修改游戏数据表
+（`GameData/*.bin`）、文本与关卡配置，并把改动导出为可加载的 RomFS Mod。
+它不读取存档，包内也不含任何游戏数据；使用时请选择自己游戏解包出的原版目录作为基线。
+
+- **道具与商店 / 特技与加护**：查看并编辑 `Item.bin`、`Skill.bin` 的数值与中文文本。
+- **兵种与转职**：编辑 `Job.bin` 的能力、武器资质、技能、转职限制与坐骑；未实测的字段标注为「推断」。
+- **角色与立绘**：编辑 `Person` / `Growth` / `AssetTable` 等角色数据，预览游戏内立绘，新建或克隆角色。
+- **地图与关卡**：查看战场与部署（`Dispos`）配置，在地图画布上移动单位、移动或放置宝箱。
+- **Mod 差分对比 / 全量数据浏览 / 地形与宝箱**：对比 Mod 与原版的差异，只读浏览全部数据表与地形。
+- **导出**：每个编辑器底部的「保存回当前 Mod 目录…」「保存补丁工程…」「导出 romfs/ Mod…」，
+  写入前保留 `.bak` 备份。
+
+游戏内图标与立绘预览使用 `requirements.txt` 中的 Pillow 与 texture2ddecoder。
+工作台仍处于早期阶段，部分行为尚未在游戏内验证；导出前请备份 Mod 目录。
+
 ## Download
 
 For this Simplified Chinese edition, use the
@@ -220,6 +237,11 @@ provide builds of the original editor.
 * **Linux (x86-64):** extract the Linux package and run `./fefw-save-editor`.
   It requires glibc 2.35 or newer and runs under X11 or XWayland.
 * **macOS / other platforms:** run from source below.
+
+The Mod Workbench is published on the same Releases page under `mod-v*` tags
+(`FEFW-Mod-Workbench-…`): run `FEFW Mod Workbench.exe` or `./fefw-mod-workbench`,
+then pick your own extracted game dump as the baseline (see
+[Mod 工作台](#mod-工作台mod-workbench)).
 
 Keep the editor in a folder you can write to; its settings are saved beside it.
 
@@ -263,6 +285,10 @@ dependencies installed. To open a particular save folder or slot:
 ```sh
 python editor.py "/path/to/save"
 ```
+
+The Mod Workbench starts the same way with `python mod_viewer.py`. Its in-game
+icon and portrait previews also need the Pillow and texture2ddecoder listed in
+`requirements.txt`.
 
 ## Finding your save
 
@@ -410,6 +436,7 @@ custom PNGs into `icons/items/` and `icons/units/` to add or override them; see
 |---|---|
 | `editor.py`, `editor_advanced.py`, `*_page.py` | Interface and feature pages |
 | `fefw_core.py`, `fefw_layer.py`, `fefw_save.py` | Save parsing, edits, checksums and writing |
+| `mod_viewer.py`, `mod_*.py`, `*_config*.py`, `gamedata_bin.py`, `game_assets.py` | Mod Workbench: browse and edit `GameData/*.bin`, build RomFS mods |
 | Feature modules and `.json` catalogues | Units, story, supports, maps, tutorials, blessings, functions, deeds, Boons and quests |
 | `build_*.py`, `msbt.py` | Rebuild name and item tables from your own game dump |
 | `icons/` | Optional item and unit images |
@@ -472,6 +499,15 @@ The workflow ([.github/workflows/release.yml](.github/workflows/release.yml))
 checks the tag matches `__version__`, builds the Windows `.exe` with
 PyInstaller, zips it with the README and the `icons/` folder, adds a source zip
 and publishes the release.
+
+The Mod Workbench has its own version line and workflow
+([.github/workflows/release-mod.yml](.github/workflows/release-mod.yml)):
+bump `__version__` in `mod_viewer.py` and push a matching `mod-v` tag, e.g.
+`git tag mod-v0.1.1 && git push origin mod-v0.1.1`. It builds the same Windows
+and Linux packages and publishes them beside the save editor's releases without
+taking over the *Latest* badge. A tag ending in `-draft` (`mod-v0.1.1-draft`)
+opens a draft release instead, so the packages can be checked before
+publishing; *Run workflow* takes the same tags once the workflow is on `main`.
 
 ## Disclaimer
 
