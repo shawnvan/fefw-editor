@@ -28,6 +28,7 @@ from mod_ui_widgets import (
     JobPickerDialog,
     SimpleListPickerDialog,
     SkillPickerDialog,
+    TreeThumbHydrator,
     draw_icon_backdrop,
     render_icon_preview,
 )
@@ -1061,6 +1062,16 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._job_icon_photo: tk.PhotoImage | None = None
         self._header_icon_photo: tk.PhotoImage | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
+        self._job_thumb_hydrator = self._register_hydrator(
+            TreeThumbHydrator(
+                self,
+                get_tree=lambda: getattr(self, "job_tree", None),
+                load_thumb=self._load_job_row_thumb,
+                is_active=lambda: bool(self.session),
+                batch_size=24,
+                delay_ms=10,
+            )
+        )
 
         # Left filter state
         self._search_var = tk.StringVar()
@@ -1084,6 +1095,16 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._growth_learn_mode = tk.StringVar(value="当前兵种可用资质 (LID_汎用)")
         self._cc_vars: dict[str, tk.StringVar] = {}
         self._mount_vars: dict[str, tk.StringVar] = {}
+        self._cur_ride_id: str = ""
+        self._ride_dirty: bool = False
+        self._ride_populating: bool = False
+        self._ride_sel_var = tk.StringVar()
+        self._ride_scalar_vars: dict[str, tk.StringVar] = {}
+        self._ride_tier_var = tk.StringVar(value="Lv1")
+        self._ride_cur_tier: int = 1
+        self._ride_stat_vars: dict[str, tk.StringVar] = {}
+        self._ride_stat_entries: dict[str, ttk.Entry] = {}
+        self._ride_scalar_widgets: list[tk.Widget] = []
         self._sup_bind_var = tk.StringVar()
         self._sup_group_var = tk.StringVar()
         self._sup_cell_vars: list[dict[str, tk.StringVar]] = []
@@ -1112,6 +1133,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if notify_parent and self._on_romfs_change is not None:
             self._on_romfs_change(norm)
         self._appearance_tab_loaded_key = None
+        self._job_thumb_hydrator.cancel()
+        self._job_thumb_hydrator.clear_refs()
+        if self.session:
+            self._refresh_job_list(keep_jid=self._cur_jid)
         if self.session and self._cur_jid:
             row = self.session.find_job_row(self._cur_jid)
             if row is not None:
@@ -1146,6 +1171,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._form_dirty = False
         self._cur_support_group = ""
         self._support_dirty = False
+        self._cur_ride_id = ""
+        self._ride_dirty = False
+        self._job_thumb_hydrator.cancel()
+        self._job_thumb_hydrator.clear_refs()
         self._raw_tab_loaded_key = None
         self._appearance_tab_loaded_key = None
         self._growth_tab_loaded_key = None
@@ -1177,6 +1206,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             and (
                 (self._cur_jid and self._form_dirty)
                 or (self._cur_support_group and self._support_dirty)
+                or (self._cur_ride_id and self._ride_dirty)
             )
         )
 
@@ -1194,6 +1224,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._refresh_skill_tree()
         self._refresh_banned_tree()
         self._refresh_char_link_tree()
+        self._refresh_mount_detail()
+        if self._cur_ride_id:
+            self._refresh_ride_skill_trees(self._cur_ride_id)
         self._growth_tab_loaded_key = None
         self._refresh_growth_learn_if_active(force=True)
         self._appearance_tab_loaded_key = None
@@ -1555,10 +1588,13 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             self._mark_form_dirty()
 
     def _discard_current_draft(self) -> None:
-        """Restore all form widgets (and support matrix draft) back to the session's applied state."""
+        """Restore all form widgets (and support/ride drafts) back to the session's applied state."""
         if self.session and self._cur_support_group and self._support_dirty:
             self._populate_support_group(self._cur_support_group)
         self._support_dirty = False
+        if self.session and self._cur_ride_id and self._ride_dirty:
+            self._populate_ride_editor(self._cur_ride_id)
+        self._ride_dirty = False
         if self.session and self._cur_jid and self.session.find_job_row(self._cur_jid) is not None:
             self._populate_job(self._cur_jid)
         else:
@@ -1571,7 +1607,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         *,
         refresh_on_apply: bool = True,
     ) -> tuple[bool, bool]:
-        """Prompt when unapplied form or support-matrix edits exist. Returns `(proceed, applied_now)`."""
+        """Prompt when unapplied form, support-matrix, or ride edits exist. Returns `(proceed, applied_now)`."""
         if not self.has_unapplied_draft():
             return (True, False)
         parts: list[str] = []
@@ -1579,9 +1615,11 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             parts.append(f"兵种表单 ({self._cur_jid})")
         if self._cur_support_group and self._support_dirty:
             parts.append(f"支援效果分组 ({self._cur_support_group})")
+        if self._cur_ride_id and self._ride_dirty:
+            parts.append(f"坐骑配置 ({self._cur_ride_id})")
         ans = messagebox.askyesnocancel(
             "存在未应用的表单修改",
-            f"当前{'与'.join(parts)}有尚未应用的修改。\n"
+            f"当前{'、'.join(parts)}有尚未应用的修改。\n"
             f"在「{action_label}」前是否先应用这些修改？\n\n"
             "• 是：先应用当前修改再继续\n"
             "• 否：放弃当前草稿并继续\n"
@@ -1594,6 +1632,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             applied_any = False
             if self._cur_support_group and self._support_dirty:
                 if not self._apply_support_group_edits():
+                    return (False, False)
+                applied_any = True
+            if self._cur_ride_id and self._ride_dirty:
+                if not self._apply_ride_edits():
                     return (False, False)
                 applied_any = True
             if self._cur_jid and self._form_dirty:
@@ -2400,10 +2442,154 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             command=lambda: self._open_batch_edit_dialog(initial_op="move"),
         ).pack(side="left")
 
-        c2 = SectionCard(parent, title="坐骑详细信息（读取自 Job.bin :: 乗り物 与坐骑目录）")
+        c2 = SectionCard(parent, title="坐骑详细信息（当前兵种关联的 Job.bin :: 乗り物）")
         c2.pack(fill="x", pady=(0, 8))
-        self.mount_detail_text = tk.Text(c2.content, height=6, width=28, wrap="word", state="disabled")
+        self.mount_detail_text = tk.Text(c2.content, height=4, width=28, wrap="word", state="disabled")
         self.mount_detail_text.pack(fill="x")
+
+        # Card 2b: Lightweight 乗り物 (28 rides) editor
+        c2b = SectionCard(
+            parent,
+            title="坐骑配置编辑（Job.bin :: 乗り物 · 28 条现有坐骑参数、骑乘技能与 Lv1~10 补正）",
+            subtitle="不新增/删除坐骑行，直接修改现有坐骑参数并安全导出；多兵种共享同一坐骑时修改会同时生效",
+        )
+        c2b.pack(fill="x", pady=(0, 8))
+        rb = c2b.content
+
+        rsel = ttk.Frame(rb, style="Card.TFrame")
+        rsel.pack(fill="x", pady=(0, 4))
+        ttk.Label(rsel, text="编辑坐骑:", style="Muted.TLabel").pack(side="left")
+        self._ride_sel_cb = ttk.Combobox(rsel, textvariable=self._ride_sel_var, state="readonly", width=26)
+        self._ride_sel_cb.pack(side="left", padx=(6, 6))
+        self._ride_sel_cb.bind("<<ComboboxSelected>>", self._on_ride_selected)
+        ttk.Button(rsel, text="定位当前兵种坐骑", style="Small.TButton", command=self._locate_current_job_ride).pack(
+            side="left", padx=(0, 8)
+        )
+        self._ride_origin_lbl = ttk.Label(rsel, text="", style="Muted.TLabel")
+        self._ride_origin_lbl.pack(side="left")
+
+        rtop_ops = ttk.Frame(rb, style="Card.TFrame")
+        rtop_ops.pack(fill="x", pady=(0, 4))
+        self._ride_undo_btn = ttk.Button(rtop_ops, text="撤销本坐骑修改", style="Small.TButton", command=self._undo_current_ride)
+        self._ride_undo_btn.pack(side="left", padx=(0, 6))
+        self._ride_restore_btn = ttk.Button(rtop_ops, text="恢复本坐骑原版", style="Small.TButton", command=self._restore_current_ride_vanilla)
+        self._ride_restore_btn.pack(side="left")
+
+        self._ride_share_lbl = ttk.Label(rb, text="", style="Muted.TLabel", wraplength=740, justify="left")
+        self._ride_share_lbl.pack(anchor="w", pady=(0, 6))
+
+        # Scalar params grid
+        sgrid = ttk.Frame(rb, style="Card.TFrame")
+        sgrid.pack(fill="x", pady=(0, 6))
+        self._ride_scalar_widgets = []
+        for idx, (fname, zh, _ft) in enumerate(jc.RIDE_SCALAR_FIELDS):
+            rr_i, cc_i = divmod(idx, 3)
+            ttk.Label(sgrid, text=f"{zh}:", style="Muted.TLabel").grid(
+                row=rr_i, column=cc_i * 2, sticky="w", pady=2, padx=(8 if cc_i else 0, 4)
+            )
+            v = tk.StringVar()
+            v.trace_add("write", self._mark_ride_dirty)
+            self._ride_scalar_vars[fname] = v
+            if fname == "種類":
+                w = ttk.Combobox(
+                    sgrid,
+                    textvariable=v,
+                    width=13,
+                    state="readonly",
+                    values=[f"{k}: {t}" for k, t in jc.RIDE_KIND_LABELS.items()],
+                )
+            else:
+                w = ttk.Entry(sgrid, textvariable=v, width=10)
+            w.grid(row=rr_i, column=cc_i * 2 + 1, sticky="ew", pady=2)
+            self._ride_scalar_widgets.append(w)
+        for ci in range(3):
+            sgrid.columnconfigure(ci * 2 + 1, weight=1)
+
+        # Riding skills (Stage 1 & Stage 2)
+        sk_box = ttk.Frame(rb, style="Card.TFrame")
+        sk_box.pack(fill="x", pady=(2, 6))
+        self._ride_skill_trees: dict[str, ttk.Treeview] = {}
+        self._ride_skill_btns: list[ttk.Button] = []
+        for col_idx, (sf, slbl) in enumerate(jc.RIDE_SKILL_ARRAY_FIELDS):
+            sub_f = ttk.Frame(sk_box, style="Card.TFrame")
+            sub_f.grid(row=0, column=col_idx, sticky="nsew", padx=(0 if col_idx == 0 else 8, 0))
+            sk_box.columnconfigure(col_idx, weight=1)
+            hdr_s = ttk.Frame(sub_f, style="Card.TFrame")
+            hdr_s.pack(fill="x", pady=(0, 2))
+            ttk.Label(hdr_s, text=slbl, style="CardBold.TLabel").pack(side="left")
+            b_add = ttk.Button(hdr_s, text="+添加", style="Small.TButton", command=lambda f=sf: self._add_ride_skill(f))
+            b_del = ttk.Button(hdr_s, text="删除", style="Small.TButton", command=lambda f=sf: self._remove_ride_skill(f))
+            b_jmp = ttk.Button(hdr_s, text="跳转→", style="Small.TButton", command=lambda f=sf: self._jump_ride_skill(f))
+            b_jmp.pack(side="right")
+            b_del.pack(side="right", padx=(0, 4))
+            b_add.pack(side="right", padx=(0, 4))
+            self._ride_skill_btns.extend((b_add, b_del))
+            sw = ScrolledTreeview(sub_f, columns=("sid",), show="tree headings", selectmode="browse")
+            sw.pack(fill="x")
+            tr = sw.tree
+            tr.configure(height=3)
+            tr.heading("#0", text="技能名称", anchor="w")
+            tr.heading("sid", text="SID", anchor="w")
+            tr.column("#0", width=110, minwidth=70)
+            tr.column("sid", width=140, minwidth=90)
+            tr.bind("<Double-1>", lambda _e, f=sf: self._jump_ride_skill(f))
+            self._ride_skill_trees[sf] = tr
+
+        # Lv1~10 stat bonus overview Treeview + single-tier 11-stat editor
+        ttk.Label(
+            rb,
+            text="Lv1~Lv10 坐骑属性补正（-99~99，点击任意阶段行载入下方编辑）:",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(2, 2))
+        stat_cols = tuple(jp for jp, _ in jc.STAT_FIELDS)
+        twrap = ScrolledTreeview(rb, columns=stat_cols, show="tree headings", selectmode="browse")
+        twrap.pack(fill="x", pady=(0, 6))
+        self.ride_tiers_tree = twrap.tree
+        self.ride_tiers_tree.configure(height=5)
+        self.ride_tiers_tree.heading("#0", text="阶段", anchor="w")
+        self.ride_tiers_tree.column("#0", width=52, minwidth=46, stretch=False)
+        for jp, zh in jc.STAT_FIELDS:
+            self.ride_tiers_tree.heading(jp, text=zh[:2], anchor="center")
+            self.ride_tiers_tree.column(jp, width=42, minwidth=34, anchor="center")
+        self.ride_tiers_tree.bind("<<TreeviewSelect>>", self._on_ride_tier_tree_select)
+
+        tbar = ttk.Frame(rb, style="Card.TFrame")
+        tbar.pack(fill="x", pady=(0, 4))
+        ttk.Label(tbar, text="当前编辑阶段:", style="Muted.TLabel").pack(side="left")
+        self._ride_tier_cb = ttk.Combobox(
+            tbar,
+            textvariable=self._ride_tier_var,
+            state="readonly",
+            width=7,
+            values=[f"Lv{i}" for i in range(1, jc.RIDE_STAT_TIERS + 1)],
+        )
+        self._ride_tier_cb.pack(side="left", padx=(6, 10))
+        self._ride_tier_cb.bind("<<ComboboxSelected>>", self._on_ride_tier_combo_select)
+
+        rstat_grid = ttk.Frame(rb, style="Card.TFrame")
+        rstat_grid.pack(fill="x", pady=(0, 6))
+        self._ride_stat_vars = {}
+        self._ride_stat_entries = {}
+        for idx, (jp, zh) in enumerate(jc.STAT_FIELDS):
+            ttk.Label(rstat_grid, text=zh[:2], style="Muted.TLabel").grid(row=0, column=idx, padx=2)
+            sv = tk.StringVar()
+            sv.trace_add("write", self._mark_ride_dirty)
+            ent = ttk.Entry(rstat_grid, textvariable=sv, width=4, justify="center")
+            ent.grid(row=1, column=idx, sticky="ew", padx=2, pady=2)
+            rstat_grid.columnconfigure(idx, weight=1)
+            self._ride_stat_vars[jp] = sv
+            self._ride_stat_entries[jp] = ent
+
+        rapply = ttk.Frame(rb, style="Card.TFrame")
+        rapply.pack(fill="x")
+        self._ride_apply_btn = ttk.Button(
+            rapply, text="应用坐骑修改", style="Accent.TButton", command=self._apply_ride_edits
+        )
+        self._ride_apply_btn.pack(side="left", padx=(0, 6))
+        self._ride_delta_btn = ttk.Button(
+            rapply, text="Lv1~10 战斗属性 +N", style="Small.TButton", command=self._quick_ride_all_tiers_delta
+        )
+        self._ride_delta_btn.pack(side="left")
 
         c3 = SectionCard(parent, title="骑乘与下马形态属性差异对比")
         c3.pack(fill="x")
@@ -2801,6 +2987,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._sup_group_cb.configure(values=sup_names)
         ride_vals = [""] + [self._fmt_ride_ref(rid) for rid in self.session.all_ride_ids()]
         self._ride_cb.configure(values=ride_vals)
+        self._ride_sel_cb.configure(values=[self._fmt_ride_ref(rid) for rid in self.session.all_ride_ids()])
 
     def _update_dirty_lbl(self) -> None:
         if not self.session:
@@ -2842,9 +3029,17 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._raw_search_after_id = None
         self._refresh_raw_tree()
 
+    def _load_job_row_thumb(self, entry: tuple[str, str, str, int, tuple[int, int, int]]) -> tk.PhotoImage | None:
+        jid, _disp, icon_name, sex, tint = entry
+        return self._job_thumb_hydrator.get_or_load(
+            (jid, icon_name, sex, tint),
+            lambda: self.asset_resolver.load_job_icon_tk(jid, icon_name=icon_name, sex=sex, tint_rgb=tint, size=20),
+        )
+
     def _refresh_job_list(self, keep_jid: str | None = None) -> None:
         if not self.session:
             return
+        self._job_thumb_hydrator.cancel()
         if self._filter_after_id is not None:
             try:
                 self.after_cancel(self._filter_after_id)
@@ -2869,6 +3064,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
 
         statuses = self.session.all_job_statuses()
         self.job_tree.delete(*self.job_tree.get_children())
+        thumb_queue: list[tuple[str, str, str, int, tuple[int, int, int]]] = []
         shown = 0
         for st in statuses:
             if st.category == "dismount" and not show_dm:
@@ -2934,9 +3130,14 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 ),
                 tags=tuple(tags),
             )
+            r_row = self.session.find_job_row(st.jid)
+            ico_nm = str(r_row.values.get("アイコン名", "") or "") if r_row is not None else ""
+            tint = (230, 92, 92) if st.category == "enemy" else (82, 160, 255)
+            thumb_queue.append((st.jid, st.zh_name, ico_nm, st.sex, tint))
             shown += 1
 
         self._count_lbl.configure(text=f"显示 {shown} / {len(statuses)} 条")
+        self._job_thumb_hydrator.enqueue(thumb_queue)
         target = keep_jid or self._cur_jid
         if target and self.job_tree.exists(target):
             self._suppress_select_guard = True
@@ -3040,6 +3241,14 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 self._mount_vars[f].set(str(row.values.get(f, 0)))
             self._refresh_mount_detail()
             self._refresh_dismount_diff()
+            if not self._ride_dirty:
+                target_rid = rid if (rid and self.session.find_ride_row(rid) is not None) else (
+                    self._cur_ride_id
+                    if (self._cur_ride_id and self.session.find_ride_row(self._cur_ride_id) is not None)
+                    else next((x for x in self.session.all_ride_ids() if x != "RID_無し"), "")
+                )
+                if target_rid:
+                    self._populate_ride_editor(target_rid)
 
             # Tab 7: Support effects
             cur_sup = str(row.values.get("支援効果", "") or "")
@@ -4485,6 +4694,382 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 self.mount_detail_text.insert("1.0", "当前兵种未关联坐骑（步行/非骑乘）。")
         self.mount_detail_text.configure(state="disabled")
 
+    # 乗り物 (28 rides) lightweight editor handlers
+    def _mark_ride_dirty(self, *_args: Any) -> None:
+        if self._ride_populating or not self.session or not self._cur_ride_id:
+            return
+        if not self.session.ride_is_editable(self._cur_ride_id):
+            return
+        if not self._ride_dirty:
+            self._ride_dirty = True
+            self._update_dirty_lbl()
+
+    def _guard_ride_draft(self, action_label: str) -> bool:
+        if not (self.session and self._cur_ride_id and self._ride_dirty):
+            return True
+        ans = messagebox.askyesnocancel(
+            "坐骑配置有未应用修改",
+            f"当前坐骑「{self.session.ride_name(self._cur_ride_id)} ({self._cur_ride_id})」有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True:
+            return self._apply_ride_edits()
+        self._ride_dirty = False
+        self._populate_ride_editor(self._cur_ride_id)
+        self._update_dirty_lbl()
+        return True
+
+    def _confirm_shared_ride_edit(self, rid: str, action_desc: str) -> bool:
+        assert self.session is not None
+        users = self.session.jobs_using_ride(rid)
+        if len(users) < 2:
+            return True
+        preview = "、".join(f"{self.session.job_name(j)}({j})" for j in users[:8])
+        more = f" 等共 {len(users)} 个兵种" if len(users) > 8 else f"（共 {len(users)} 个兵种）"
+        return bool(
+            messagebox.askyesno(
+                "确认修改共享坐骑配置",
+                f"坐骑「{self.session.ride_name(rid)} ({rid})」当前被多个兵种共享：\n{preview}{more}\n\n"
+                f"继续执行「{action_desc}」将同时影响上述全部兵种。确认继续？",
+                parent=self,
+            )
+        )
+
+    def _populate_ride_editor(self, rid: str, *, tier: int | None = None) -> None:
+        if not self.session:
+            return
+        row = self.session.find_ride_row(rid)
+        if row is None:
+            return
+        self._ride_populating = True
+        try:
+            self._cur_ride_id = rid
+            self._ride_sel_var.set(self._fmt_ride_ref(rid))
+            editable = self.session.ride_is_editable(rid)
+            st_lbl = {
+                "vanilla": "来源: 原版",
+                "mod_modified": "来源: Mod修改",
+                "session_modified": "来源: 本次修改",
+            }.get(self.session.ride_status(rid), "")
+            self._ride_origin_lbl.configure(text=st_lbl)
+
+            users = self.session.jobs_using_ride(rid)
+            if not editable:
+                self._ride_share_lbl.configure(
+                    text="ℹ 占位坐骑 RID_無し 为只读项，请选择其他坐骑进行编辑。",
+                    foreground=self.p.get("muted", "#9099aa"),
+                )
+            elif len(users) >= 2:
+                names = "、".join(self.session.job_name(j) for j in users[:6])
+                more = f" 等 {len(users)} 个兵种" if len(users) > 6 else f"（{len(users)} 个兵种）"
+                self._ride_share_lbl.configure(
+                    text=f"⚠ 当前坐骑被 {names}{more} 共享，修改将同时影响全部关联兵种。",
+                    foreground=self.p.get("modified", "#e0a958"),
+                )
+            elif len(users) == 1:
+                self._ride_share_lbl.configure(
+                    text=f"当前坐骑由 {self.session.job_name(users[0])} ({users[0]}) 独占使用。",
+                    foreground=self.p.get("muted", "#9099aa"),
+                )
+            else:
+                self._ride_share_lbl.configure(
+                    text="当前坐骑未被兵种表设为默认坐骑（通常为玩家可获取/成长坐骑）。",
+                    foreground=self.p.get("muted", "#9099aa"),
+                )
+
+            for fname, _zh, _ft in jc.RIDE_SCALAR_FIELDS:
+                val = int(row.values.get(fname, 0) or 0)
+                if fname == "種類":
+                    self._ride_scalar_vars[fname].set(f"{val}: {jc.RIDE_KIND_LABELS.get(val, '未知')}")
+                else:
+                    self._ride_scalar_vars[fname].set(str(val))
+
+            w_state = "normal" if editable else "disabled"
+            cb_state = "readonly" if editable else "disabled"
+            for idx, w in enumerate(self._ride_scalar_widgets):
+                fname = jc.RIDE_SCALAR_FIELDS[idx][0]
+                w.configure(state=cb_state if fname == "種類" else w_state)
+            for b in self._ride_skill_btns:
+                b.configure(state=w_state)
+            for ent in self._ride_stat_entries.values():
+                ent.configure(state=w_state)
+            for btn in (self._ride_apply_btn, self._ride_delta_btn, self._ride_undo_btn, self._ride_restore_btn):
+                btn.configure(state=w_state)
+
+            self._refresh_ride_skill_trees(rid)
+            self._refresh_ride_tiers_tree(rid)
+            use_tier = tier if (tier is not None and 1 <= tier <= jc.RIDE_STAT_TIERS) else self._ride_cur_tier
+            self._load_ride_tier_into_entries(rid, use_tier)
+            self._ride_dirty = False
+        finally:
+            self._ride_populating = False
+        self._update_dirty_lbl()
+
+    def _refresh_ride_skill_trees(self, rid: str) -> None:
+        assert self.session is not None
+        row = self.session.find_ride_row(rid)
+        for sf, _lbl in jc.RIDE_SKILL_ARRAY_FIELDS:
+            tr = self._ride_skill_trees[sf]
+            tr.delete(*tr.get_children())
+            if row is None:
+                continue
+            for idx, sid in enumerate(row.values.get(sf, []) or []):
+                tr.insert("", "end", iid=f"{sf}:{idx}", text=self.session.skill_name(sid), values=(sid,))
+
+    def _refresh_ride_tiers_tree(self, rid: str) -> None:
+        assert self.session is not None
+        self.ride_tiers_tree.delete(*self.ride_tiers_tree.get_children())
+        for t in range(1, jc.RIDE_STAT_TIERS + 1):
+            st_map = self.session.ride_tier_stats(rid, t)
+            vals = tuple(str(st_map[jp]) for jp, _ in jc.STAT_FIELDS)
+            self.ride_tiers_tree.insert("", "end", iid=f"T:{t}", text=f"Lv{t}", values=vals)
+
+    def _load_ride_tier_into_entries(self, rid: str, tier: int) -> None:
+        assert self.session is not None
+        prev_pop = self._ride_populating
+        self._ride_populating = True
+        try:
+            self._ride_cur_tier = tier
+            self._ride_tier_var.set(f"Lv{tier}")
+            st_map = self.session.ride_tier_stats(rid, tier)
+            for jp, _ in jc.STAT_FIELDS:
+                self._ride_stat_vars[jp].set(str(st_map[jp]))
+            tid = f"T:{tier}"
+            if self.ride_tiers_tree.exists(tid):
+                self.ride_tiers_tree.selection_set(tid)
+                self.ride_tiers_tree.see(tid)
+        finally:
+            self._ride_populating = prev_pop
+
+    def _on_ride_selected(self, _e=None) -> None:
+        if not self.session:
+            return
+        want = self._parse_ref_id(self._ride_sel_var.get())
+        if not want or want == self._cur_ride_id:
+            return
+        if not self._guard_ride_draft(f"切换至坐骑 {want}"):
+            self._ride_sel_var.set(self._fmt_ride_ref(self._cur_ride_id))
+            return
+        self._populate_ride_editor(want)
+
+    def _locate_current_job_ride(self) -> None:
+        if not self.session or not self._cur_jid:
+            return
+        row = self.session.find_job_row(self._cur_jid)
+        if row is None:
+            return
+        rid = str(row.values.get("乗り物", "") or "")
+        if not rid or self.session.find_ride_row(rid) is None:
+            messagebox.showinfo("提示", "当前兵种未关联默认坐骑。", parent=self)
+            return
+        if rid != self._cur_ride_id:
+            if not self._guard_ride_draft(f"定位至坐骑 {rid}"):
+                return
+            self._populate_ride_editor(rid)
+
+    def _on_ride_tier_tree_select(self, _e=None) -> None:
+        if self._ride_populating or not self.session or not self._cur_ride_id:
+            return
+        sel = self.ride_tiers_tree.selection()
+        if not sel:
+            return
+        try:
+            want_t = int(sel[0].split(":")[1])
+        except (IndexError, ValueError):
+            return
+        if want_t == self._ride_cur_tier:
+            return
+        if not self._guard_ride_draft(f"切换至坐骑成长阶段 Lv{want_t}"):
+            tid = f"T:{self._ride_cur_tier}"
+            if self.ride_tiers_tree.exists(tid):
+                self._ride_populating = True
+                try:
+                    self.ride_tiers_tree.selection_set(tid)
+                finally:
+                    self._ride_populating = False
+            return
+        self._load_ride_tier_into_entries(self._cur_ride_id, want_t)
+
+    def _on_ride_tier_combo_select(self, _e=None) -> None:
+        if self._ride_populating or not self.session or not self._cur_ride_id:
+            return
+        raw = self._ride_tier_var.get().strip()
+        try:
+            want_t = int(raw.removeprefix("Lv"))
+        except ValueError:
+            return
+        if want_t == self._ride_cur_tier:
+            return
+        if not self._guard_ride_draft(f"切换至坐骑成长阶段 Lv{want_t}"):
+            self._ride_populating = True
+            try:
+                self._ride_tier_var.set(f"Lv{self._ride_cur_tier}")
+            finally:
+                self._ride_populating = False
+            return
+        self._load_ride_tier_into_entries(self._cur_ride_id, want_t)
+
+    def _apply_ride_edits(self) -> bool:
+        if not self.session or not self._cur_ride_id:
+            return False
+        rid = self._cur_ride_id
+        if not self.session.ride_is_editable(rid):
+            return False
+        updates: dict[str, Any] = {}
+        try:
+            for fname, _zh, _ft in jc.RIDE_SCALAR_FIELDS:
+                raw = self._ride_scalar_vars[fname].get().strip()
+                updates[fname] = jc.parse_enum_choice(raw) if fname == "種類" else raw
+            suf = "" if self._ride_cur_tier == 1 else f"#{self._ride_cur_tier}"
+            for jp, _ in jc.STAT_FIELDS:
+                updates[f"{jp}{suf}"] = self._ride_stat_vars[jp].get().strip()
+            rt = self.session.ride_table()
+            row = self.session.find_ride_row(rid)
+            assert rt is not None and row is not None
+            fmap = {f.unique_name: f for f in rt.fields}
+            has_diff = False
+            for k, v in updates.items():
+                cv = self.session._coerce_ride_field(fmap[k], v, existing_val=row.values.get(k))
+                if jc._norm_val(row.values.get(k)) != jc._norm_val(cv):
+                    has_diff = True
+        except Exception as exc:
+            messagebox.showerror("坐骑参数校验失败", str(exc), parent=self)
+            return False
+
+        if not has_diff:
+            self._ride_dirty = False
+            self._update_dirty_lbl()
+            return True
+        if not self._confirm_shared_ride_edit(rid, f"保存坐骑「{self.session.ride_name(rid)}」修改"):
+            return False
+        try:
+            changed = self.session.update_ride_fields(rid, updates)
+            self._ride_dirty = False
+            self._populate_ride_editor(rid, tier=self._ride_cur_tier)
+            self._refresh_mount_detail()
+            self._notify_changed()
+            self._set_status(f"已更新坐骑 {rid}（{len(changed)} 项变化）")
+            return True
+        except Exception as exc:
+            messagebox.showerror("应用坐骑修改失败", str(exc), parent=self)
+            return False
+
+    def _quick_ride_all_tiers_delta(self) -> None:
+        if not self.session or not self._cur_ride_id or not self.session.ride_is_editable(self._cur_ride_id):
+            return
+        rid = self._cur_ride_id
+        if not self._guard_ride_draft("调整 Lv1~10 战斗属性"):
+            return
+        val = simpledialog.askinteger(
+            "坐骑全阶段属性调整",
+            f"将坐骑「{self.session.ride_name(rid)}」的 Lv1~Lv10 全部 9 项战斗属性统一增减多少？（可填负数）",
+            parent=self,
+        )
+        if val is None or val == 0:
+            return
+        if not self._confirm_shared_ride_edit(rid, f"Lv1~10 战斗属性 {val:+d}"):
+            return
+        try:
+            changed = self.session.apply_ride_all_tiers_delta(rid, val)
+            self._populate_ride_editor(rid, tier=self._ride_cur_tier)
+            self._refresh_mount_detail()
+            self._notify_changed()
+            self._set_status(f"已调整坐骑 {rid} Lv1~10 战斗属性 {val:+d}（{len(changed)} 项变化）")
+        except Exception as exc:
+            messagebox.showerror("调整坐骑属性失败", str(exc), parent=self)
+
+    def _add_ride_skill(self, field: str) -> None:
+        if not self.session or not self._cur_ride_id or not self.session.ride_is_editable(self._cur_ride_id):
+            return
+        rid = self._cur_ride_id
+        if not self._guard_ride_draft(f"添加坐骑技能 ({field})"):
+            return
+        dlg = SkillPickerDialog(self, f"选择坐骑技能 ({field})", self.session.skill_picker_entries(), self.p)
+        self.wait_window(dlg)
+        if not dlg.result:
+            return
+        row = self.session.find_ride_row(rid)
+        assert row is not None
+        cur = list(row.values.get(field, []) or [])
+        if dlg.result in cur:
+            return
+        if not self._confirm_shared_ride_edit(rid, f"添加骑乘技能 {dlg.result}"):
+            return
+        cur.append(dlg.result)
+        self.session.update_ride_fields(rid, {field: cur})
+        self._populate_ride_editor(rid, tier=self._ride_cur_tier)
+        self._refresh_mount_detail()
+        self._notify_changed()
+
+    def _remove_ride_skill(self, field: str) -> None:
+        if not self.session or not self._cur_ride_id or not self.session.ride_is_editable(self._cur_ride_id):
+            return
+        rid = self._cur_ride_id
+        tr = self._ride_skill_trees[field]
+        sel = tr.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先选中要删除的骑乘技能。", parent=self)
+            return
+        if not self._guard_ride_draft(f"删除坐骑技能 ({field})"):
+            return
+        idx = int(sel[0].split(":")[1])
+        row = self.session.find_ride_row(rid)
+        assert row is not None
+        cur = list(row.values.get(field, []) or [])
+        if not (0 <= idx < len(cur)):
+            return
+        removed = cur[idx]
+        if not self._confirm_shared_ride_edit(rid, f"删除骑乘技能 {removed}"):
+            return
+        cur.pop(idx)
+        self.session.update_ride_fields(rid, {field: cur})
+        self._populate_ride_editor(rid, tier=self._ride_cur_tier)
+        self._refresh_mount_detail()
+        self._notify_changed()
+
+    def _jump_ride_skill(self, field: str) -> None:
+        tr = self._ride_skill_trees[field]
+        sel = tr.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先选中一条骑乘技能。", parent=self)
+            return
+        if self._on_open_skill is None:
+            return
+        vals = tr.item(sel[0], "values")
+        if vals and vals[0]:
+            self._on_open_skill(vals[0])
+
+    def _undo_current_ride(self) -> None:
+        if not self.session or not self._cur_ride_id or not self.session.ride_is_editable(self._cur_ride_id):
+            return
+        rid = self._cur_ride_id
+        had_draft = self._ride_dirty
+        undone = self.session.undo_ride(rid)
+        if undone or had_draft:
+            self._ride_dirty = False
+            self._populate_ride_editor(rid, tier=self._ride_cur_tier)
+            self._refresh_mount_detail()
+            self._notify_changed()
+            self._set_status(f"已撤销坐骑 {rid} 的本次修改")
+
+    def _restore_current_ride_vanilla(self) -> None:
+        if not self.session or not self._cur_ride_id or not self.session.ride_is_editable(self._cur_ride_id):
+            return
+        rid = self._cur_ride_id
+        if not messagebox.askyesno("确认恢复坐骑原版", f"将坐骑「{self.session.ride_name(rid)} ({rid})」恢复为原版参数，确认继续？", parent=self):
+            return
+        had_draft = self._ride_dirty
+        restored = self.session.restore_ride_vanilla(rid)
+        if restored or had_draft:
+            self._ride_dirty = False
+            self._populate_ride_editor(rid, tier=self._ride_cur_tier)
+            self._refresh_mount_detail()
+            self._notify_changed()
+            self._set_status(f"已将坐骑 {rid} 恢复为原版")
+
     def _refresh_dismount_diff(self) -> None:
         self.dismount_diff_text.configure(state="normal")
         self.dismount_diff_text.delete("1.0", "end")
@@ -4628,6 +5213,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
     def _ensure_form_applied(self) -> bool:
         if self._support_dirty and not self._apply_support_group_edits():
             return False
+        if self._ride_dirty and not self._apply_ride_edits():
+            return False
         return (not self._cur_jid) or bool(self._apply_current_form())
 
     def _save_to_mod(self) -> None:
@@ -4654,6 +5241,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 self._update_support_hint()
                 if self._cur_support_group:
                     self._refresh_support_users_tree(self._cur_support_group)
+                if self._cur_ride_id and not self._ride_dirty:
+                    self._populate_ride_editor(self._cur_ride_id, tier=self._ride_cur_tier)
             self._update_dirty_lbl()
             self._notify_changed()
 

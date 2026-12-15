@@ -84,9 +84,17 @@ class StageInfo:
 class GameCatalog:
     """Localized lookup tables for persons, items, jobs, skills, and stage titles."""
 
-    def __init__(self, vanilla_root: Path):
+    def __init__(
+        self,
+        vanilla_root: Path,
+        mod_data_root: Path | None = None,
+        *,
+        job_session: Any | None = None,
+    ):
         self.vanilla_root = vanilla_root
         self.van_gd = mp._find_vanilla_gamedata(vanilla_root)
+        self.mod_data_root = mod_data_root
+        self._job_session: Any | None = job_session
         cn_path = HERE / "chinese_names.json"
         self._cn: dict[str, dict[str, str]] = (
             json.loads(cn_path.read_text(encoding="utf-8")) if cn_path.is_file() else {}
@@ -99,6 +107,12 @@ class GameCatalog:
         self._person_msgs = self._load_msbt("Person.msbt.zst")
         self._item_msgs = self._load_msbt("Item.msbt.zst")
         self._skill_msgs = self._load_msbt("Skill.msbt.zst")
+        self._job_msgs: dict[str, str] = {}
+        self._van_ride_msgs: dict[str, str] = {}
+        self._mod_ride_msgs: dict[str, str] = {}
+        self._ride_details_by_key: dict[str, dict[str, Any]] = msb.load_ride_details_catalog(
+            HERE / "ride_details.json"
+        )
         self._terrain_msgs = self._load_msbt("Terrain.msbt.zst")
 
         self.person_names: dict[str, str] = {}
@@ -106,8 +120,14 @@ class GameCatalog:
         self.item_entries: list[tuple[str, str, str, str]] = []  # [(iid, display, filter_group, kind_label)]
         self.all_skills: list[tuple[str, str]] = []  # [(sid, display)]
         self.all_jobs: list[tuple[str, str]] = []    # [(jid, display)]
+        self._job_name_map: dict[str, str] = {}
+        self._ride_name_map: dict[str, str] = {}
         self.terrain_styles: dict[str, tuple[tuple[int, int, int], str, int]] = {}
         self._build_catalogs()
+
+    def attach_job_session(self, job_session: Any | None) -> None:
+        self._job_session = job_session
+        self.refresh_job_catalog()
 
     @staticmethod
     def _load_json(path: Path) -> dict[str, dict]:
@@ -115,13 +135,29 @@ class GameCatalog:
             return {}
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def _load_msbt(self, name: str) -> dict[str, str]:
+    def _load_msbt(self, name: str, *, prefer_mod: bool = False) -> dict[str, str]:
+        base: dict[str, str] = {}
         msg_dir = mp._find_vanilla_msg_dir(self.vanilla_root, "CNzh")
         if msg_dir and (msg_dir / name).is_file():
-            return msbt.read(str(msg_dir / name))
-        fallback = HERE / "CNzh" / name
-        if fallback.is_file():
-            return msbt.read(str(fallback))
+            base = msbt.read(str(msg_dir / name))
+        else:
+            fallback = HERE / "CNzh" / name
+            if fallback.is_file():
+                base = msbt.read(str(fallback))
+        if prefer_mod and self.mod_data_root is not None:
+            mod_msg = msb.find_msg_file(self.mod_data_root, name)
+            if mod_msg is not None and mod_msg.is_file():
+                merged = dict(base)
+                merged.update(msbt.read(str(mod_msg)))
+                return merged
+        return base
+
+    def _load_mod_msbt_only(self, name: str) -> dict[str, str]:
+        if self.mod_data_root is None:
+            return {}
+        mod_msg = msb.find_msg_file(self.mod_data_root, name)
+        if mod_msg is not None and mod_msg.is_file():
+            return msbt.read(str(mod_msg))
         return {}
 
     def _build_catalogs(self) -> None:
@@ -147,15 +183,7 @@ class GameCatalog:
                     zh = self.skill_name(r.key, r.values.get("名前", ""))
                     self.all_skills.append((r.key, zh))
 
-        job_bin = self.van_gd / "Job.bin"
-        if job_bin.is_file():
-            tbl = gb.read_bin(job_bin).table("兵種")
-            if tbl:
-                for r in tbl.rows:
-                    if not r.key:
-                        continue
-                    zh = self.job_name(r.key)
-                    self.all_jobs.append((r.key, zh))
+        self.refresh_job_catalog()
 
         person_bin = self.van_gd / "Person.bin"
         if person_bin.is_file():
@@ -223,15 +251,86 @@ class GameCatalog:
             zh = sid.removeprefix("SID_")
         return zh
 
+    def refresh_job_catalog(self) -> None:
+        """Rebuild job & ride lookup tables from live `JobConfigSession` or Mod-priority `Job.bin`."""
+        self.all_jobs = []
+        self._job_name_map = {}
+        self._ride_name_map = {}
+        if self._job_session is not None:
+            js = self._job_session
+            cur_msgs = js._cur_msg_texts()
+            for jid in js.all_job_ids():
+                zh = str(js.job_name(jid, _cur_msgs=cur_msgs) or "")
+                self._job_name_map[jid] = zh
+                self.all_jobs.append((jid, zh))
+            for rid in js.all_ride_ids():
+                self._ride_name_map[rid] = str(js.ride_name(rid, _cur_msgs=cur_msgs) or "")
+            return
+
+        self._job_msgs = self._load_msbt("Job.msbt.zst", prefer_mod=True)
+        self._van_ride_msgs = self._load_msbt("Ride.msbt.zst", prefer_mod=False)
+        self._mod_ride_msgs = self._load_mod_msbt_only("Ride.msbt.zst")
+        mod_job = (self.mod_data_root / "GameData" / "Job.bin") if self.mod_data_root else None
+        job_bin = mod_job if (mod_job is not None and mod_job.is_file()) else (self.van_gd / "Job.bin")
+        if job_bin.is_file():
+            bf = gb.read_bin(job_bin)
+            tbl = bf.table("兵種")
+            if tbl:
+                for r in tbl.rows:
+                    if not r.key:
+                        continue
+                    nkey = str(r.values.get("名前", "") or "")
+                    zh = (self._job_msgs.get(nkey, "") if nkey else "") or self._cn_lookup("classes", r.key)
+                    if not zh:
+                        h = f"{core.id_hash(r.key):08x}"
+                        meta = self._job_ids.get(h, {})
+                        zh = meta.get("en") or meta.get("jp") or r.key.removeprefix("JID_")
+                    self._job_name_map[r.key] = zh
+                    self.all_jobs.append((r.key, zh))
+            rt = bf.table("乗り物")
+            if rt:
+                for r in rt.rows:
+                    if not r.key:
+                        continue
+                    nkey = str(r.values.get("名前", "") or "")
+                    self._ride_name_map[r.key] = msb.resolve_ride_name(
+                        r.key,
+                        nkey,
+                        mod_ride_msgs=self._mod_ride_msgs,
+                        van_ride_msgs=self._van_ride_msgs,
+                        ride_details_by_key=self._ride_details_by_key,
+                    )
+
     def job_name(self, jid: str) -> str:
         if not jid:
             return ""
+        if self._job_session is not None:
+            if self._job_session.find_job_row(jid) is not None:
+                return str(self._job_session.job_name(jid))
+        if jid in self._job_name_map:
+            return self._job_name_map[jid]
         zh = self._cn_lookup("classes", jid)
         if not zh:
             h = f"{core.id_hash(jid):08x}"
             meta = self._job_ids.get(h, {})
             zh = meta.get("en") or meta.get("jp") or jid.removeprefix("JID_")
         return zh
+
+    def ride_name(self, rid: str) -> str:
+        if not rid:
+            return ""
+        if self._job_session is not None:
+            if self._job_session.find_ride_row(rid) is not None:
+                return str(self._job_session.ride_name(rid))
+        if rid in self._ride_name_map:
+            return self._ride_name_map[rid]
+        return msb.resolve_ride_name(
+            rid,
+            "",
+            mod_ride_msgs=self._mod_ride_msgs,
+            van_ride_msgs=self._van_ride_msgs,
+            ride_details_by_key=self._ride_details_by_key,
+        )
 
     def battle_title(self, title_key: str, fallback: str) -> str:
         return self._battle_titles.get(title_key, "") or fallback
@@ -240,11 +339,17 @@ class GameCatalog:
 class MapConfigSession:
     """In-memory map configuration editor with undo-free patch diff & romfs export."""
 
-    def __init__(self, vanilla_root: Path, existing_mod_root: Path | None = None):
+    def __init__(
+        self,
+        vanilla_root: Path,
+        existing_mod_root: Path | None = None,
+        *,
+        job_session: Any | None = None,
+    ):
         self.vanilla_root = vanilla_root
         self.van_gd = mp._find_vanilla_gamedata(vanilla_root)
         self.mod_romfs = mp._resolve_romfs_root(existing_mod_root) if existing_mod_root else None
-        self.catalog = GameCatalog(vanilla_root)
+        self.catalog = GameCatalog(vanilla_root, self.mod_romfs, job_session=job_session)
 
         self._van_bins: dict[str, gb.BinFile] = {}
         self._base_bins: dict[str, gb.BinFile] = {}
@@ -259,6 +364,12 @@ class MapConfigSession:
         self._edit_seq = 0
         self._exported_project_snapshots: dict[tuple[int, int], dict[str, gb.BinFile]] = {}
         self._export_lock = threading.Lock()
+
+    def attach_job_session(self, job_session: Any | None) -> None:
+        self.catalog.attach_job_session(job_session)
+
+    def refresh_job_catalog(self) -> None:
+        self.catalog.refresh_job_catalog()
 
     def _load_bin(self, rel: str) -> gb.BinFile:
         if rel not in self._cur_bins:

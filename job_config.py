@@ -223,6 +223,34 @@ SUPPORT_STAT_FIELDS: tuple[tuple[str, str], ...] = (
     ("攻速", "攻击速度"),
 )
 
+RIDE_KIND_LABELS: dict[int, str] = {
+    0: "无 / 占位",
+    1: "马",
+    2: "欧鲁尼乌斯",
+    3: "飞马",
+    4: "飞龙",
+    5: "战象",
+}
+
+RIDE_SCALAR_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("種類", "坐骑类别", "u8"),
+    ("成長", "可成长 (0/1)", "u8"),
+    ("固有", "固有标识", "u8"),
+    ("価値", "稀有价值", "u8"),
+    ("名声経験", "名声经验", "u8"),
+    ("肉", "肉类偏好", "u8"),
+    ("魚", "鱼类偏好", "u8"),
+    ("野菜", "蔬菜偏好", "u8"),
+    ("味", "口味偏好", "u8"),
+)
+
+RIDE_SKILL_ARRAY_FIELDS: tuple[tuple[str, str], ...] = (
+    ("騎乗スキル1段階", "1阶段骑乘技能"),
+    ("騎乗スキル2段階", "2阶段骑乘技能"),
+)
+
+RIDE_STAT_TIERS: int = 10
+
 SUPPORT_STAGE_LABELS: tuple[str, ...] = (
     "Lv0 (无支援)",
     "Lv1 (C)",
@@ -404,6 +432,21 @@ def decode_extra_bounds(fdef: gb.FieldDef) -> tuple[float, float] | None:
     if lo <= hi:
         return (lo, hi)
     return None
+
+
+_UNSET = object()
+
+
+def _effective_int_bounds(fdef: gb.FieldDef) -> tuple[int, int]:
+    """Return integer `(lo, hi)` intersecting `SCALAR_TYPE_BOUNDS` with `FieldDef.extra` bounds."""
+    type_lo, type_hi = SCALAR_TYPE_BOUNDS[fdef.ftype]
+    extra = decode_extra_bounds(fdef)
+    if extra is not None:
+        lo = max(type_lo, int(extra[0]))
+        hi = min(type_hi, int(extra[1]))
+        if lo <= hi:
+            return (lo, hi)
+    return (type_lo, type_hi)
 
 
 def _norm_val(v: Any) -> Any:
@@ -677,14 +720,22 @@ class JobConfigSession:
             copy.deepcopy(self.base_msg_doc) if self.base_msg_doc is not None else None
         )
 
+        # Load Ride.msbt.zst (read-only lookup, Mod priority over vanilla)
+        van_ride_msg_p = self._find_msg_file(self.van_base_root, "Ride.msbt.zst")
+        if van_ride_msg_p is None:
+            van_ride_msg_p = self._find_msg_file(HERE, "Ride.msbt.zst")
+        self._van_ride_msgs: dict[str, str] = msbt.read(str(van_ride_msg_p)) if van_ride_msg_p else {}
+        mod_ride_msg_p = (
+            self._find_msg_file(self.mod_data_root, "Ride.msbt.zst") if self.mod_data_root else None
+        )
+        self._mod_ride_msgs: dict[str, str] = msbt.read(str(mod_ride_msg_p)) if mod_ride_msg_p else {}
+
         # Static catalogs for Chinese names & ride metadata
         self._job_ids: dict[str, Any] = self._load_json_dict(HERE / "job_ids.json")
         self._cn_names: dict[str, Any] = self._load_json_dict(HERE / "chinese_names.json")
-        self._ride_details_by_key: dict[str, dict[str, Any]] = {}
-        raw_rides = self._load_json_dict(HERE / "ride_details.json")
-        for info in raw_rides.values():
-            if isinstance(info, dict) and info.get("key"):
-                self._ride_details_by_key[str(info["key"])] = info
+        self._ride_details_by_key: dict[str, dict[str, Any]] = msb.load_ride_details_catalog(
+            HERE / "ride_details.json"
+        )
 
         self.dirty_bin: bool = False
         self.dirty_msg: bool = False
@@ -783,13 +834,13 @@ class JobConfigSession:
         van_s, van_i, van_p = self._resolve_target_ids_for_gamedata_dir(None)
         if self.mod_gd is not None and self.mod_gd.is_dir():
             mod_s, mod_i, mod_p = self._resolve_target_ids_for_gamedata_dir(self.mod_gd)
-            self._baseline_skill_ids: frozenset[str] = frozenset(van_s | mod_s)
-            self._baseline_item_ids: frozenset[str] = frozenset(van_i | mod_i)
-            self._baseline_person_ids: frozenset[str] = frozenset(van_p | mod_p)
+            self._baseline_skill_ids: frozenset[str] = frozenset((van_s or set()) | (mod_s or set()))
+            self._baseline_item_ids: frozenset[str] = frozenset((van_i or set()) | (mod_i or set()))
+            self._baseline_person_ids: frozenset[str] = frozenset((van_p or set()) | (mod_p or set()))
         else:
-            self._baseline_skill_ids = frozenset(van_s)
-            self._baseline_item_ids = frozenset(van_i)
-            self._baseline_person_ids = frozenset(van_p)
+            self._baseline_skill_ids = frozenset(van_s or set())
+            self._baseline_item_ids = frozenset(van_i or set())
+            self._baseline_person_ids = frozenset(van_p or set())
         self._baseline_msg_keys: frozenset[str] = frozenset(
             set(self._van_msg_texts.keys()) | set(self._base_msg_texts.keys())
         )
@@ -822,6 +873,8 @@ class JobConfigSession:
             st_d = diff.get("支援効果", {})
             st_groups = st_d.get("groups", {}) if isinstance(st_d, dict) else {}
             n_sup = len(st_groups)
+            rt_d = diff.get("乗り物", {})
+            n_ride = len(rt_d.get("modified", [])) + len(rt_d.get("added", []))
             sub: list[str] = []
             if n_mod:
                 sub.append(f"{n_mod} 兵种修改")
@@ -829,6 +882,8 @@ class JobConfigSession:
                 sub.append(f"{n_add} 兵种新增")
             if n_sup:
                 sub.append(f"{n_sup} 支援组")
+            if n_ride:
+                sub.append(f"{n_ride} 坐骑修改")
             if sub:
                 parts.append(f"Job.bin ({' / '.join(sub)})")
             else:
@@ -944,33 +999,40 @@ class JobConfigSession:
     def ride_name(self, rid: str, *, _cur_msgs: dict[str, str] | None = None) -> str:
         if not rid:
             return ""
-        rd = self._ride_details_by_key.get(rid)
-        if rd and rd.get("name"):
-            return str(rd["name"])
-        rt = self.ride_table()
-        if rt is not None:
-            rrow = next((r for r in rt.rows if r.key == rid), None)
-            if rrow is not None:
-                mkey = str(rrow.values.get("名前", "") or "")
-                cur_msgs = _cur_msgs if _cur_msgs is not None else self._cur_msg_texts()
-                if mkey and cur_msgs.get(mkey):
-                    return cur_msgs[mkey]
-                if mkey and self._van_msg_texts.get(mkey):
-                    return self._van_msg_texts[mkey]
-        return rid.removeprefix("RID_")
+        rrow = self.find_ride_row(rid)
+        mkey = str(rrow.values.get("名前", "") or "") if rrow is not None else ""
+        return msb.resolve_ride_name(
+            rid,
+            mkey,
+            mod_ride_msgs=self._mod_ride_msgs,
+            van_ride_msgs=self._van_ride_msgs,
+            ride_details_by_key=self._ride_details_by_key,
+        )
 
     def ride_info(self, rid: str) -> dict[str, Any] | None:
         if not rid:
             return None
-        rt = self.ride_table()
-        rrow = next((r for r in rt.rows if r.key == rid), None) if rt is not None else None
+        rrow = self.find_ride_row(rid)
         rd = self._ride_details_by_key.get(rid, {})
-        cur_msgs = self._cur_msg_texts()
         name = self.ride_name(rid)
-        help_txt = str(rd.get("description", "") or "")
-        if not help_txt and rrow is not None:
-            hkey = str(rrow.values.get("ヘルプ", "") or "")
+        hkey = str(rrow.values.get("ヘルプ", "") or "") if rrow is not None else ""
+        help_txt = ""
+        if hkey:
+            help_txt = self._mod_ride_msgs.get(hkey, "") or self._van_ride_msgs.get(hkey, "")
+        if not help_txt:
+            help_txt = str(rd.get("description", "") or "")
+        if not help_txt and hkey:
+            cur_msgs = self._cur_msg_texts()
             help_txt = cur_msgs.get(hkey, "") or self._van_msg_texts.get(hkey, "")
+        kind_str = ""
+        if rrow is not None:
+            kv_raw = rrow.values.get("種類")
+            if isinstance(kv_raw, int) and not isinstance(kv_raw, bool):
+                kind_str = RIDE_KIND_LABELS.get(kv_raw, f"未知({kv_raw})")
+            elif kv_raw is not None and str(kv_raw):
+                kind_str = str(kv_raw)
+        if not kind_str:
+            kind_str = str(rd.get("type", "") or "")
         users = [
             r.key for r in self.jobs_table().rows
             if str(r.values.get("乗り物", "") or "") == rid
@@ -980,7 +1042,7 @@ class JobConfigSession:
         return {
             "rid": rid,
             "name": name,
-            "type": str(rd.get("type", "") or (rrow.values.get("種類", "") if rrow else "")),
+            "type": kind_str,
             "description": help_txt,
             "innate": int(rrow.values.get("固有", 0)) if rrow else 0,
             "growth": int(rrow.values.get("成長", 0)) if rrow else 0,
@@ -995,6 +1057,148 @@ class JobConfigSession:
         if rt is None:
             return []
         return [r.key for r in rt.rows if r.key]
+
+    def find_ride_row(self, rid: str, bf: gb.BinFile | None = None) -> gb.Row | None:
+        if not rid:
+            return None
+        tbl = (bf or self.cur_job).table("乗り物")
+        if tbl is None:
+            return None
+        return next((r for r in tbl.rows if r.key == rid), None)
+
+    def ride_is_editable(self, rid: str) -> bool:
+        return bool(rid and rid != "RID_無し" and self.find_ride_row(rid) is not None)
+
+    def jobs_using_ride(self, rid: str) -> list[str]:
+        if not rid:
+            return []
+        return [
+            r.key for r in self.jobs_table().rows
+            if r.key and str(r.values.get("乗り物", "") or "") == rid
+        ]
+
+    def ride_status(self, rid: str) -> str:
+        cur = self.find_ride_row(rid, self.cur_job)
+        if cur is None:
+            return "missing"
+        base = self.find_ride_row(rid, self.base_job)
+        van = self.find_ride_row(rid, self.van_job)
+        if base is not None and self._row_changed_fields(base, cur):
+            return "session_modified"
+        if van is not None and self._row_changed_fields(van, cur):
+            return "mod_modified"
+        return "vanilla"
+
+    def ride_tier_stats(self, rid: str, tier: int) -> dict[str, int]:
+        if not (1 <= tier <= RIDE_STAT_TIERS):
+            raise ValueError(f"坐骑成长阶段应为 1~{RIDE_STAT_TIERS}，收到: {tier}")
+        row = self.find_ride_row(rid)
+        if row is None:
+            raise KeyError(f"坐骑不存在: {rid!r}")
+        suf = "" if tier == 1 else f"#{tier}"
+        return {jp: int(row.values.get(f"{jp}{suf}", 0) or 0) for jp, _ in STAT_FIELDS}
+
+    def _coerce_ride_field(self, fdef: gb.FieldDef, raw: Any, *, existing_val: Any = _UNSET) -> Any:
+        ft = fdef.ftype
+        if ft in SCALAR_TYPE_BOUNDS:
+            type_lo, type_hi = SCALAR_TYPE_BOUNDS[ft]
+            if isinstance(raw, bool):
+                raise ValueError(f"字段 {fdef.unique_name} 不接受布尔值")
+            try:
+                iv = int(str(raw).strip(), 0) if isinstance(raw, str) else int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"字段 {fdef.unique_name} 需要整数，收到: {raw!r}") from exc
+            if iv < type_lo or iv > type_hi:
+                raise ValueError(f"字段 {fdef.unique_name} 超出 {ft} 范围 [{type_lo}, {type_hi}]: {iv}")
+            elo, ehi = _effective_int_bounds(fdef)
+            if (iv < elo or iv > ehi) and (existing_val is _UNSET or iv != existing_val):
+                raise ValueError(f"字段 {fdef.unique_name} 超出表内声明范围 [{elo}, {ehi}]: {iv}")
+            return iv
+        if ft in ("data[]", "string[]"):
+            if not isinstance(raw, (list, tuple)):
+                raise ValueError(f"字段 {fdef.unique_name} 需要字符串列表，收到: {type(raw).__name__}")
+            return [str(x).strip() for x in raw if str(x).strip()]
+        if ft in ("string", "data"):
+            if not isinstance(raw, str):
+                raise ValueError(f"字段 {fdef.unique_name} 需要字符串，收到: {type(raw).__name__}")
+            return raw.strip()
+        raise ValueError(f"坐骑表暂不支持直接编辑字段类型 {ft} ({fdef.unique_name})")
+
+    def update_ride_fields(self, rid: str, updates: dict[str, Any]) -> list[str]:
+        """Atomically validate and update existing `Job.bin :: 乗り物` row fields (no row expansion)."""
+        if not rid or rid == "RID_無し":
+            raise ValueError("占位坐骑 RID_無し 不可编辑")
+        rt = self.ride_table()
+        row = self.find_ride_row(rid)
+        if rt is None or row is None:
+            raise KeyError(f"坐骑不存在: {rid!r}")
+        fdef_map = {f.unique_name: f for f in rt.fields}
+        coerced: dict[str, Any] = {}
+        for k, raw in updates.items():
+            if k in ("RID", "名前", "ヘルプ"):
+                raise ValueError(f"暂不支持直接修改坐骑键/文本键字段: {k}")
+            fdef = fdef_map.get(k)
+            if fdef is None:
+                raise KeyError(f"乗り物 表不存在字段: {k!r}")
+            coerced[k] = self._coerce_ride_field(fdef, raw, existing_val=row.values.get(k))
+        changed: list[str] = []
+        for k, val in coerced.items():
+            if _norm_val(row.values.get(k)) != _norm_val(val):
+                row.values[k] = copy.deepcopy(val)
+                changed.append(k)
+        if changed:
+            self._edit_seq += 1
+            self._recompute_dirty_flags()
+        return changed
+
+    def apply_ride_all_tiers_delta(
+        self,
+        rid: str,
+        delta: int,
+        *,
+        include_extra: bool = False,
+    ) -> list[str]:
+        """Adjust Lv1~Lv10 ride stat bonuses by `delta` clamped to per-field table bounds."""
+        if not self.ride_is_editable(rid):
+            raise ValueError(f"坐骑 {rid!r} 不可编辑")
+        rt = self.ride_table()
+        row = self.find_ride_row(rid)
+        assert rt is not None and row is not None
+        fdef_map = {f.unique_name: f for f in rt.fields}
+        stat_cols = STAT_FIELDS if include_extra else STAT_FIELDS[:9]
+        updates: dict[str, int] = {}
+        for tier in range(1, RIDE_STAT_TIERS + 1):
+            suf = "" if tier == 1 else f"#{tier}"
+            for jp, _ in stat_cols:
+                k = f"{jp}{suf}"
+                lo, hi = _effective_int_bounds(fdef_map[k])
+                cur_v = int(row.values.get(k, 0) or 0)
+                updates[k] = max(lo, min(hi, cur_v + int(delta)))
+        return self.update_ride_fields(rid, updates)
+
+    def undo_ride(self, rid: str) -> bool:
+        cur = self.find_ride_row(rid, self.cur_job)
+        base = self.find_ride_row(rid, self.base_job)
+        if cur is None or base is None:
+            return False
+        if not self._row_changed_fields(base, cur):
+            return False
+        cur.values = copy.deepcopy(base.values)
+        self._edit_seq += 1
+        self._recompute_dirty_flags()
+        return True
+
+    def restore_ride_vanilla(self, rid: str) -> bool:
+        cur = self.find_ride_row(rid, self.cur_job)
+        van = self.find_ride_row(rid, self.van_job)
+        if cur is None or van is None:
+            return False
+        if not self._row_changed_fields(van, cur):
+            return False
+        cur.values = copy.deepcopy(van.values)
+        self._edit_seq += 1
+        self._recompute_dirty_flags()
+        return True
 
     @staticmethod
     def _find_support_group(bf: gb.BinFile | None, group_name: str) -> gb.Group | None:
@@ -3336,43 +3540,57 @@ class JobConfigSession:
         gd_dir: Path | None,
         filenames: tuple[str, ...],
         table_name: str,
-    ) -> set[str]:
+    ) -> set[str] | None:
         out: set[str] = set()
+        found_any = False
         for fn in filenames:
             p = (gd_dir / fn) if (gd_dir is not None and (gd_dir / fn).is_file()) else (self.van_gd / fn)
             if not p.is_file():
                 continue
+            found_any = True
             out.update(_read_table_ids_cached(p, table_name))
-        return out
+        return out if found_any else None
 
-    def _resolve_target_ids_for_gamedata_dir(self, gd_dir: Path | None) -> tuple[set[str], set[str], set[str]]:
+    def _resolve_target_ids_for_gamedata_dir(
+        self,
+        gd_dir: Path | None,
+    ) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
         sids = self._read_effective_table_ids_from_dir(gd_dir, ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル")
         iids = self._read_effective_table_ids_from_dir(gd_dir, ("Item.bin", "Item_P0.bin", "Item_P1.bin"), "アイテム")
         pids = self._read_effective_table_ids_from_dir(gd_dir, ("Person.bin",), "個人")
         return sids, iids, pids
 
-    def _resolve_target_ids_for_project(self, project_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    def _resolve_target_ids_for_project(
+        self,
+        project_dir: Path,
+    ) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
         sids: set[str] = set()
+        found_s = False
         for fn in ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"):
             bf = mp.resolve_project_gamedata_bin(project_dir, self.van_gd, fn)
             if bf is not None:
+                found_s = True
                 tbl = bf.table("スキル")
                 if tbl is not None:
                     sids.update(r.key for r in tbl.rows if r.key)
         iids: set[str] = set()
+        found_i = False
         for fn in ("Item.bin", "Item_P0.bin", "Item_P1.bin"):
             bf = mp.resolve_project_gamedata_bin(project_dir, self.van_gd, fn)
             if bf is not None:
+                found_i = True
                 tbl = bf.table("アイテム")
                 if tbl is not None:
                     iids.update(r.key for r in tbl.rows if r.key)
         pids: set[str] = set()
+        found_p = False
         pbf = mp.resolve_project_gamedata_bin(project_dir, self.van_gd, "Person.bin")
         if pbf is not None:
+            found_p = True
             pt = pbf.table("個人")
             if pt is not None:
                 pids.update(r.key for r in pt.rows if r.key)
-        return sids, iids, pids
+        return (sids if found_s else None), (iids if found_i else None), (pids if found_p else None)
 
     def validate_for_export(
         self,
@@ -3409,10 +3627,26 @@ class JobConfigSession:
                 seen_jids.add(r.key)
                 valid_jids.add(r.key)
 
-        # Export-stage checks use target directory IDs; edit-stage falls back to live companions
+        # Export-stage checks use target directory IDs; edit-stage falls back to live companions.
+        # Distinguish "target set explicitly resolved (even if empty)" from "table absent in fixture".
         valid_sids = target_skill_ids if target_skill_ids is not None else self._live_companion_skill_ids()
         valid_iids = target_item_ids if target_item_ids is not None else self._live_companion_item_ids()
         valid_pids = target_person_ids if target_person_ids is not None else self._live_companion_person_ids()
+        check_sids = (
+            target_skill_ids is not None
+            or bool(valid_sids)
+            or (self._item_skill_session is not None and self._item_skill_session.skill_table() is not None)
+        )
+        check_iids = (
+            target_item_ids is not None
+            or bool(valid_iids)
+            or (self._item_skill_session is not None and self._item_skill_session.items_table() is not None)
+        )
+        check_pids = (
+            target_person_ids is not None
+            or bool(valid_pids)
+            or (self._person_session is not None and self._person_session.person_table() is not None)
+        )
         live_sids = self._live_companion_skill_ids()
         live_iids = self._live_companion_item_ids()
         live_pids = self._live_companion_person_ids()
@@ -3505,23 +3739,101 @@ class JobConfigSession:
                 _report_ref_issue(r.key, "支援効果", sup, "支援效果分组", prior_valid_set=prior_supports)
             for iid_field in ("CC必要アイテム", "CC表示武器"):
                 iid = str(r.values.get(iid_field, "") or "")
-                if iid and valid_iids and iid not in valid_iids:
+                if iid and check_iids and iid not in valid_iids:
                     _report_ref_issue(r.key, iid_field, iid, "道具 IID", live_set=live_iids, prior_valid_set=prior_iids)
             for iid in (r.values.get("専用装備", []) or []):
-                if iid and valid_iids and iid not in valid_iids:
+                if iid and check_iids and iid not in valid_iids:
                     _report_ref_issue(r.key, "専用装備", iid, "专用装备 IID", live_set=live_iids, prior_valid_set=prior_iids)
             for sf, _slbl in SKILL_ARRAY_FIELDS:
                 for sid in (r.values.get(sf, []) or []):
-                    if sid and valid_sids and sid not in valid_sids:
+                    if sid and check_sids and sid not in valid_sids:
                         _report_ref_issue(r.key, sf, sid, "特技 SID", live_set=live_sids, prior_valid_set=prior_sids)
             for pid in (r.values.get("CC禁止キャラ", []) or []):
-                if pid and valid_pids and pid not in valid_pids:
+                if pid and check_pids and pid not in valid_pids:
                     _report_ref_issue(r.key, "CC禁止キャラ", pid, "角色 PID", live_set=live_pids, prior_valid_set=prior_pids)
             if self.cur_msg_doc is not None:
                 for tfield in ("名前", "ヘルプ"):
                     lbl = str(r.values.get(tfield, "") or "")
                     if lbl and lbl not in eff_msgs:
                         _report_ref_issue(r.key, tfield, lbl, "MSBT 文本键", prior_valid_set=prior_msgs)
+
+        # Validate 乗り物 table scalars, declared extra bounds, skill refs, and duplicate conversion RID refs
+        if rt is not None:
+            before_ride_map = {r.key: r for r in before_rt.rows if r.key} if before_rt is not None else {}
+            base_rt = self.base_job.table("乗り物")
+            base_ride_map = {r.key: r for r in base_rt.rows if r.key} if base_rt is not None else {}
+            rt_fdefs = {f.unique_name: f for f in rt.fields}
+            lo8, hi8 = SCALAR_TYPE_BOUNDS["s8"]
+            lo_u8, hi_u8 = SCALAR_TYPE_BOUNDS["u8"]
+            for rr in rt.rows:
+                if not rr.key:
+                    continue
+                before_rr = before_ride_map.get(rr.key)
+                base_rr = base_ride_map.get(rr.key)
+                for sf, szh, ft in RIDE_SCALAR_FIELDS:
+                    rv = rr.values.get(sf, 0)
+                    lo_b, hi_b = (lo_u8, hi_u8) if ft == "u8" else (lo8, hi8)
+                    if isinstance(rv, bool) or not isinstance(rv, int) or rv < lo_b or rv > hi_b:
+                        errors.append(f"乗り物.{rr.key}.{szh} 超出 {ft} 范围: {rv!r}")
+                        continue
+                    fdef = rt_fdefs.get(sf)
+                    if fdef is not None:
+                        elo, ehi = _effective_int_bounds(fdef)
+                        if rv < elo or rv > ehi:
+                            is_preexisting = (
+                                (before_rr is not None and before_rr.values.get(sf) == rv)
+                                or (base_rr is not None and base_rr.values.get(sf) == rv)
+                            )
+                            if is_preexisting:
+                                warnings.append(
+                                    f"[底稿原有] 乗り物.{rr.key}.{szh} 超出表内声明范围 [{elo}, {ehi}]: {rv}"
+                                )
+                            else:
+                                errors.append(
+                                    f"乗り物.{rr.key}.{szh} 超出表内声明范围 [{elo}, {ehi}]: {rv}"
+                                )
+                for tier in range(1, RIDE_STAT_TIERS + 1):
+                    suf = "" if tier == 1 else f"#{tier}"
+                    for jp, _ in STAT_FIELDS:
+                        k = f"{jp}{suf}"
+                        rv = rr.values.get(k, 0)
+                        if isinstance(rv, bool) or not isinstance(rv, int) or rv < lo8 or rv > hi8:
+                            errors.append(f"乗り物.{rr.key}.{k} 超出 s8 范围: {rv!r}")
+                            continue
+                        fdef = rt_fdefs.get(k)
+                        if fdef is not None:
+                            elo, ehi = _effective_int_bounds(fdef)
+                            if rv < elo or rv > ehi:
+                                is_preexisting = (
+                                    (before_rr is not None and before_rr.values.get(k) == rv)
+                                    or (base_rr is not None and base_rr.values.get(k) == rv)
+                                )
+                                if is_preexisting:
+                                    warnings.append(
+                                        f"[底稿原有] 乗り物.{rr.key}.{k} 超出表内声明范围 [{elo}, {ehi}]: {rv}"
+                                    )
+                                else:
+                                    errors.append(
+                                        f"乗り物.{rr.key}.{k} 超出表内声明范围 [{elo}, {ehi}]: {rv}"
+                                    )
+                dup_rid = str(rr.values.get("重複変換", "") or "")
+                if dup_rid and dup_rid not in valid_rids:
+                    was_p = before_rr is not None and str(before_rr.values.get("重複変換", "") or "") == dup_rid
+                    if was_p and dup_rid not in prior_rids:
+                        historical_warnings.append(f"[底稿原有] 乗り物.{rr.key}.重複変換: 找不到坐骑 RID {dup_rid!r}")
+                    else:
+                        errors.append(f"乗り物.{rr.key}.重複変換: 目标目录中缺少坐骑 RID {dup_rid!r}")
+                for rsf, _rslbl in RIDE_SKILL_ARRAY_FIELDS:
+                    for sid in (rr.values.get(rsf, []) or []):
+                        if sid and check_sids and sid not in valid_sids:
+                            was_p = before_rr is not None and sid in (before_rr.values.get(rsf, []) or [])
+                            in_live = bool(live_sids and sid in live_sids)
+                            was_v = bool(prior_sids and sid in prior_sids)
+                            if was_p and not in_live and not was_v:
+                                historical_warnings.append(f"[底稿原有] 乗り物.{rr.key}.{rsf}: 找不到特技 SID {sid!r}")
+                            else:
+                                hint = "（属于其他编辑器未保存的新增条目，请先保存或导出关联模块）" if in_live else ""
+                                errors.append(f"乗り物.{rr.key}.{rsf}: 目标目录中缺少特技 SID {sid!r}{hint}")
 
         if not errors:
             try:
@@ -3723,6 +4035,7 @@ class JobConfigSession:
         return {
             "files": updated_files,
             "g0_synced": g0_synced,
+            "warnings": val["warnings"],
             "historical_warnings": val["historical_warnings"],
         }
 

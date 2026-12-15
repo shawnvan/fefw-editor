@@ -102,8 +102,31 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                 pass
             raise
 
-    def load_session(self, vanilla_root: Path, mod_root: Path | None = None) -> None:
-        self.set_session(mc.MapConfigSession(vanilla_root, mod_root))
+    def load_session(
+        self,
+        vanilla_root: Path,
+        mod_root: Path | None = None,
+        *,
+        job_session: Any | None = None,
+    ) -> None:
+        self.set_session(mc.MapConfigSession(vanilla_root, mod_root, job_session=job_session))
+
+    def refresh_job_references(self, *, refresh_catalog: bool = True) -> None:
+        if self.session is None:
+            return
+        if refresh_catalog:
+            self.session.refresh_job_catalog()
+        self._refresh_job_ride_labels()
+
+    def _refresh_job_ride_labels(self, *_args: Any) -> None:
+        if self.session is None:
+            return
+        if hasattr(self, "_p_job_name_lbl"):
+            jid = self.p_job_var.get().strip()
+            self._p_job_name_lbl.configure(text=self.session.catalog.job_name(jid) if jid else "")
+        if hasattr(self, "_u_ride_name_lbl"):
+            rid = self.u_vars["ride"].get().strip()
+            self._u_ride_name_lbl.configure(text=self.session.catalog.ride_name(rid) if rid else "")
 
     # ------------------------------------------------------------------ UI build
     def _build_ui(self) -> None:
@@ -297,6 +320,9 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             ttk.Label(grid, text=lbl, style="Muted.TLabel").grid(row=r, column=c, sticky="w", padx=(0, 4), pady=4)
             w = 12 if key in ("legion", "ride") else 7
             ttk.Entry(grid, textvariable=self.u_vars[key], width=w).grid(row=r, column=c + 1, sticky="we", padx=(0, 10), pady=4)
+        self._u_ride_name_lbl = ttk.Label(grid, text="", style="Muted.TLabel")
+        self._u_ride_name_lbl.grid(row=4, column=2, columnspan=2, sticky="w", padx=(4, 0), pady=4)
+        self.u_vars["ride"].trace_add("write", self._refresh_job_ride_labels)
         for col_i in (1, 3):
             grid.columnconfigure(col_i, weight=1)
 
@@ -332,7 +358,10 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         top.pack(fill="x", pady=(0, 8))
         ttk.Label(top, text="兵种:", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=3)
         self.p_job_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.p_job_var, width=16).grid(row=0, column=1, columnspan=3, sticky="we", padx=(4, 0), pady=3)
+        self.p_job_var.trace_add("write", self._refresh_job_ride_labels)
+        ttk.Entry(top, textvariable=self.p_job_var, width=16).grid(row=0, column=1, columnspan=2, sticky="we", padx=(4, 6), pady=3)
+        self._p_job_name_lbl = ttk.Label(top, text="", style="Muted.TLabel")
+        self._p_job_name_lbl.grid(row=0, column=3, sticky="w", pady=3)
         ttk.Label(top, text="相对成长:", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=3)
         self.p_rel_g = tk.StringVar()
         ttk.Entry(top, textvariable=self.p_rel_g, width=6).grid(row=1, column=1, sticky="we", padx=(4, 10), pady=3)
@@ -578,6 +607,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self.u_vars["az"].set(str(row.values.get("出現Z", 0)))
         self.u_vars["legion"].set(str(row.values.get("軍団兵", "")))
         self.u_vars["ride"].set(str(row.values.get("乗り物", "")))
+        self._refresh_job_ride_labels()
 
         for (ik, dk), (ivar, lbl, dvar) in zip(mc.ITEM_SLOTS, self.item_vars):
             it = row.values.get(ik, "")
@@ -593,6 +623,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             return
         self.p_title.configure(text=f"{pid} · {pname}")
         self.p_job_var.set(prow.values.get("兵種", ""))
+        self._refresh_job_ride_labels()
         self.p_rel_g.set(str(prow.values.get("相対成長", 0)))
         self.p_fix_g.set(str(prow.values.get("固定成長", 0)))
         for sk, _ in mc.STAT_FIELDS:

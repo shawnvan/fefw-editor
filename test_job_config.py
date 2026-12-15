@@ -3429,6 +3429,378 @@ class TestJobConfigPhase1(unittest.TestCase):
             finally:
                 root.destroy()
 
+    # ------------------------------------------------------------------
+    # Phase 3 (offline-safe): Job list thumbnails, 乗り物 editor, map_config job sync
+    # ------------------------------------------------------------------
+    def test_p3_ride_table_edit_validation_merge_g0_and_undo(self) -> None:
+        js = jc.JobConfigSession(HERE)
+
+        # 1. RID_無し is read-only; bounds & skill validation enforced
+        self.assertFalse(js.ride_is_editable("RID_無し"))
+        self.assertTrue(js.ride_is_editable("RID_馬"))
+        with self.assertRaises(ValueError):
+            js.update_ride_fields("RID_無し", {"価値": 1})
+        with self.assertRaisesRegex(ValueError, "超出 s8 范围"):
+            js.update_ride_fields("RID_馬", {"速さ#10": 200})
+        with self.assertRaisesRegex(ValueError, "超出 u8 范围"):
+            js.update_ride_fields("RID_馬", {"価値": 300})
+
+        # Invalid riding skill SID rejected at export validation
+        js_bad = jc.JobConfigSession(HERE)
+        js_bad.update_ride_fields("RID_馬", {"騎乗スキル1段階": ["SID_NO_SUCH_RIDE_SKILL"]})
+        vrep = js_bad.validate_for_export()
+        self.assertTrue(any("SID_NO_SUCH_RIDE_SKILL" in e for e in vrep["errors"]))
+
+        # 2. Valid edits (scalars, Lv10 stats, riding skills, all-tiers delta) + unsaved summary
+        orig_lv10_spd = js.ride_tier_stats("RID_馬", 10)["速さ"]
+        js.update_ride_fields("RID_馬", {"価値": 4, "速さ#10": orig_lv10_spd + 3, "騎乗スキル1段階": ["SID_共なる疾走", "SID_再移動"]})
+        self.assertEqual(js.ride_status("RID_馬"), "session_modified")
+        self.assertTrue(any("坐骑修改" in p for p in js.unsaved_summary()))
+
+        js.apply_ride_all_tiers_delta("RID_ロシナン", 2)
+        self.assertEqual(
+            js.ride_tier_stats("RID_ロシナン", 1)["力"],
+            int(js.find_ride_row("RID_ロシナン", js.van_job).values["力"]) + 2,
+        )
+
+        # 3. 3-way merge & ownership tracking across RomFS & patch project, plus undo & re-export
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            romfs_out = tmp / "romfs_ride"
+            proj_out = tmp / "proj_ride"
+
+            # Pre-seed target RomFS with an unrelated ride edit (RID_黒馬 価値=5)
+            other = jc.JobConfigSession(HERE)
+            other.update_ride_fields("RID_黒馬", {"価値": 5})
+            other.export_romfs(romfs_out)
+            other.export_project(proj_out)
+
+            # Export our RID_馬 & RID_ロシナン edits -> merges cleanly preserving RID_黒馬
+            js.export_romfs(romfs_out)
+            js.export_project(proj_out)
+            mid = jc.JobConfigSession(HERE, romfs_out)
+            self.assertEqual(mid.find_ride_row("RID_馬").values["価値"], 4)
+            self.assertEqual(mid.ride_tier_stats("RID_馬", 10)["速さ"], orig_lv10_spd + 3)
+            self.assertIn("SID_再移動", mid.find_ride_row("RID_馬").values["騎乗スキル1段階"])
+            self.assertEqual(mid.find_ride_row("RID_黒馬").values["価値"], 5)
+            self.assertEqual(mt.verify_bin_bytes((romfs_out / "romfs" / "GameData" / "Job.bin").read_bytes()), [])
+
+            # Undo RID_馬 & re-export -> RID_馬 returns to vanilla, RID_黒馬 & RID_ロシナン preserved!
+            self.assertTrue(js.undo_ride("RID_馬"))
+            js.export_romfs(romfs_out)
+            js.export_project(proj_out)
+            after_undo = jc.JobConfigSession(HERE, romfs_out)
+            self.assertEqual(after_undo.find_ride_row("RID_馬").values["価値"], js.find_ride_row("RID_馬", js.van_job).values["価値"])
+            self.assertEqual(after_undo.find_ride_row("RID_黒馬").values["価値"], 5)
+            rebuilt = tmp / "rebuilt_ride"
+            mp.build_mod(HERE, proj_out, rebuilt)
+            re_proj = jc.JobConfigSession(HERE, rebuilt)
+            self.assertEqual(re_proj.find_ride_row("RID_黒馬").values["価値"], 5)
+            self.assertEqual(re_proj.ride_tier_stats("RID_ロシナン", 1)["力"], js.ride_tier_stats("RID_ロシナン", 1)["力"])
+
+            # 4. G0 save_to_mod_dir compatibility on copied myMod (if present)
+            if MYMOD_ROOT.is_dir():
+                g0_copy = tmp / "g0_ride"
+                shutil.copytree(MYMOD_ROOT, g0_copy)
+                g0_js = jc.JobConfigSession(HERE, g0_copy)
+                g0_js.update_ride_fields("RID_馬", {"価値": 4})
+                rep = g0_js.save_to_mod_dir()
+                self.assertTrue(rep["g0_synced"])
+                self.assertEqual(mt.verify_bin_bytes((g0_copy / "g0-data" / "GameData" / "Job.bin").read_bytes()), [])
+                self.assertEqual(jc.JobConfigSession(HERE, g0_copy).find_ride_row("RID_馬").values["価値"], 4)
+
+    def test_p3_map_config_mod_priority_and_live_job_session_sync(self) -> None:
+        import map_config as mc
+        from map_config_ui import MapConfigEditorFrame
+
+        with tempfile.TemporaryDirectory() as td:
+            mod_dir = Path(td) / "romfs_map_job"
+            js = jc.JobConfigSession(HERE)
+            js.set_job_text("JID_闘士", "名前", "测试超级斗士")
+            js.export_romfs(mod_dir)
+
+            # 1. Disk Mod-priority Job.msbt.zst picked up by MapConfigSession without live JobConfigSession
+            ms_disk = mc.MapConfigSession(HERE, mod_dir / "romfs")
+            self.assertEqual(ms_disk.catalog.job_name("JID_闘士"), "测试超级斗士")
+            self.assertTrue(any(j == "JID_闘士" and nm == "测试超级斗士" for j, nm in ms_disk.catalog.all_jobs))
+
+            # 2. Live JobConfigSession attachment reflects unsaved job renames immediately in MapConfigEditorFrame
+            ms_live = mc.MapConfigSession(HERE, job_session=js)
+            self.assertEqual(ms_live.catalog.job_name("JID_闘士"), "测试超级斗士")
+            js.set_job_text("JID_闘士", "名前", "实时战神斗士")
+            self.assertEqual(ms_live.catalog.job_name("JID_闘士"), "实时战神斗士")
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                map_ed = MapConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+                map_ed.pack(fill="both", expand=True)
+                map_ed.load_session(HERE, job_session=js)
+                root.update_idletasks()
+                map_ed.p_job_var.set("JID_闘士")
+                map_ed.u_vars["ride"].set("RID_デフォルト騎馬")
+                self.assertEqual(map_ed._p_job_name_lbl.cget("text"), "实时战神斗士")
+                self.assertEqual(map_ed._u_ride_name_lbl.cget("text"), js.ride_name("RID_デフォルト騎馬"))
+
+                js.set_job_text("JID_闘士", "名前", "二次改名斗士")
+                map_ed.refresh_job_references()
+                self.assertEqual(map_ed._p_job_name_lbl.cget("text"), "二次改名斗士")
+            finally:
+                root.destroy()
+
+    def test_p3_job_list_thumbnails_and_ride_editor_gui(self) -> None:
+        def _fail_modal(kind: str):
+            def _inner(*args, **kwargs):
+                raise AssertionError(f"Unexpected modal dialog ({kind}): args={args!r}")
+            return _inner
+
+        opened_skills: list[str] = []
+        with (
+            mock.patch.object(messagebox, "showerror", side_effect=_fail_modal("showerror")),
+            mock.patch.object(messagebox, "showwarning", side_effect=_fail_modal("showwarning")),
+            mock.patch.object(messagebox, "showinfo", side_effect=_fail_modal("showinfo")),
+            mock.patch.object(messagebox, "askyesno", side_effect=_fail_modal("askyesno")),
+            mock.patch.object(messagebox, "askyesnocancel", side_effect=_fail_modal("askyesnocancel")),
+            mock.patch.object(filedialog, "askdirectory", side_effect=_fail_modal("askdirectory")),
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            root.geometry("1280x800")
+            try:
+                ed = JobConfigEditorFrame(
+                    root,
+                    dict(THEMES["light"]),
+                    lambda _s: None,
+                    on_open_skill=lambda sid: opened_skills.append(sid),
+                )
+                ed.pack(fill="both", expand=True)
+                ed.load_session(HERE)
+                root.update_idletasks()
+                assert ed.session is not None
+
+                # 1. Step async job-list thumbnail hydrator and verify real icons attach when Icon_Job.arc.zst exists
+                if (HERE / ga.ICON_JOB_ARC_REL).is_file() and ga.can_decode_bntx():
+                    ed._job_thumb_hydrator._step()
+                    self.assertGreater(len(ed._job_thumb_hydrator.refs), 0)
+                    img_fighter = ed.job_tree.item("JID_闘士", "image")
+                    self.assertTrue(bool(img_fighter))
+
+                # 2. Ride editor in Tab 6: select RID_馬, switch to Lv10, edit speed & value, apply, undo
+                self.assertTrue(ed.select_job_by_id("JID_軽騎兵"))
+                ed._populate_ride_editor("RID_馬", tier=10)
+                self.assertEqual(ed._cur_ride_id, "RID_馬")
+                self.assertEqual(ed._ride_cur_tier, 10)
+                orig_spd = int(ed._ride_stat_vars["速さ"].get())
+                ed._ride_stat_vars["速さ"].set(str(orig_spd + 2))
+                ed._ride_scalar_vars["価値"].set("4")
+                self.assertTrue(ed.has_unapplied_draft())
+                self.assertTrue(ed._apply_ride_edits())
+                self.assertFalse(ed.has_unapplied_draft())
+                self.assertEqual(ed.session.ride_tier_stats("RID_馬", 10)["速さ"], orig_spd + 2)
+                self.assertEqual(ed.session.find_ride_row("RID_馬").values["価値"], 4)
+
+                # Shared ride RID_デフォルト騎馬 triggers confirmation when editing
+                ed._populate_ride_editor("RID_デフォルト騎馬", tier=1)
+                ed._ride_scalar_vars["価値"].set("3")
+                with mock.patch.object(messagebox, "askyesno", return_value=False) as m_no:
+                    self.assertFalse(ed._apply_ride_edits())
+                    m_no.assert_called_once()
+                self.assertEqual(ed.session.find_ride_row("RID_デフォルト騎馬").values["価値"], 0)
+                ed._discard_current_draft()
+                self.assertFalse(ed.has_unapplied_draft())
+
+                # Riding skill jump invokes on_open_skill
+                ed._populate_ride_editor("RID_馬")
+                tr1 = ed._ride_skill_trees["騎乗スキル1段階"]
+                first_sk = tr1.get_children()[0]
+                expected_sid = tr1.item(first_sk, "values")[0]
+                tr1.selection_set(first_sk)
+                ed._jump_ride_skill("騎乗スキル1段階")
+                self.assertEqual(opened_skills, [expected_sid])
+
+                # RID_無し disables editor widgets cleanly
+                ed._populate_ride_editor("RID_無し")
+                self.assertEqual(str(ed._ride_apply_btn.cget("state")), "disabled")
+            finally:
+                root.destroy()
+
+    def test_p3_review_ride_declared_bounds_kind_and_empty_skill_set(self) -> None:
+        js = jc.JobConfigSession(HERE)
+
+        # P2 #3: single-field edits enforce table's declared extra bounds
+        for field, bad_val in (
+            ("固有", 16),
+            ("価値", 11),
+            ("名声経験", 101),
+            ("HP", 100),
+            ("速さ#10", -100),
+        ):
+            with self.assertRaisesRegex(ValueError, "超出表内声明范围"):
+                js.update_ride_fields("RID_馬", {field: bad_val})
+
+        # P2 #3: batch all-tiers delta clamps to [-99, 99], not [-128, 127]
+        js.apply_ride_all_tiers_delta("RID_馬", 200)
+        for tier in range(1, jc.RIDE_STAT_TIERS + 1):
+            st = js.ride_tier_stats("RID_馬", tier)
+            for jp, _ in jc.STAT_FIELDS[:9]:
+                self.assertEqual(st[jp], 99)
+        js.apply_ride_all_tiers_delta("RID_馬", -300)
+        for tier in range(1, jc.RIDE_STAT_TIERS + 1):
+            st = js.ride_tier_stats("RID_馬", tier)
+            for jp, _ in jc.STAT_FIELDS[:9]:
+                self.assertEqual(st[jp], -99)
+        self.assertEqual(js.validate_for_export()["errors"], [])
+
+        # P2 #3: newly mutated out-of-declared-bounds value is blocked at export validation
+        js_new_oob = jc.JobConfigSession(HERE)
+        js_new_oob.find_ride_row("RID_馬").values["価値"] = 20
+        js_new_oob.find_ride_row("RID_馬").values["HP#2"] = 120
+        v_new = js_new_oob.validate_for_export()
+        self.assertTrue(any("価値" in e or "稀有价值" in e for e in v_new["errors"]))
+        self.assertTrue(any("HP#2" in e for e in v_new["errors"]))
+
+        # P2 #3: pre-existing out-of-declared-bounds value in base Mod emits warning and allows
+        # in-place save AND cross-directory export_romfs / export_project without blocking unrelated edits
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_mod = tmp / "legacy_oob_mod"
+            gd_dir = base_mod / "romfs" / "GameData"
+            gd_dir.mkdir(parents=True)
+            bf = gb.read_bin(HERE / "GameData" / "Job.bin")
+            r_horse = next(r for r in bf.table("乗り物").rows if r.key == "RID_馬")
+            r_horse.values["価値"] = 20  # valid u8, outside declared [0, 10]
+            r_horse.values["HP#2"] = 120  # valid s8, outside declared [-99, 99]
+            (gd_dir / "Job.bin").write_bytes(gb.write_bin(bf))
+
+            js_legacy = jc.JobConfigSession(HERE, base_mod)
+            # Editing an unrelated field while passing unchanged legacy 価値=20 succeeds
+            js_legacy.update_ride_fields("RID_馬", {"価値": 20, "名声経験": 50})
+            v_leg = js_legacy.validate_for_export()
+            self.assertEqual(v_leg["errors"], [])
+            self.assertTrue(any("底稿原有" in w and "稀有价值" in w for w in v_leg["warnings"]))
+            self.assertTrue(any("底稿原有" in w and "HP#2" in w for w in v_leg["warnings"]))
+
+            # Cross-directory export_romfs & export_project preserve legacy OOB + apply new edit
+            new_romfs = tmp / "new_romfs_out"
+            new_proj = tmp / "new_proj_out"
+            js_legacy.export_romfs(new_romfs)
+            js_legacy.export_project(new_proj)
+
+            re_romfs = jc.JobConfigSession(HERE, new_romfs)
+            self.assertEqual(re_romfs.find_ride_row("RID_馬").values["価値"], 20)
+            self.assertEqual(re_romfs.find_ride_row("RID_馬").values["HP#2"], 120)
+            self.assertEqual(re_romfs.find_ride_row("RID_馬").values["名声経験"], 50)
+            self.assertEqual(mt.verify_bin_bytes((new_romfs / "romfs" / "GameData" / "Job.bin").read_bytes()), [])
+
+            rebuilt = tmp / "rebuilt_legacy_oob"
+            mp.build_mod(HERE, new_proj, rebuilt)
+            re_proj = jc.JobConfigSession(HERE, rebuilt)
+            self.assertEqual(re_proj.find_ride_row("RID_馬").values["価値"], 20)
+            self.assertEqual(re_proj.find_ride_row("RID_馬").values["HP#2"], 120)
+            self.assertEqual(re_proj.find_ride_row("RID_馬").values["名声経験"], 50)
+
+            # Target directory already has pre-existing OOB (RID_馬 価値=20); unrelated vanilla edit exports cleanly
+            js_van_other = jc.JobConfigSession(HERE)
+            js_van_other.update_ride_fields("RID_黒馬", {"名声経験": 40})
+            js_van_other.export_romfs(new_romfs)
+            js_van_other.export_project(new_proj)
+            re_merged = jc.JobConfigSession(HERE, new_romfs)
+            self.assertEqual(re_merged.find_ride_row("RID_馬").values["価値"], 20)
+            self.assertEqual(re_merged.find_ride_row("RID_黒馬").values["名声経験"], 40)
+
+            # Changing legacy field to another out-of-bounds value is still rejected (edit + export)
+            with self.assertRaisesRegex(ValueError, "超出表内声明范围"):
+                js_legacy.update_ride_fields("RID_馬", {"価値": 15})
+            js_legacy.find_ride_row("RID_馬").values["価値"] = 15
+            with self.assertRaisesRegex(ValueError, "超出表内声明范围"):
+                js_legacy.export_romfs(tmp / "should_fail_romfs")
+            with self.assertRaisesRegex(ValueError, "超出表内声明范围"):
+                js_legacy.export_project(tmp / "should_fail_proj")
+
+            # Fixing legacy OOB value back into valid range exports cleanly with zero warnings for that field
+            js_legacy.find_ride_row("RID_馬").values["価値"] = 5
+            js_legacy.find_ride_row("RID_馬").values["HP#2"] = 10
+            fixed_romfs = tmp / "fixed_romfs_out"
+            js_legacy.export_romfs(fixed_romfs)
+            self.assertEqual(jc.JobConfigSession(HERE, fixed_romfs).find_ride_row("RID_馬").values["価値"], 5)
+            self.assertEqual(jc.JobConfigSession(HERE, fixed_romfs).find_ride_row("RID_馬").values["HP#2"], 10)
+
+        # P3 #5: ride_info() reflects live 種類 edits & uses official CNzh labels
+        js_kind = jc.JobConfigSession(HERE)
+        self.assertEqual(js_kind.ride_info("RID_馬")["type"], "马")
+        self.assertEqual(js_kind.ride_info("RID_デフォルト駝鳥")["type"], "欧鲁尼乌斯")
+        self.assertEqual(js_kind.ride_info("RID_デフォルト天馬")["type"], "飞马")
+        js_kind.update_ride_fields("RID_馬", {"種類": 4})
+        self.assertEqual(js_kind.ride_info("RID_馬")["type"], "飞龙")
+
+        # P3 #6: explicit empty target_skill_ids=set() MUST NOT skip riding-skill validation
+        js_empty = jc.JobConfigSession(HERE)
+        js_empty.update_ride_fields("RID_馬", {"騎乗スキル1段階": ["SID_NO_SUCH_RIDE_SKILL"]})
+        v_empty = js_empty.validate_for_export(target_skill_ids=set())
+        self.assertTrue(any("SID_NO_SUCH_RIDE_SKILL" in e for e in v_empty["errors"]))
+
+    def test_p3_review_map_standalone_ride_msbt_staging_and_fast_refresh(self) -> None:
+        import map_config as mc
+        import mod_session_base as msb
+        import mod_viewer as mv
+
+        # P2 #2: standalone MapConfigSession resolves Ride.msbt.zst names identically to JobConfigSession
+        ms_van = mc.MapConfigSession(HERE)
+        self.assertEqual(ms_van.catalog.ride_name("RID_馬"), "野生马")
+        self.assertEqual(ms_van.catalog.ride_name("RID_ロシナン"), "罗西南")
+        self.assertEqual(ms_van.catalog.ride_name("RID_ブーケパラス"), "布克发拉斯")
+        self.assertEqual(ms_van.catalog.ride_name("RID_デフォルト騎馬"), "马")
+
+        # P2 #2: Mod-priority Ride.msbt.zst works consistently in BOTH standalone MapConfigSession & JobConfigSession
+        with tempfile.TemporaryDirectory() as td:
+            mod_root = Path(td) / "ride_msg_mod" / "romfs"
+            msg_dir = mod_root / "Msg" / "CNzh"
+            msg_dir.mkdir(parents=True)
+            doc = msbt.load_doc(str(HERE / "CNzh" / "Ride.msbt.zst"))
+            doc.set_text("MRID_Horse", "赤兔神驹")
+            (msg_dir / "Ride.msbt.zst").write_bytes(msb.compress_msbt_doc(doc))
+
+            ms_mod = mc.MapConfigSession(HERE, mod_root)
+            js_mod = jc.JobConfigSession(HERE, mod_root)
+            self.assertEqual(ms_mod.catalog.ride_name("RID_馬"), "赤兔神驹")
+            self.assertEqual(js_mod.ride_name("RID_馬"), "赤兔神驹")
+
+        # P2 #1: ModViewer._stage_editor_sessions() re-attaches map <-> job session on Mod/baseline switch
+        class _DummyViewer:
+            _item_editor = None
+            _skill_editor = None
+            _person_editor = None
+            _map_editor = object()
+            _job_editor = object()
+
+            def _live_companion_bins(self) -> dict[str, gb.BinFile]:
+                return {}
+
+        staged = mv.ModViewerApp._stage_editor_sessions(_DummyViewer(), HERE / "GameData", None)
+        self.assertIn("map", staged)
+        self.assertIn("job", staged)
+        self.assertIs(staged["map"].catalog._job_session, staged["job"])
+
+        # P2 #4: refresh_job_catalog() snapshots _cur_msg_texts() once instead of per-job (137x speedup)
+        js_staged = staged["job"]
+        ms_staged = staged["map"]
+        js_staged.set_job_text("JID_闘士", "名前", "切换基线后实时斗士")
+        calls = 0
+        orig_cur_msgs = js_staged._cur_msg_texts
+
+        def _counted_cur_msgs() -> dict[str, str]:
+            nonlocal calls
+            calls += 1
+            return orig_cur_msgs()
+
+        with mock.patch.object(js_staged, "_cur_msg_texts", side_effect=_counted_cur_msgs):
+            ms_staged.refresh_job_catalog()
+        self.assertEqual(calls, 1)
+        self.assertEqual(ms_staged.catalog.job_name("JID_闘士"), "切换基线后实时斗士")
+        self.assertTrue(
+            any(j == "JID_闘士" and nm == "切换基线后实时斗士" for j, nm in ms_staged.catalog.all_jobs)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

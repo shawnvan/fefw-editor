@@ -659,17 +659,17 @@ class ModViewerApp(tk.Tk):
             iss = ic.ItemConfigSession(van_root, mod_root)
             iss._live_companion_bins_provider = self._live_companion_bins
             staged["iss"] = iss
-        if self._map_editor is not None:
-            msess = mc.MapConfigSession(van_root, mod_root)
-            # Eagerly parse BattleField.bin during staging so set_session() cannot fail mid-switch
-            msess.stages()
-            staged["map"] = msess
         if self._job_editor is not None:
             staged["job"] = jc.JobConfigSession(
                 van_root,
                 mod_root,
                 item_skill_session=staged["iss"],
             )
+        if self._map_editor is not None:
+            msess = mc.MapConfigSession(van_root, mod_root, job_session=staged.get("job"))
+            # Eagerly parse BattleField.bin during staging so set_session() cannot fail mid-switch
+            msess.stages()
+            staged["map"] = msess
         if self._person_editor is not None:
             staged["person"] = pc.PersonConfigSession(
                 van_root,
@@ -969,6 +969,8 @@ class ModViewerApp(tk.Tk):
     def _sync_job_views(self) -> None:
         if self._person_editor is not None and self._person_editor.session is not None:
             self._person_editor.refresh_job_references()
+        if self._map_editor is not None and self._map_editor.session is not None:
+            self._map_editor.refresh_job_references()
 
     def _open_skill_in_editor(self, sid: str) -> None:
         self._mode.set("skill_edit")
@@ -999,7 +1001,8 @@ class ModViewerApp(tk.Tk):
             return
         van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
         mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
-        self._map_editor.load_session(van_root, mod_root)
+        js = self._job_editor.session if self._job_editor is not None else None
+        self._map_editor.load_session(van_root, mod_root, job_session=js)
 
     def _load_item_editor(self) -> None:
         if self._item_editor is None:
@@ -1025,6 +1028,9 @@ class ModViewerApp(tk.Tk):
         )
         if ps is not None and self._job_editor.session is not None:
             ps.attach_job_session(self._job_editor.session)
+        if self._map_editor is not None and self._map_editor.session is not None and self._job_editor.session is not None:
+            self._map_editor.session.attach_job_session(self._job_editor.session)
+            self._map_editor.refresh_job_references(refresh_catalog=False)
 
     def _load_person_editor(self) -> None:
         if self._person_editor is None:

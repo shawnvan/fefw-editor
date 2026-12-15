@@ -1320,6 +1320,34 @@ class GameAssetResolver:
                 return None
         return None
 
+    def load_job_icon_tk(
+        self,
+        jid: str,
+        *,
+        icon_name: str = "",
+        sex: int = 0,
+        tint_rgb: tuple[int, int, int] = (82, 160, 255),
+        size: int = 20,
+    ) -> tk.PhotoImage | None:
+        """Load a cached small `tk.PhotoImage` thumbnail for a job row in Treeview lists."""
+        if not can_decode_bntx():
+            return None
+        key = ("job_icon_tk", jid, icon_name, sex, tint_rgb, size)
+        if key in self._tk_thumb_cache:
+            self._tk_thumb_cache.move_to_end(key)
+            return self._tk_thumb_cache[key]
+        res = self.load_job_icon(jid, icon_name=icon_name, sex=sex, tint_rgb=tint_rgb)
+        photo = (
+            pil_to_tk_photo(res.pil_image, size, size, fit_square=True)
+            if (res is not None and res.pil_image is not None)
+            else None
+        )
+        self._tk_thumb_cache[key] = photo
+        self._tk_thumb_cache.move_to_end(key)
+        while len(self._tk_thumb_cache) > 512:
+            self._tk_thumb_cache.popitem(last=False)
+        return photo
+
     # ------------------------------------------------------------------ Bundled Icon Lookup + Thumbnails
     def _ensure_bundled_index(self) -> None:
         if self._icon_files_lower is None:

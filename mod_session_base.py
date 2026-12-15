@@ -889,3 +889,43 @@ def load_fallback_persons_map(
                     continue
                 out[r.key] = pmsgs.get(str(r.values.get("名前", "")), "") or r.key.removeprefix("PID_")
     return out
+
+
+def load_ride_details_catalog(catalog_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load `ride_details.json` indexed by ride RID (`RID_*`)."""
+    p = catalog_path if catalog_path is not None else (Path(__file__).resolve().parent / "ride_details.json")
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for info in raw.values():
+            if isinstance(info, dict) and info.get("key"):
+                out[str(info["key"])] = info
+    return out
+
+
+def resolve_ride_name(
+    rid: str,
+    name_key: str = "",
+    *,
+    mod_ride_msgs: dict[str, str] | None = None,
+    van_ride_msgs: dict[str, str] | None = None,
+    ride_details_by_key: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Resolve localized ride name: Mod Ride.msbt -> Vanilla Ride.msbt -> local catalog -> raw RID."""
+    if not rid:
+        return ""
+    if name_key:
+        if mod_ride_msgs and mod_ride_msgs.get(name_key):
+            return str(mod_ride_msgs[name_key])
+        if van_ride_msgs and van_ride_msgs.get(name_key):
+            return str(van_ride_msgs[name_key])
+    if ride_details_by_key:
+        rd = ride_details_by_key.get(rid)
+        if rd and rd.get("name"):
+            return str(rd["name"])
+    return rid.removeprefix("RID_")
