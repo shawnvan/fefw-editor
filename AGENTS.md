@@ -1,25 +1,29 @@
 # Project instructions
 
-Before every merge into `main`:
+This branch (`feat/mod-bin-prototype`) holds the Mod Workbench (`mod_viewer.py`)
+and nothing else. It is independent of `main`, the save editor: do not merge
+`main` into it or it into `main`, and do not bring save-editor code or
+catalogues back.
 
-- Remove temporary test/build wording from the application header, such as
-  "Deeds Hours Test 1". Keep the product name and upstream version.
-- Add newly established English names to the Flags catalogue. The Name column
-  shows English; Reads As preserves the exact original Japanese identifier.
-  Never translate identifiers used for hashing or invent unrecovered names.
-- Run `python build_flag_names.py --refresh-labels`, review the label changes,
-  then run `python build_flag_names.py --check-labels` and relevant tests.
-- Keep Flags as the furthest-right tab. Preserve evidence labels such as
-  Inferred when behaviour has not been tested; header cleanup is not acceptance.
-- Keep private saves, screenshots, videos and game binaries out of Git.
+Before every release (a pushed `mod-v*` tag):
+
+- Remove temporary test/build wording from the application header. Keep the
+  product name and the version in `__version__`.
+- Bump `__version__` in `mod_viewer.py` and update
+  `.github/release-mod-notes.md` for the same version. The workflow refuses a
+  tag that does not match.
+- Run `python -m unittest test_gamedata_bin test_job_config
+  test_person_and_merge test_job_ref_phase0` against the source being
+  released. The suites read local game data that is not in Git.
+- Preserve evidence labels such as 推断 (inferred) on fields whose behaviour has
+  not been tested in game; releasing is not acceptance.
+- Keep private saves, screenshots, videos, game binaries and personal mod
+  folders out of Git.
 
 These are standing user requirements, not a separate permission gate. Follow
-the user's existing authorization to publish and merge their branches.
+the user's existing authorization to publish their branches.
 
-Keep `main` focused on the editor, its catalogues, user instructions and release
-files. Research scripts, test suites and development/test reports belong on the
-feature branches. Preserve their history there before removing them from main;
-do not reintroduce them during a later feature merge. Run the relevant archived
-suite against the proposed main source when making functional changes. Keep
-the README in its original product-and-usage style, adding features without
-development diaries or test-case lists.
+Research scripts, test suites and development/test reports stay on this branch
+and out of release archives (`export-ignore` in `.gitattributes`). Keep the
+README in its product-and-usage style, adding features without development
+diaries or test-case lists.

@@ -11,13 +11,7 @@ Categories written to chinese_names.json:
       direct label identity (PID_Ursula <-> MPID_Ursula, JID_/MIID_ likewise);
   skill_variants — known skill IDs using level templates, numeric modifiers
       or a different Japanese spelling from their displayed name in Skill.msbt;
-  class_variants — internal copies and other known variants of class names;
-  tutorials — official titles via each entry's title_id in Tutorial.msbt;
-  places — official Spot.msbt names, generic road-network points by pattern,
-      and the hand list below for spots whose message spelling differs;
-  spkinds — Chinese map-point kind names (hand list using the game's own
-      vocabulary from System_Gmap.msbt, e.g. 神殿 / 驿站 / 堡垒).
-  flags — exact quest titles, locations and menu terms used by known keys.
+  class_variants — internal copies and other known variants of class names.
 """
 from __future__ import annotations
 
@@ -38,47 +32,6 @@ def norm(value: str) -> str:
     return unicodedata.normalize("NFKC", value).strip()
 
 
-# spot names whose map spelling differs from the message text, resolved by the
-# exact message label (same table as build_map_spots.py; the first five take
-# the label's official text, minus the " 主殿" suffix of the temple's main hall)
-PLACE_LABELS = {
-    "フォトナ神殿": ("MID_Spot_TempleFotona", " 主殿"),
-    "ヘカトンケイル大要塞": ("MID_Spot_Hecatoncheir", ""),
-    "コーエンの廊": ("MID_Spot_CoenGallery", ""),
-    "叫獣峡谷": ("MID_Spot_BeastGorge", ""),
-    "コロイオス砦跡": ("MID_Spot_KoloiosFortress", ""),
-}
-
-# places with no message entry at all: derived from the game's own spellings
-# (エリッサ峠 -> 埃利萨岭, 竜の目の塔 -> 龙眼之塔); marked provisional in the doc
-HAND_PLACES = {
-    "エリッサ平原": "埃利萨平原",
-    "竜の目の祠": "龙眼之祠",
-    "ノアの洞窟": "诺亚洞窟",
-    "イアベトス大洞窟": "伊阿贝托斯大洞窟",
-}
-
-# internal names of the unnamed road-network points -> Chinese (mirrors the
-# GENERIC list in build_map_spots.py)
-GENERIC_ZH = [
-    (r"^中スポット(\d+)$", "中间点 {0}"),
-    (r"^分岐点(\d+)$", "分岔点 {0}"),
-    (r"^砂漠用分岐(\d+)$", "沙漠分岔点 {0}"),
-    (r"^ソロモン用砂漠(\d+)$", "所罗门沙漠点 {0}"),
-    (r"^リル海分岐(\d+)$", "里尔海分岔点 {0}"),
-    (r"^ダナン海分岐(\d+)$", "达南海分岔点 {0}"),
-    (r"^イベント用(\d+)$", "事件点 {0}"),
-]
-
-# editor-side kind groupings (map_spots.json "kinds"), translated with the
-# game's own words where it has them (System_Gmap SpotKind: 神殿/驿站/堡垒/迷宫)
-KIND_ZH = {
-    0: "主要城市", 1: "城镇", 2: "神殿", 3: "驿站", 4: "堡垒", 5: "地标",
-    6: "原野/山道", 7: "祠堂/石碑", 9: "洞窟/矿山", 10: "原野/山道",
-    11: "中间点", 12: "分岔点", 13: "道路点",
-}
-
-
 def zh_table(zh_dir: Path, filename: str, prefix: str) -> dict[str, str]:
     """{label suffix: Chinese text} from one message file, names only."""
     path = zh_dir / filename
@@ -87,36 +40,6 @@ def zh_table(zh_dir: Path, filename: str, prefix: str) -> dict[str, str]:
     return {label[len(prefix) + 1:]: text.strip()
             for label, text in msbt.read(str(path)).items()
             if label.startswith(prefix + "_") and "_H_" not in label and text.strip()}
-
-
-def generic_zh(jp: str) -> str:
-    for pattern, fmt in GENERIC_ZH:
-        m = re.match(pattern, jp)
-        if m:
-            return fmt.format(*(str(int(g)) for g in m.groups()))
-    return ""
-
-
-def compound_zh(jp: str, known: dict[str, str]) -> str:
-    """Road points named after their chain: 中スポット12_分岐点3_4.
-
-    Translate every part (official place, generic pattern or bare index) and
-    join with a middle dot; anything untranslatable keeps the whole name out,
-    rather than half-translating it.
-    """
-    parts = jp.split("_")
-    if len(parts) < 2:
-        return ""
-    out = []
-    for part in parts:
-        zh = known.get(part) or HAND_PLACES.get(part) or generic_zh(part)
-        if not zh:
-            if part.isdigit():
-                zh = part
-            else:
-                return ""
-        out.append(zh)
-    return "·".join(out)
 
 
 def unique_pairs(japanese: dict[str, str], chinese: dict[str, str]) -> dict[str, str]:
@@ -209,50 +132,6 @@ def class_variants_zh(zh_dir: Path, jobs: dict, exact: dict) -> dict[str, str]:
     return result
 
 
-def flag_names_zh(jp_dir: Path, zh_dir: Path) -> dict[str, str]:
-    def terms(files: tuple[str, ...], prefix: str = "") -> dict[str, str]:
-        candidates = collections.defaultdict(set)
-        for file in files:
-            jp_path, zh_path = (folder / (file + ".msbt.zst") for folder in (jp_dir, zh_dir))
-            if not jp_path.is_file() or not zh_path.is_file():
-                continue
-            jp, zh = msbt.read(str(jp_path)), msbt.read(str(zh_path))
-            for label in jp.keys() & zh.keys():
-                source, target = jp[label].strip(), zh[label].strip()
-                if (label.startswith(prefix) and "_H_" not in label
-                        and 0 < len(source) <= 50 and 0 < len(target) <= 60
-                        and "\n" not in source + target and re.search(r"[\u3400-\u9fff]", target)):
-                    candidates[norm(source)].add(target)
-        return {key: next(iter(values)) for key, values in candidates.items() if len(values) == 1}
-
-    quests = terms(("Quest",), "MSQID_Title_")
-    places = terms(("Spot",))
-    menus = terms(("System", "System_Hub", "System_Bmap", "System_Gmap", "System_Facility", "Tutorial"))
-    flags = json.loads((HERE / "flag_names.json").read_text(encoding="utf8"))
-    result = {}
-    for h, row in flags.items():
-        key = row["name"]
-        prefix, _, rest = key.partition("_")
-        if prefix == "サブクエ":
-            title, _, state = rest.rpartition("_")
-            status = {"受注中": "正在进行", "クリア済": "已完成"}.get(state)
-            name = quests.get(norm(title))
-            if status and name:
-                result[h] = f"支线任务：{name}（{status}）"
-        elif prefix in ("機能開放", "禁止"):
-            # Internal save abbreviations that differ from the official menu wording.
-            term = {"保存": "セーブ"}.get(rest, rest)
-            name = menus.get(norm(term))
-            if name:
-                action = "功能解锁" if prefix == "機能開放" else "禁用"
-                result[h] = f"{action}：{name}"
-        elif prefix == "ファストトラベル":
-            name = places.get(norm(rest))
-            if name:
-                result[h] = f"快速传送：{name}"
-    return result
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("romfs", type=Path)
@@ -332,41 +211,6 @@ def main() -> int:
                 report.append((variant_category, key, record["jp"], record.get("en", ""), label))
             print(f"{variant_category}: {len(variants)} names resolved from official titles")
 
-    # Tutorial titles: each catalogue entry carries the message label of its
-    # own title, so the official text is a direct lookup.
-    tut_labels = msbt.read(str(zh_dir / "Tutorial.msbt.zst")) if (zh_dir / "Tutorial.msbt.zst").is_file() else {}
-    tut = json.loads((HERE / "tutorial_names.json").read_text(encoding="utf8"))["entries"]
-    result["tutorials"] = {f"{int(h, 16) & 0xFFFFFFFF:08x}": tut_labels[row["title_id"]].strip()
-                           for h, row in tut.items()
-                           if row.get("title_id") and tut_labels.get(row["title_id"], "").strip()}
-    print(f"tutorials: {len(result['tutorials'])} / {len(tut)} official titles")
-
-    # Map places: pair Spot.msbt by label, then the label/hand/pattern lists.
-    spot_jp = msbt.read(str(jp_dir / "Spot.msbt.zst")) if (jp_dir / "Spot.msbt.zst").is_file() else {}
-    spot_zh = msbt.read(str(zh_dir / "Spot.msbt.zst")) if (zh_dir / "Spot.msbt.zst").is_file() else {}
-    jp2zh: dict[str, str] = {}
-    for label, text in spot_jp.items():
-        zh = spot_zh.get(label, "").strip()
-        if zh and text.strip() and text.strip() not in jp2zh:
-            jp2zh[text.strip()] = zh
-    spots = json.loads((HERE / "map_spots.json").read_text(encoding="utf8"))["spots"]
-    place_known = dict(jp2zh)
-    for jp, (label, drop) in PLACE_LABELS.items():
-        text = spot_zh.get(label, "").strip()
-        if text:
-            place_known[jp] = text[: -len(drop)] if drop and text.endswith(drop) else text
-    result["places"] = {}
-    for h, jp, _en, _kind, _x, _y in spots:
-        zh = place_known.get(jp) or HAND_PLACES.get(jp) or generic_zh(jp)
-        if not zh:
-            zh = compound_zh(jp, place_known)
-        if zh:
-            result["places"][f"{int(h, 16) & 0xFFFFFFFF:08x}"] = zh
-    print(f"places: {len(result['places'])} / {len(spots)} named "
-          f"({sum(1 for *_r, k, _x, _y in spots if k < 11)} places, rest road network)")
-
-    result["spkinds"] = {f"{k:08x}": v for k, v in sorted(KIND_ZH.items())}
-    result["flags"] = flag_names_zh(jp_dir, zh_dir)
     if not any(result.values()):
         parser.error("no names matched; verify that the chosen folders contain corresponding game messages")
     output = HERE / "chinese_names.json"
@@ -375,7 +219,7 @@ def main() -> int:
         writer = csv.writer(fh)
         writer.writerow(("category", "id", "original", "english", "chinese"))
         writer.writerows(report)
-    print(f"Created {output}; restart the editor to load it.")
+    print(f"Created {output}; restart the workbench to load it.")
     return 0
 
 

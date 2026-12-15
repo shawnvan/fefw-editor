@@ -1,516 +1,187 @@
-# Fortune's Weave Save Editor
+# FEFW Mod 工作台（Fortune's Weave Mod Workbench）
 
-本项目是 [Antiadvocate/fefw-editor](https://github.com/Antiadvocate/fefw-editor)
-的简体中文增强版，基于上游 **1.4.0**，用于编辑 Eden 模拟器中的
-**Fire Emblem: Fortune's Weave** 存档。上游提供存档读写和编辑功能，
-这个 Fork 补充了中文界面、游戏术语和道具详情。
+**English:** A modding workbench for *Fire Emblem: Fortune's Weave*. It browses and
+edits the game's data tables (`GameData/*.bin`), Chinese text and stage setups,
+and exports the changes as a RomFS mod. Windows and Linux builds are on the
+[Releases page](https://github.com/shawnvan/fefw-editor/releases) under `mod-v*`
+tags. The interface is in Simplified Chinese. No game data is included: you point
+the workbench at a RomFS dump of your own copy. This branch holds the Mod
+Workbench only; the save editor lives on `main`.
 
-## 简体中文增强版
+《Fire Emblem: Fortune's Weave》的 Mod 制作工具：查看和修改游戏数据表
+（`GameData/*.bin`）、简体中文文本与关卡配置，并把改动导出为可加载的 RomFS Mod。
+基于 Python 与 Tkinter，界面为简体中文。
 
-- **简体中文界面与游戏术语**。单位、持有物品、道具袋、兵种、支援、剧情进度等页面均提供中文界面。
-  角色、道具、战技、特技和地点名称优先采用可匹配的官方简体中文游戏文本。
-  道具目录支持按中文、英文、日文或道具编号查找；
-  「标记」可按需显示英文名和原始键名。
-- **武器数值、战技和锻造预览**。查看威力、命中、必杀、重量、射程、基础耐久与属性加成，
-  以及关联战技的效果和耐久消耗。可锻造的武器还会显示下一阶、所需材料、费用和剧情条件（如有）。
-- **消耗品、装备、材料与任务道具说明**。查看药品回复量和基础使用次数、
-  盾牌和饰品加成、任务用途、兑换数量及换金品卖价。
-  在「单位 → 持有物品」「道具袋」「道具目录」或「添加道具」中选中一项即可查看详情。
-- **浏览军团和坐骑**。在「坐骑 → 添加军团」可查看指挥等级、编制、价格、计策、属性和装备。
-  在「坐骑 → 添加坐骑」可查看种类、各等级加成、骑乘特技及其分阶段效果。无需打开存档即可浏览。
-- **添加和配属坐骑（实验）**。在自由行动或章节开始存档中，「添加坐骑」可将野生坐骑加入已初始化的主资源池。
-  「分配坐骑」支持主资源池和备用装备库，按当前兵种匹配种类。「卸下坐骑」会将坐骑归还原装备库。
-  在右侧选中坐骑后，「从资源池移除」可删除该坐骑，并解除已有配属。
-  新坐骑的初始状态和游戏内生效情况尚待验证。
-- **添加军团兵**。打开军团资源池已初始化的存档，在「坐骑 → 添加军团」选中军团，
-  点击「加入资源池」，再保存。新增军团在当前存档中显示为「未配属」，可进游戏分配。
-- **配属与移除军团兵**。在「坐骑」左侧选择单位，右侧选择军团，再点「分配军团」。
-  改派会卸下原持有者的这支军团，目标单位原有的军团会回到资源池。
-  也可以选中单位后点击「卸下军团」。在右侧选中军团后，「从资源池移除」可先解除配属并清空该军团槽位（保留其余槽位位置）。
-  支持自由行动和章节开始存档。
-- **查看和更改着装（实验）**。「单位」列表有「着装」一列，角色名称旁也会显示当前着装。
-  点击「更改着装…」可为该角色选择默认、职业外观或固有外观：「默认」移除着装标记，
-  「职业外观」优先使用当前兵种的服装，「固有外观」优先使用角色固有的服装。
-  着装标记保存在通用标记表中，在「标记」页显示为「着装设置：角色名」。
-  修改前会按游戏的服装限制表（Costume.bin）检查角色、当前兵种（含骑乘/下马）、
-  剧情部数和存档中的「禁止更改服装」标记，命中限制时会先提示，确认后才写入。
-  敌人与 NPC 记录，以及通用标记表不可写的存档（如部分战斗中或早期存档）只能查看。
-  着装更改支持撤销/重做和同路线镜像，游戏内效果尚未验证。
+包内不含任何游戏数据，也不读写存档。所有比较和导出都以你自己解包的游戏
+RomFS 为基准（下称「基线」）。本分支只包含 Mod 工作台，与 `main` 分支上的
+简体中文版存档编辑器相互独立。
 
-- **按熟练度与兵种补全战技/特技**。在「单位 → 战技与特技」点击「按熟练度/兵种补全…」，
-  或在「兵种」页点击「补全战技/特技…」，可按当前熟练度、等级和已精通兵种预览并补全应得的战技、特技与魔法
-  （支持单人或全队补全、魔法栏同步写入、高阶替换低阶与第 3 部开关，并支持撤销/重做）。
-- **角色头像与列表图标**。内置 112 张具名角色透明底头像（存于 `icons/units/`），
-  在「单位」「支援情报」详情卡片以及单位、支援、兵种、坐骑和「添加单位」列表中直接显示角色头像；
-  无头像的泛用士兵、NPC 或道具仍保留彩色圆点与文字徽章，也可按编号或英文/中文名放入自定义 PNG 替换。
-- **只读任务进度、前置条件与招募前置查看**。新增「任务」页面，只读展示全部 9 个外传、181 个支线及 67 位角色的招募前置状态：
-  结合当前路线、剧情部数/章节、游戏内日期时间与名声等级，标注「可接取 / 进行中 / 可汇报 / 已完成 / 已过期失效 / 前置条件未满足」等状态，
-  支持按类型与状态筛选、状态优先排序，以及双击或点击按钮快速跳转到前置/关联任务。
-- **左侧分组导航与清晰字号**。以左侧分组垂直导航栏替代拥挤的顶部横向页签，并增大界面与列表字号。
-- **单位属性总计预览与按上限补满**。在「单位 → 属性」中实时估算并显示每项属性的「总计」
-  （个人基础 + 成长［受个人上限约束］ + 职业补正）、基础值、职业补正、成长率与个人上限，
-  并显示当前职业的移动力与视界；点击「按个人上限补满」可一键补满升级成长点并同步最大 HP（写入受记录存储宽度保护）。
-- **单位快捷重置 LV 1 · EXP 99**。在单位列表操作区提供「全员设为 LV 1 · EXP 99」，
-  在角色「状态」页提供「设为 LV 1 · EXP 99」快捷按钮。
-  按目标槽位的完整玩家名册（含主队、后备与同路线镜像槽位）仅重置己方单位的等级与经验以便快速练级，
-  不改动属性、特技、技能与持有物品，也不提交输入框中未应用的属性修改，并支持撤销/重做。
-- **支援解锁条件与快捷勾选**。在「支援情报」中展示各阶段支援对话的解锁条件与基于当前存档的实时达成评估，
-  并支持直接勾选 C / B / A / S 对话标记。
+## 功能
 
-中文名称和道具详情随项目提供，日常使用无需另行导出游戏数据。
-见[运行说明](#running-from-source)和[中文名称对照](docs/中文名称对照.md)。
+| 编辑器 | 数据 | 可以做什么 |
+|---|---|---|
+| **道具与商店** | `Item.bin`、`Legion.bin`、`Skill.bin` 及其文本 | 查看并修改道具、武器、商店、抽奖与军团的数值和中文名称，查找某一道具在哪里被引用 |
+| **特技与加护** | `Skill.bin`、`Skill.msbt.zst` | 编辑战技、特技与加护的参数、范围和文本 |
+| **兵种与转职** | `Job.bin`、`Job.msbt.zst` | 七个页签：基础信息、能力与成长、武器与资质、技能与战技、转职与限制、坐骑与移动、全部字段与引用 |
+| **角色与立绘** | `Person`、`Growth`、`AssetTable`、`Profile`、`Reliance`、`Costume.bin` 及其文本 | 编辑角色数据，预览并导入立绘，新建或克隆角色 |
+| **地图与关卡** | `BattleField.bin`、`Dispos/*.bin`、`Person.bin`、`Terrains/*.txt` | 查看战场与部署配置，编辑敌方强度、持有物与掉落，在地图画布上移动单位、移动或放置宝箱 |
 
-> **Unofficial and reverse-engineered.** Close the game before saving and keep
-> your own backup. The first save next to each slot also keeps the untouched
-> original as `<slot>.bak`, and every save after that keeps the copy it replaced
-> as `<slot>.bak1`, `.bak2` and so on (highest number = newest), so a game
-> auto-save that landed between two editor saves is never lost. Backups are
-> never deleted or renamed; clear out old ones yourself when you like.
+另有三个只读视图：**Mod 差分对比**逐表列出 Mod 相对基线的增、删、改，
+**全量数据浏览**打开全部 `GameData/*.bin`，**地形与宝箱**浏览各地形文件。
 
-![Units page](docs/units.png)
+- 编辑器之间可以跳转，例如从兵种打开它引用的特技、道具或角色。
+- 游戏内的图标与立绘直接从基线解码显示；解不出来时回退到自带的 112 张角色头像。
+- 浅色 / 深色主题与字号可调，设置保存在用户主目录的 `.fefw_mod_viewer_settings.json`。
 
-## What you can edit
+## 下载
 
-| Page | What |
+| 文件 | 适用 |
 |---|---|
-| **Units (单位)** | Level, EXP (including one-click LV 1 / EXP 99 reset for a single unit or the whole player roster), HP and stat gains (with live total stat, growth, cap and movement/vision previews, plus one-click fill to personal caps); carried items; classes; arts and skills (including auto-completion from ranks, level and mastered classes); **outfit preference** (default, class outfit or unique outfit — experimental, not yet verified in game). Add a character from the catalogue, copy one from another save, remove one, restore recruitment, or change its **Unit #**, with duplicate checks. |
-| **Convoy (道具袋)** | Add, swap or remove items and materials (including Building Materials), change quantities, stock all materials, and repair damaged storage lists. |
-| **Gold (金币)** | View and set the amount held in the selected save. |
-| **Player** | Gold, renown EXP and Karma Shards; difficulty, mode and playthrough number; Part 1/2 and Eshmel Part 3 chapter selection, optional chapter-start files, and **Troubleshoot Progress**. |
-| **Classes (兵种)** | Current and learned classes, class EXP, skill levels and skill EXP, with batch editing. |
-| **Supports (支援情报)** | Support points, current level and next-level requirements, unlock conditions with live archive evaluation, and direct C/B/A/S conversation toggles. |
-| **Mounts** | Browse equipment and add or assign battalions and mounts. Mount editing is experimental. |
-| **World map** | Show or hide places and roads, and mark places visited. |
-| **Tutorials** | Make tutorial records available or remove them, with category, state and name-evidence filters. |
-| **Blessings** | Stored EXP for all seven gods and available first-audience controls. |
-| **Fast travel** | Add or remove identified Dagsion destinations. |
-| **Functions** | Facility and feature availability, area access, and city movement restrictions. |
-| **Notable Deeds (伟业录)** | Progress counters and milestone information, with claim states and rewards shown separately. |
-| **Boons (救世的祝福)** | Set tiers, remove ownership, switch owned Boons On/Off, or set all to maximum. |
-| **Quests (任务)** | Read-only view of sidestories, subquests and character recruitment prerequisites, including chapter/date expiration windows, renown level and playthrough checks, status sorting, and quick jump to prerequisite quests. |
-| **Flags (标记)** | Search and edit named save variables, including recruitment, conversations and unlocks. Chinese names are shown by default. Enable **英文名与原始键名** to see English names beside the exact original identifiers. Search accepts either language, the original key or the hash. |
+| **FEFW-Mod-Workbench-…-windows.zip** | Windows，无需 Python。解压后运行 `FEFW Mod Workbench.exe`。 |
+| **FEFW-Mod-Workbench-…-linux-x86_64.tar.gz** | Linux x86-64（glibc 2.35 及以上：Arch、Fedora、Debian 12、Ubuntu 22.04 及更新的版本），无需 Python。解压后运行 `./fefw-mod-workbench`。 |
+| FEFW-Mod-Workbench-…-source.zip | macOS 或其他平台，需要 Python 3.10 及以上，见[从源码运行](#从源码运行)。 |
 
-Edits support **Undo/Redo** (Ctrl+Z / Ctrl+Y). **Snapshot** / **Restore…** keep
-copies of the whole save folder. Frequently used save data is cached to keep
-switching pages and editing large lists responsive. The window sizes to fit your
-screen; longer forms and previews scroll, action buttons stay visible, and
-the left grouped navigation sidebar reaches every page cleanly.
+`.exe` 没有代码签名，Windows SmartScreen 可能提示「Windows 已保护你的电脑」，
+点「更多信息 → 仍要运行」即可。部分杀毒软件会误报 PyInstaller 打包的程序，
+不放心时可以改用源码包，两者是同一个程序。
 
-### Story progression
+## 快速上手
 
-Chapter selection is available from **玩家 → 剧情进度（实验功能）→ 选择剧情进度…**:
+1. **准备基线。** 解包你自己持有的游戏，得到 RomFS 目录，至少要包含 `GameData/`。
+   带上 `Msg/`（中文名称取自 `Msg/CNzh`）和 `Layout/`（游戏内图标与立绘）时信息最完整。
+2. **启动并选择基线。** 点击右上角「切换基线…」，选择 RomFS 目录，也可以直接选其中的
+   `GameData/`。只选了 `GameData/` 时，可以用编辑器里的「指定 RomFS…」另行指定完整的
+   RomFS 目录，用来显示图标和立绘。
+3. **选择 Mod 目录（可选）。** 点击「切换 Mod…」选择要继续编辑的 Mod，支持 `romfs/`、
+   `g0-data/` 和 `GameData/` 三种目录结构。不选也可以，这时以原版数据为基础编辑，
+   用「导出 romfs/ Mod…」保存。
+4. **编辑。** 在左侧选择要编辑的数据。含义靠推测得出、尚未实测的字段标有「推断」。
+5. **导出。** 每个编辑器底部都有下面三个按钮。
 
-| Story | Available chapters |
-|---|---|
-| Leda Part 1 | 2–12 |
-| Cai Part 1 | 1–12 |
-| Dietrich Part 1 | 3–12 |
-| Theodora Part 1 | 1–12 |
-| All four routes, Part 2 | 1–6 |
-| Eshmel Part 3 | 2–6, on existing Eshmel Part 3 saves only |
+## 导出
 
-Leda Part 1 Chapter 1, Dietrich Part 1 Chapters 1–2 and Eshmel Part 3 Chapter 1
-are unavailable because replay can block progression. Start Part 3 Chapter 1
-naturally through the Obelisk door. Part 3 Chapters 2–5 passed their opening and
-next story event; Chapter 6 was checked only as far as its opening battle.
-Complete playthroughs and every Obelisk checkpoint have not been validated.
+| 按钮 | 做什么 | 适合 |
+|---|---|---|
+| **保存回当前 Mod 目录…** | 把改动的 `.bin` 和文本写回当前加载的 Mod 目录，覆盖前保留 `.bak`、`.bak1`… 备份 | 继续迭代一个已有的 Mod |
+| **导出 romfs/ Mod…** | 在所选目录下生成完整的 `romfs/`，作为 RomFS Mod 加载 | 产出能在游戏里使用的 Mod |
+| **保存补丁工程…** | 把改动存成结构化的 JSON 补丁工程，之后可以用 `mod_tool.py build` 重新套用到另一份原版数据上 | 备份、版本管理、换游戏版本后重建 |
 
-Chapter selection preserves your party and earlier progress; it does not grant
-all skipped units, facilities or quests. Known access fixes are applied where
-needed, including Part 2 temple and midtown access. Theodora Part 1 Chapter 6
-may still require the alternate route around the city barrier. **排查进度卡点…**
-reads the current character, part and chapter and offers a known
-repair where one exists. If none is known, it points to the upstream issue page.
+补丁工程的结构：
 
-**尝试进入战争篇…** offers experimental entry from a supported Part 1 save.
-It does not reproduce the whole native transition or create the separate
-`Part_<lord>_2` handoff file. Part 3 selection does not create missing route
-completion or carryover state. Turn off mirroring to apply story changes or
-repairs to the selected save.
-
-You can optionally create the selected chapter's checkpoint file when saving.
-Existing files require confirmation and receive a backup. Battle states are
-not supported for story changes.
-
-### Adding units
-
-**Add unit…** uses each enabled character's level-one defaults. It checks for
-existing characters and allocates an unused unit number. **Restore recruitment**
-re-enables the relevant flags for an existing eligible record while retaining
-its stats and inventory; it is not a general revival feature. Manual number
-changes also reject collisions.
-
-The catalogue has **67 enabled characters**, including special characters with
-individual notes. Add Unit and recruitment restoration support the four Part
-1/2 routes and Eshmel Part 3 in recognized **free-time, normal pre-battle and
-chapter-start** saves. Pre-battle additions show a warning: units may have
-reduced HP/stats or be absent from the editor view. Mid-battle additions are
-disabled; world-map battle states are unsupported. Copying and renumbering
-remain limited to free-time saves.
-
-Some characters need equipment from the convoy. Anna starts dismounted; mounted
-deployment has also worked in Part 3, but remounting and map eligibility are not
-established. Eshmel's special entry has a helmeted portrait and a generic
-unhelmeted battle model. Read each character's preview for its limitations;
-these entries are not a guarantee of natural recruitment or every story context.
-
-### Stats
-
-The nine stored numbers are what a unit has **gained from level-ups**. The game
-adds the class and personal bases (and stat-up items) on top, so the editor's
-numbers are lower than the unit screen; raising one raises the in-game stat by
-the same amount. The *Units* tab previews estimated total stats (personal base +
-capped level-up gains + class modifier, excluding equipment, skills and stat-up
-items), growth rates, personal caps, and class movement/vision, and offers
-**按个人上限补满** to fill level-up gains to each stat's personal cap. Max HP is
-stored separately and always equals a fixed base plus the HP gained, so changing
-HP gained moves max HP with it (when supported by the record's storage width).
-
-### World map
-
-The save keeps one small record for each of the map's 864 points: 310 places
-(towns, forts, temples, caves…) and 554 invisible junctions and road points
-that the 717 roads are drawn through. The page lists them by their English
-name, with the game's own name beside it, and writes two bytes per point:
-**shown / hidden** and **visited**. Nothing else in the record is touched and
-no record changes size.
-
-* **Show / Hide** on places affects the places only. On a *road*, **Show**
-  shows every point of the road (including the places and junctions it
-  joins); **Hide** hides only the points that belong to that road, never a town
-  or a junction other roads share.
-* **Show all places** and **Show all roads** are the quick unlock; a road
-  you haven't earned yet will then be drawn. Ctrl+Z undoes either.
-* Showing a place does not open what is behind it. Gates, battles, rewards,
-  quests and fast travel have their own conditions in the save and are not
-  touched. The game may also recalculate map state as the story advances.
-* State `2` on some road points isn't understood yet, so the page shows it as
-  it is and only changes it when you pick that row.
-
-The byte layout and the behaviour of the two bytes were worked out by
-[@Destorino5](https://github.com/Destorino5) in
-[#27](https://github.com/Antiadvocate/fefw-editor/issues/27).
-
-### Not supported (yet)
-
-
-* **Stat-up item bonuses and direct movement editing.** The *Units* tab previews
-  estimated total stats and class movement/vision from game data, while stat-up
-  item bonuses and where per-unit movement values live in the save aren't
-  editable yet.
-* **Weapon-rank rewards and skill effects.** Raising a rank on the *Classes*
-  page only changes the letter (use **按熟练度/兵种补全…** on *Units* or
-  **补全战技/特技…** on *Classes* to add missed rank, level and class-mastery
-  rewards). Adding a skill doesn't grant an effect the class or level wouldn't
-  allow.
-
-If you know where any of these live, contributions are welcome.
-
-## Mod 工作台（Mod Workbench）
-
-Mod 工作台（`mod_viewer.py`）是独立于存档编辑器的另一个窗口，用于查看和修改游戏数据表
-（`GameData/*.bin`）、文本与关卡配置，并把改动导出为可加载的 RomFS Mod。
-它不读取存档，包内也不含任何游戏数据；使用时请选择自己游戏解包出的原版目录作为基线。
-
-- **道具与商店 / 特技与加护**：查看并编辑 `Item.bin`、`Skill.bin` 的数值与中文文本。
-- **兵种与转职**：编辑 `Job.bin` 的能力、武器资质、技能、转职限制与坐骑；未实测的字段标注为「推断」。
-- **角色与立绘**：编辑 `Person` / `Growth` / `AssetTable` 等角色数据，预览游戏内立绘，新建或克隆角色。
-- **地图与关卡**：查看战场与部署（`Dispos`）配置，在地图画布上移动单位、移动或放置宝箱。
-- **Mod 差分对比 / 全量数据浏览 / 地形与宝箱**：对比 Mod 与原版的差异，只读浏览全部数据表与地形。
-- **导出**：每个编辑器底部的「保存回当前 Mod 目录…」「保存补丁工程…」「导出 romfs/ Mod…」，
-  写入前保留 `.bak` 备份。
-
-游戏内图标与立绘预览使用 `requirements.txt` 中的 Pillow 与 texture2ddecoder。
-工作台仍处于早期阶段，部分行为尚未在游戏内验证；导出前请备份 Mod 目录。
-
-## Download
-
-For this Simplified Chinese edition, use the
-[fork's Releases page](https://github.com/shawnvan/fefw-editor/releases) or
-[run it from source](#running-from-source). The
-[upstream releases](https://github.com/Antiadvocate/fefw-editor/releases/latest)
-provide builds of the original editor.
-
-* **Windows:** unzip the Windows package and run `FEFW Save Editor.exe`.
-  Python is not required. The executable is not code-signed, so SmartScreen
-  may ask for confirmation.
-* **Linux (x86-64):** extract the Linux package and run `./fefw-save-editor`.
-  It requires glibc 2.35 or newer and runs under X11 or XWayland.
-* **macOS / other platforms:** run from source below.
-
-The Mod Workbench is published on the same Releases page under `mod-v*` tags
-(`FEFW-Mod-Workbench-…`): run `FEFW Mod Workbench.exe` or `./fefw-mod-workbench`,
-then pick your own extracted game dump as the baseline (see
-[Mod 工作台](#mod-工作台mod-workbench)).
-
-Keep the editor in a folder you can write to; its settings are saved beside it.
-
-## Running from source
-
-Use **Python 3.10 or later**, with Tkinter and `zstandard`. Python 3.10 and 3.12
-are the versions used for validation; Python 3.12 is recommended.
-
-With Python 3.12 and Tkinter installed, on Linux/macOS:
-
-```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python editor.py
+```
+<工程目录>/
+  mod.json                       清单：名称、版本、文本语言、素材文件
+  patches/gamedata/*.patch.json  各数据表的结构化差异
+  patches/msg/<语言>/*.json      文本差异
+  patches/terrains/*.json        地形差异
+  templates/Msg/<语言>/          新增文本文件用的模板
+  assets/romfs/                  二进制素材
 ```
 
-On Windows:
+写入是原子的：先写临时文件再替换，失败时回滚。工作台拒绝向基线目录写入。
+Mod 目录是 G0 格式（含 `resources.bin` 和 `resource-manifest.json`）时，
+保存回 Mod 目录会同步生成 `.bin.plan` / `.msbt.zst.plan`。
+
+## 命令行
+
+```sh
+python mod_viewer.py [--vanilla 目录] [--mod 目录] [--mode 模式]
+```
+
+`--mode` 可以取 `item_edit`、`skill_edit`、`job_edit`、`person_edit`、`map_edit`、
+`diff`、`browse`、`terrain`，启动后直接进入该视图。
+
+`mod_tool.py` 是同样功能的命令行版本，适合写脚本：
+
+```sh
+python mod_tool.py diff <原版GameData目录> <Mod的GameData目录> [--out <输出目录>]
+python mod_tool.py inspect <bin文件> [--table 表名] [--key 行键]
+python mod_tool.py verify <bin文件或目录>...
+python mod_tool.py extract <原版目录> <Mod目录> <工程目录> [--name <Mod名称>]
+python mod_tool.py build <原版目录> <工程目录> <输出romfs目录>
+python mod_tool.py map-list <原版目录> [--search <文本>]
+python mod_tool.py map-preset <原版目录> <输出romfs目录> [选项]
+python mod_tool.py item-list <原版目录> [--mod 目录] [--search <文本>]
+python mod_tool.py item-show <原版目录> <道具ID> [--mod 目录]
+```
+
+`python mod_tool.py <子命令> --help` 列出该子命令的全部参数。
+
+## 从源码运行
+
+需要 **Python 3.10 或更高版本**，并带有 Tkinter。发布版使用 3.12 构建。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python mod_viewer.py
+```
+
+Windows：
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe editor.py
+.\.venv\Scripts\python.exe mod_viewer.py
 ```
 
-Alternatively, use your distro packages:
+依赖装好以后，Windows 上也可以双击 `FEFW Mod Workbench.bat` 启动。
+`zstandard` 用来读取压缩的文本和贴图；Pillow 与 texture2ddecoder 用来解码游戏内
+图标与立绘，缺少这两个时工作台照样能运行，只是显示自带的头像。
+
+## 重建名称表
+
+工作台自带的名称表来自游戏自己的文本。要为别的游戏版本重建它们，
+让脚本指向你自己解包的 RomFS 目录：
 
 ```sh
-# Arch
-sudo pacman -S tk python-zstandard
-python editor.py
-
-# Debian / Ubuntu
-sudo apt install python3-tk python3-zstandard
-/usr/bin/python3 -s editor.py
+python build_item_names.py <RomFS 目录>
+python build_unit_names.py <RomFS 目录>
+python build_skill_ids.py <RomFS 目录>
+python build_chinese_names.py <RomFS 目录> <简体中文语言文件夹名>
 ```
 
-On Bazzite, the Debian/Ubuntu commands can be used inside an Ubuntu Distrobox.
-The Windows `FEFW Save Editor.bat` launcher also works once its Python has the
-dependencies installed. To open a particular save folder or slot:
+最后一个参数填 `Msg` 下简体中文文件夹的实际名字。`build_chinese_names.py`
+同时写出 `chinese_names_report.csv`，逐个列出匹配到的 ID 与名称。
+译名及其出处在 [docs/中文名称对照.md](docs/中文名称对照.md)。
 
-```sh
-python editor.py "/path/to/save"
-```
+## 文件
 
-The Mod Workbench starts the same way with `python mod_viewer.py`. Its in-game
-icon and portrait previews also need the Pillow and texture2ddecoder listed in
-`requirements.txt`.
-
-## Finding your save
-
-```
-%APPDATA%\eden\nand\user\save\<play-uid>\<account>\04007EF01F8AE000\000\
-```
-
-The editor finds this on its own and remembers the last folder you opened.
-Otherwise use **Open folder…** and pick any slot file inside it.
-
-## How saving works
-
-* **The slots.** `Auto` is your latest save on whichever lord's route you last
-  played, and it opens first. `Route_<lord>` (e.g. `Route_Ism`) holds that
-  lord's route while you play someone else. `Chapter_<lord>_<part>_<chapter>`
-  are chapter checkpoints, the points the game's "go back in time" feature
-  returns to. `Part_<lord>_<part>` are part checkpoints. `Global` is maintained separately by the game; its progression and carryover
-  data are not fully mapped by this editor. The slot list shows the lord, part and chapter each slot was saved in
-  (e.g. `★ Auto · Theodora P1 Ch12`), read from the save itself; ★ marks `Auto`.
-* **Edit `Auto`.** It's the save the game continues from, so editing it alone is
-  enough.
-* **Only the live data is changed.** `Auto` also carries its own copies of
-  earlier points (the chapter start and, mid-battle, older states). Edits go to
-  the live unit, convoy and gold; those copies keep their values, so rewinding
-  still takes you back to what was really there. Run settings (difficulty, mode,
-  playthrough number) are the exception: they apply to the whole run and are
-  written into every copy. Story progression deliberately clears old internal
-  restart snapshots so the game can rebuild the selected chapter start.
-* **"Also edit this route's other saves"** (off by default) also writes each edit
-  into matching live saves of the same character, part and playthrough, e.g.
-  that lord's `Route_*`. This includes Tutorials, Blessings/audiences, Fast
-  Travel, Notable Deeds, Boons, Add Unit, Functions and named flag edits, as well
-  as existing unit, inventory, map and support edits. Targets are checked before
-  applying the added features' edits, and Undo/Redo restores them together.
-  Another route/part/playthrough and every `Chapter_*` checkpoint are excluded. Open a
-  checkpoint to edit it on its own. The separate Story progression checkbox can
-  create or replace its selected chapter file on Save, with confirmation and backup.
-* **Nothing is written until you press Save** (Ctrl+S). Slots with unsaved
-  edits get a ● in the slot list, and quitting with unsaved edits asks first.
-* **Reload (F5)** re-reads every slot from disk. When you switch back to the
-  editor, a slot the game saved since is re-read on its own if you haven't
-  edited it; if you have, Save warns you before overwriting the game's newer
-  save.
-* **Snapshots** are stored in a `_snapshots` folder next to your slots.
-
-Lists grow and shrink safely: the save is a tree of records that point at each
-other, and when a list changes size every pointer after it is rewritten and the
-result is read back before anything is written.
-
-Select a weapon in the convoy, item catalogue or Add Item dialog to see its
-base might, hit, crit, weight, range, durability and any direct stat bonuses.
-Weapons with a linked combat art show its effect, range and durability cost.
-Forgeable weapons show their next upgrade, required material, fee and any story condition.
-Select a consumable to see its effect and base number of uses.
-Shields, accessories and character-specific gear show their effects and bonuses.
-Materials, gifts and quest items show their in-game descriptions. Valuables
-also show their base sell price when available.
-
-![Convoy page](docs/convoy.png)
-
-## The convoy
-
-The convoy is a fixed row of 1329 slots, one per item: each item has its own
-slot, and a stack sitting in another item's slot is ignored by the game.
-**Add item…** puts a stack in the item's own slot (adding to what is there) and
-**Remove** empties a slot, so the list always keeps its 1329 slots.
-
-**All materials…** asks for one quantity and stocks all 128 forging and cooking
-materials (ores, meat, fish, plants, leaves, manure) at it, each in its own
-slot. Undo takes it back.
-
-**Fixing 1.3.1.** Version 1.3.1's Add item… and All materials… put stacks in the
-first empty slot, so the game never showed them. Running All materials… again
-moves stray materials home, and adding an item again moves its stray copies
-into its own slot.
-
-**Damaged lists.** Versions before 1.2 did "Add" by writing an item over empty
-slots, which knocked the rest of the list out of line so the game couldn't read
-it (materials stored after that point seemed to vanish). The Convoy page detects
-such a list and offers **Repair convoy**: it rebuilds a clean list with every
-item it can still find. Undo works, and the original stays in the slot's `.bak`.
-
-## Finding items and skills
-
-The catalogues search English name, Japanese name and id as you type; every word
-must match, so `silver bow` or `+3 sword` narrow it down. The item catalogue has
-a **Type** filter (Sword, Lance, Tome, Accessory…), and forged copies show their
-level (`Silver Axe +2`) even where the game's English text leaves it out. When
-you pick an inventory slot, only items of the same kind are offered; tick *Allow
-any item type* to override. The skill picker lists skills with an English name
-first.
-
-**Icons:** `icons/units/` bundles 112 named character portraits (120×120 PNG)
-shown in the unit/support headers and unit lists, while items get a coloured
-dot by type and unpictured units fall back to an initials badge or dot. Drop
-custom PNGs into `icons/items/` and `icons/units/` to add or override them; see
-[icons/README.md](icons/README.md).
-
-![Arts & skills tab](docs/skills.png)
-
-## Keyboard
-
-| Key | Does |
+| 文件 | 用途 |
 |---|---|
-| Ctrl+S | Save every changed slot |
-| Ctrl+Z / Ctrl+Y | Undo / redo |
-| Ctrl+O | Open a save folder |
-| Ctrl+F | Jump to the search box on the current page |
-| Ctrl+Tab / Ctrl+Shift+Tab | Move between pages |
-| Ctrl+A | Select every row in the table you last clicked |
-| Shift+click / Shift+drag | Select a range of rows (convoy, classes, masteries, flags…) |
-| F5 | Reload every slot from disk (asks first if you have unsaved edits) |
-| Enter / double-click | Use the selected catalogue item |
+| `mod_viewer.py` | 工作台主窗口 |
+| `item_config*.py`、`skill_config*.py`、`job_config*.py`、`person_config*.py`、`map_config*.py`、`map_canvas.py` | 五个编辑器的数据逻辑与界面 |
+| `gamedata_bin.py`、`msbt.py`、`g0_plan.py`、`merge_adapters.py` | `.bin` 与文本文件的解析和回写、G0 计划文件、三路合并 |
+| `game_assets.py`、`person_assets.py` | 游戏贴图与立绘的解码、预览和打包 |
+| `mod_project.py`、`mod_session_base.py`、`mod_ui_theme.py`、`mod_ui_widgets.py` | 补丁工程、原子写入与备份、通用界面组件 |
+| `mod_tool.py` | 命令行工具 |
+| `fefw_core.py` | ID 哈希 |
+| `*_ids.json`、`chinese_names.json`、`ride_details.json` | 道具、单位、兵种、特技的 ID 表，中文名称和坐骑详情 |
+| `build_*.py` | 从游戏文本重建名称表 |
+| `icons/` | 自带的角色头像与程序图标，见 [icons/README.md](icons/README.md) |
+| `.github/workflows/` | 源码检查与发布打包 |
 
-## Known limits
+## 已知限制
 
-* Changing a class writes the class id and the unit's class list; usable weapons
-  and class skills that come with a class are not recalculated.
-* EXP is a running total (`(level - 1) × 100 + EXP into the level`); the editor
-  shows and writes the part inside the level, 0–99.
-* Renown is stored as exp. Which level that is comes from the game's own
-  tables, so the editor shows exp, not a level.
-* A flag whose name isn't in the game's data files shows as `unknown 0x…`. It's a
-  real flag that nothing in the data names (roughly 40% of a mid-game save's
-  flags resolve).
-* Enemy and NPC records can be viewed but not edited; their layout is only partly
-  known.
-* Built and tested against saves from one game version. Another version may need
-  the name tables rebuilt; unknown ids then show as `unknown <hash>`.
+- 工作台还处于早期阶段。标有「推断」的字段是推测出来的，没有经过游戏内验证；
+  其余改动也大多没有逐项在游戏里实测过。
+- 新建或克隆的角色需要在游戏里验证。立绘使用 Spine 素材，导入时会校验其结构。
+- 文本编辑针对简体中文（`Msg/CNzh`）。
+- 导出前请备份 Mod 目录，并在游戏里实测结果。
 
-* Tutorial records and menu visibility are separate: the game can hide
-  scenario-specific entries or unlock tutorials again during play.
-* Showing a map point or travel destination does not necessarily unlock its
-  facility, gate or story event. Functions exposes separate controls where known.
-* Fortuna's Blessings EXP effect is unknown. Divine Sand and selection are
-  read-only; other gods have known level previews.
-* Deed counter changes preserve reward claim records and currency. Lowering
-  progress below a claimed milestone can make the game clear that claim.
-* Inferred mappings remain labelled in the editor; they are not guarantees of
-  in-game behavior.
+## 发布新版本
 
-## Files
+1. 修改 `mod_viewer.py` 里的 `__version__`（例如 `"0.1.0"`），按同一版本更新
+   `.github/release-mod-notes.md`，提交并推送到本分支。
+2. 推送同名的 `mod-v` 标签：`git tag mod-v0.1.0 && git push origin mod-v0.1.0`。
 
-| Files | Purpose |
-|---|---|
-| `editor.py`, `editor_advanced.py`, `*_page.py` | Interface and feature pages |
-| `fefw_core.py`, `fefw_layer.py`, `fefw_save.py` | Save parsing, edits, checksums and writing |
-| `mod_viewer.py`, `mod_*.py`, `*_config*.py`, `gamedata_bin.py`, `game_assets.py` | Mod Workbench: browse and edit `GameData/*.bin`, build RomFS mods |
-| Feature modules and `.json` catalogues | Units, story, supports, maps, tutorials, blessings, functions, deeds, Boons and quests |
-| `build_*.py`, `msbt.py` | Rebuild name and item tables from your own game dump |
-| `icons/` | Optional item and unit images |
-| `requirements.txt`, `FEFW Save Editor.bat` | Source dependencies and Windows launcher |
-| `.github/workflows/` | Source checks and release packaging |
+工作流（[.github/workflows/release-mod.yml](.github/workflows/release-mod.yml)）
+会检查标签与 `__version__` 一致，用 PyInstaller 构建 Windows `.exe` 和 Linux
+二进制，连同 README、文档和源码包发布到 Releases 页面。以 `-draft` 结尾的标签
+（如 `mod-v0.1.0-draft`）走同样的构建，但只生成草稿，可以先检查安装包再发布。
 
-### Chinese names from your own game data
+## 免责声明
 
-Chinese names are bundled with the editor. To rebuild the mappings from your
-own romfs dump, use `Msg/JPja` and the game's Simplified Chinese message folder:
-
-```
-python build_chinese_names.py <romfs folder> <Chinese language folder name>
-```
-
-For example, use the actual directory name under `Msg` in place of the second
-argument. This creates `chinese_names.json` beside the source editor; restart
-the editor to use it. `chinese_names_report.csv` lists every matched ID and name.
-It matches Japanese and Chinese messages by their labels,
-and excludes ambiguous names. Missing or internal entries retain their existing
-labels. For a packaged executable, copy the generated JSON next to the exe.
-The bundled mappings and their sources are in `docs/中文名称对照.md`.
-
-`editor_settings.json` is created beside the editor on first use.
-Research scripts, test suites and development reports are retained on the
-[feature branches](https://github.com/Destorino5/fefw-editor/branches), including
-[Part 3 story](https://github.com/Destorino5/fefw-editor/tree/feature/part3-story),
-[Part 2 story](https://github.com/Destorino5/fefw-editor/tree/feature/part2-story)
-and [unit creation](https://github.com/Destorino5/fefw-editor/tree/feature/unit-creation).
-
-### Rebuilding the name tables
-
-The `.json` name tables come from the game's own data. To rebuild them for a
-different game version, point the scripts at a romfs dump of your own copy of
-the game:
-
-```
-python build_item_names.py <romfs folder>
-python build_unit_names.py <romfs folder>
-python build_skill_ids.py <romfs folder>
-python build_flag_names.py <romfs folder>/GameData
-python build_map_spots.py <romfs folder>
-```
-
-`build_item_names.py` replaces the English item names (until now translated
-from the Japanese ids, e.g. "Augus' teff") with the game's own English text
-("Orgus Coffee"), matched through the game's message files. Items the game's
-text never names (cut content, cutscene props) get hand translations.
-`build_unit_names.py` names the generic soldiers, enemies and NPCs whose ids are
-Japanese (`EN_女斧盗賊2` → "Axe Thief (female, 2)") from the class, people and
-place names in the same files.
-
-## Making a release
-
-1. Bump `__version__` in `editor.py` (e.g. `"1.2.1"`) and merge to `main`.
-2. Actions → **Release** → *Run workflow*, and enter the matching tag
-   (`v1.2.1`). Pushing that tag works too.
-
-The workflow ([.github/workflows/release.yml](.github/workflows/release.yml))
-checks the tag matches `__version__`, builds the Windows `.exe` with
-PyInstaller, zips it with the README and the `icons/` folder, adds a source zip
-and publishes the release.
-
-The Mod Workbench has its own version line and workflow
-([.github/workflows/release-mod.yml](.github/workflows/release-mod.yml)):
-bump `__version__` in `mod_viewer.py` and push a matching `mod-v` tag, e.g.
-`git tag mod-v0.1.1 && git push origin mod-v0.1.1`. It builds the same Windows
-and Linux packages and publishes them beside the save editor's releases without
-taking over the *Latest* badge. A tag ending in `-draft` (`mod-v0.1.1-draft`)
-opens a draft release instead, so the packages can be checked before
-publishing; *Run workflow* takes the same tags once the workflow is on `main`.
-
-## Disclaimer
-
-No warranty. Editing saves can corrupt them, and this was built by studying a
-handful of save files; behaviour may differ on other game versions. Keep your
-own backups.
+非官方工具，通过研究游戏数据格式制作，与 Nintendo 及游戏的开发商、发行商无关。
+不提供任何担保：修改后的数据可能让游戏异常。请只对自己持有的游戏副本制作 Mod，
+并在导出前备份。游戏名称、角色与图标归其各自权利人所有。

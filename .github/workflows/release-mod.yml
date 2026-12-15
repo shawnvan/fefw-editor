@@ -1,24 +1,21 @@
 # Builds the Windows .exe and the Linux binary of the Mod Workbench (mod_viewer.py)
-# plus a source zip, then publishes a GitHub release. The save editor keeps its
-# own workflow and tags (release.yml, v*); this one only answers to mod-v* tags.
+# plus a source zip, then publishes a GitHub release. This branch carries only
+# the Mod Workbench and is independent of main, the save editor, which keeps its
+# own workflow and tags (v*); this one answers to mod-v* tags.
 #
 # Release a new version:
-#   1. bump __version__ in mod_viewer.py (e.g. "0.1.0") and commit
+#   1. bump __version__ in mod_viewer.py (e.g. "0.1.0"), update
+#      .github/release-mod-notes.md, and commit
 #   2. git tag mod-v0.1.0 && git push origin mod-v0.1.0
 # A tag ending in -draft (mod-v0.1.0-draft) builds the same packages but opens a
 # draft release named mod-v0.1.0 instead of publishing, so they can be checked first.
-# Run workflow from the Actions tab does the same with a typed tag; GitHub only
-# offers it once this file is on the default branch.
+# GitHub only offers "Run workflow" for files on the default branch, which this
+# one never reaches, so pushing the tag is the only trigger.
 name: Mod Workbench release
 
 on:
   push:
     tags: ["mod-v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to create / release, e.g. mod-v0.1.0 (add -draft for a draft release)"
-        required: true
 
 permissions:
   contents: write
@@ -27,7 +24,7 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v5
 
@@ -143,7 +140,7 @@ jobs:
     # low enough for current Arch, Fedora, Debian 12+, Mint 21+ and so on.
     runs-on: ubuntu-22.04
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v5
 
@@ -247,7 +244,7 @@ jobs:
     needs: [windows, linux]
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v5
 
@@ -257,15 +254,18 @@ jobs:
           merge-multiple: true
 
       - name: Resolve the release tag
-        run: echo "RELEASE_TAG=${TAG%-draft}" >> "$GITHUB_ENV"
+        run: |
+          tag="${TAG%-draft}"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${tag#mod-}" >> "$GITHUB_ENV"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          # The tag may not exist yet (draft, or a manual run from a branch); create it on this commit.
+          # A draft is tagged without -draft, so the tag may not exist yet; create it on this commit.
           target_commitish: ${{ github.sha }}
-          name: Fortune's Weave Mod Workbench ${{ env.RELEASE_TAG }}
+          name: Fortune's Weave Mod Workbench ${{ env.RELEASE_VERSION }}
           body_path: .github/release-mod-notes.md
           generate_release_notes: true
           # The save editor stays the repository's "Latest" release.

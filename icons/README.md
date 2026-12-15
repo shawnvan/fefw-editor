@@ -1,14 +1,15 @@
-# Custom icons (optional)
+# Icons and portraits
 
-`icons/units/` ships with 112 character portraits fetched from Fire Emblem Wiki
-(resized to 120×120 PNG). Items still get a coloured dot by type unless you
-drop PNG files in `icons/items/`. You can also override or add unit portraits
-in `icons/units/`.
+The Mod Workbench shows the game's own textures when it can: portraits from
+`Layout/Textures/Face*.arc.zst` and item, skill and job icons from
+`Layout/Textures/Icon_*.arc.zst`, decoded from the RomFS you pick as the
+baseline. The files here are what it falls back to.
 
-| Folder | File name | Shown |
+| Folder or file | Holds | Used |
 |---|---|---|
-| `items/` | the item id (`cac4f645.png`) **or** its English name in lower case with `_` for spaces (`iron_sword.png`) | next to the item in every list, scaled to ~22 px |
-| `units/` | the unit id (`3d853178.png`), its display name (`凯伊.png`), its English name / lower-case slug (`Cai.png`, `cai.png`), or its `PID_` (`PID_カイ.png`) | in the unit/support headers (~60 px) and unit lists (~20 px) |
+| `units/` | 112 transparent 120×120 character portraits fetched from Fire Emblem Wiki | when a portrait cannot be decoded from the game data. A portrait is matched through `unit_ids.json`, by PID, by English slug or by Chinese name. |
+| `jobs/` | job icons you add yourself, PNG only | when a job has no icon in the game data. Name the file after the icon's texture name or the job id; a name ending in `下馬` falls back to the dismounted icon. |
+| `app.ico` | the application icon | the Windows executable built by the release workflow. |
 
-Ids are shown in the *Id* column of the item catalogue. PNG only (Tk reads it
-natively); square images look best.
+The release builds unpack their files into a temporary folder, so adding to
+`jobs/` only works when you run from source.

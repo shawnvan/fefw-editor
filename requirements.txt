@@ -1,4 +1,5 @@
 zstandard>=0.21
-# Optional (recommended for Switch BNTX/Face.arc/Spine portrait previews in Mod Workbench):
+# Decode the game's own icons and portraits (Switch BNTX / Face.arc / Spine).
+# Without them the Mod Workbench still runs, on the bundled icons/units portraits.
 pillow>=10.0
 texture2ddecoder>=1.0
