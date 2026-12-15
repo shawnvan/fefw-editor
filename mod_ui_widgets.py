@@ -704,7 +704,9 @@ def render_icon_preview(
     draw_icon_backdrop(canvas, palette, canvas_size, canvas_size)
     half = canvas_size // 2
     if res is not None and res.pil_image is not None:
-        photo = ga.pil_to_tk_photo(res.pil_image, icon_size, icon_size)
+        photo = ga.pil_to_tk_photo(
+            res.pil_image, icon_size, icon_size, upscale_pixel_art=(res.width <= 32 and res.height <= 32)
+        )
         canvas.create_image(half, half, image=photo, anchor="center")
         if res.match_mode == "explicit_fallback":
             meta_lbl.configure(

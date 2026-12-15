@@ -28,6 +28,8 @@ from mod_ui_widgets import (
     JobPickerDialog,
     SimpleListPickerDialog,
     SkillPickerDialog,
+    draw_icon_backdrop,
+    render_icon_preview,
 )
 
 
@@ -1033,8 +1035,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         on_open_person: Callable[[str], None] | None = None,
         on_job_changed: Callable[[], None] | None = None,
         romfs_dir: Path | None = None,
+        on_romfs_change: Callable[[Path | None], None] | None = None,
     ) -> None:
-        super().__init__(parent, palette, set_status)
+        super().__init__(parent, palette, set_status, on_romfs_change=on_romfs_change)
         self._on_open_skill = on_open_skill
         self._on_open_item = on_open_item
         self._on_open_person = on_open_person
@@ -1043,14 +1046,20 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.session: jc.JobConfigSession | None = None
         self._cur_jid: str | None = None
         self._rendered_rev = -1
+        self._rendered_companion_rev: Any = None
         self._populating = False
         self._form_dirty = False
         self._suppress_select_guard = False
         self._suppress_filter_trace = False
         self._filter_after_id: str | None = None
         self._raw_search_after_id: str | None = None
-        self._raw_tab_loaded_key: tuple[str | None, int] | None = None
+        self._raw_tab_loaded_key: Any = None
+        self._appearance_tab_loaded_key: Any = None
+        self._growth_tab_loaded_key: Any = None
         self._last_char_links: dict[str, list[tuple[str, str]]] | None = None
+        self._growth_learn_cache: dict[str, Any] | None = None
+        self._job_icon_photo: tk.PhotoImage | None = None
+        self._header_icon_photo: tk.PhotoImage | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
         # Left filter state
@@ -1072,6 +1081,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._weapon_cc_vars: dict[str, tk.StringVar] = {}
         self._shared_choice_vars: dict[str, tk.StringVar] = {}
         self._active_skill_cat = tk.StringVar(value="所持スキル")
+        self._growth_learn_mode = tk.StringVar(value="当前兵种可用资质 (LID_汎用)")
         self._cc_vars: dict[str, tk.StringVar] = {}
         self._mount_vars: dict[str, tk.StringVar] = {}
         self._sup_bind_var = tk.StringVar()
@@ -1090,14 +1100,26 @@ class JobConfigEditorFrame(BaseModEditorFrame):
     # ------------------------------------------------------------------
     # Lifecycle & external API
     # ------------------------------------------------------------------
-    def set_romfs_dir(self, path: Path | None) -> None:
+    def set_romfs_dir(self, path: Path | None, *, notify_parent: bool = True) -> None:
+        norm = ga.resolve_romfs_root(path)
         self.asset_resolver.set_roots(
             vanilla_root=self.session.van_base_root if self.session else None,
             mod_root=self.session.mod_data_root if self.session else None,
-            romfs_root=path,
+            romfs_root=norm,
         )
         if self.session is not None:
-            self.session.set_romfs_root(path)
+            self.session.set_romfs_root(norm)
+        if notify_parent and self._on_romfs_change is not None:
+            self._on_romfs_change(norm)
+        self._appearance_tab_loaded_key = None
+        if self.session and self._cur_jid:
+            row = self.session.find_job_row(self._cur_jid)
+            if row is not None:
+                self._refresh_header_icon(self._cur_jid, str(row.values.get("アイコン名", "") or ""))
+            self._refresh_appearance_tab_if_active(force=True)
+
+    def _pick_romfs_dir(self) -> None:
+        self._pick_romfs_dir_dialog("选择解包后的完整游戏 RomFS 目录（含 Layout/Textures/*.arc.zst）")
 
     def load_session(
         self,
@@ -1120,11 +1142,15 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.session = session
         self._cur_jid = None
         self._rendered_rev = -1
+        self._rendered_companion_rev = None
         self._form_dirty = False
         self._cur_support_group = ""
         self._support_dirty = False
         self._raw_tab_loaded_key = None
+        self._appearance_tab_loaded_key = None
+        self._growth_tab_loaded_key = None
         self._last_char_links = None
+        self._growth_learn_cache = None
         self.asset_resolver.set_roots(
             vanilla_root=session.van_base_root,
             mod_root=session.mod_data_root,
@@ -1157,14 +1183,45 @@ class JobConfigEditorFrame(BaseModEditorFrame):
     def has_unsaved_changes(self) -> bool:
         return bool((self.session and self.session.has_unsaved_changes()) or self.has_unapplied_draft())
 
+    def _refresh_companion_readonly_views(self) -> None:
+        if not self.session:
+            return
+        if self._filter_skill.get().strip():
+            self._refresh_job_list(keep_jid=self._cur_jid)
+        if not self._cur_jid or self.session.find_job_row(self._cur_jid) is None:
+            return
+        self._refresh_dedicated_equip_tree()
+        self._refresh_skill_tree()
+        self._refresh_banned_tree()
+        self._refresh_char_link_tree()
+        self._growth_tab_loaded_key = None
+        self._refresh_growth_learn_if_active(force=True)
+        self._appearance_tab_loaded_key = None
+        self._refresh_appearance_tab_if_active(force=True)
+        self._raw_tab_loaded_key = None
+        self._refresh_raw_tab_if_active(force=True)
+
     def refresh_all_views(self, *, force: bool = False) -> None:
         if not self.session:
             return
         cur_rev = self.session._session_rev
+        comp_rev = (self.session._person_companion_rev(), self.session._item_skill_companion_rev())
         if not force and self._rendered_rev == cur_rev:
+            if self._rendered_companion_rev != comp_rev:
+                self._rendered_companion_rev = comp_rev
+                self._refresh_companion_readonly_views()
+            self._update_dirty_lbl()
+            return
+        if not force and self.has_unapplied_draft() and self._cur_jid and self.session.find_job_row(self._cur_jid) is not None:
+            # Never overwrite an active unapplied form/support draft on cross-editor return
+            self._rendered_rev = cur_rev
+            self._rendered_companion_rev = comp_rev
+            self._refresh_job_list(keep_jid=self._cur_jid)
+            self._refresh_companion_readonly_views()
             self._update_dirty_lbl()
             return
         self._rendered_rev = cur_rev
+        self._rendered_companion_rev = comp_rev
         self._refresh_job_list(keep_jid=self._cur_jid)
         if self._cur_jid and self.session.find_job_row(self._cur_jid) is not None:
             self._populate_job(self._cur_jid)
@@ -1252,6 +1309,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             sp.apply_theme(palette)
         for txt in (self.help_text, self.mount_detail_text, self.dismount_diff_text):
             style_text_widget(txt, palette, ("TkDefaultFont", 10))
+        if hasattr(self, "_app_icon_canvas"):
+            if self.session and self._cur_jid and self._is_appearance_tab_active():
+                self._refresh_appearance_tab_if_active(force=True)
+            else:
+                draw_icon_backdrop(self._app_icon_canvas, palette, 72, 72)
+                self._appearance_tab_loaded_key = None
 
     # ------------------------------------------------------------------
     # UI layout
@@ -1427,7 +1490,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         )
         ttk.Button(btns, text="批量修改…", style="Small.TButton", command=self._open_batch_edit_dialog).pack(side="left")
 
-        # 8 Tabs (keeping 全部字段与引用 as the rightmost tab)
+        # 9 Tabs (keeping 全部字段与引用 as the rightmost tab)
         self.tabs = ModernTabs(parent, style="Card.TFrame")
         self.tabs.pack(fill="both", expand=True)
 
@@ -1441,6 +1504,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._tab_mount = self._make_scroll_tab("坐骑与移动")
         self._tab_support = self._make_scroll_tab("支援效果")
         self._tab_support_panel = self._scroll_panels[-1]
+        self._tab_appearance = self._make_scroll_tab("外观与资源")
+        self._tab_appearance_panel = self._scroll_panels[-1]
         self._tab_raw = ttk.Frame(self.tabs, style="Card.TFrame")
         self.tabs.add(self._tab_raw, text="全部字段与引用")
 
@@ -1451,6 +1516,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self._build_cc_tab(self._tab_cc)
         self._build_mount_tab(self._tab_mount)
         self._build_support_tab(self._tab_support)
+        self._build_appearance_tab(self._tab_appearance)
         self._build_raw_tab(self._tab_raw)
         self._bind_draft_tracers()
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
@@ -1601,9 +1667,91 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         except Exception:
             return False
 
+    def _is_appearance_tab_active(self) -> bool:
+        try:
+            return int(self.tabs.index("current")) == int(self.tabs.index(self._tab_appearance_panel))
+        except Exception:
+            return False
+
+    def _is_skills_tab_active(self) -> bool:
+        try:
+            return int(self.tabs.index("current")) == int(self.tabs.index(self._tab_skills))
+        except Exception:
+            return False
+
     def _on_tab_changed(self, _e=None) -> None:
         if self._is_raw_tab_active():
             self._refresh_raw_tab_if_active(force=False)
+        elif self._is_appearance_tab_active():
+            self._refresh_appearance_tab_if_active(force=False)
+        elif self._is_skills_tab_active():
+            self._refresh_growth_learn_if_active(force=False)
+
+    def _job_icon_params(self, jid: str) -> tuple[int, tuple[int, int, int]]:
+        if not self.session:
+            return 0, (82, 160, 255)
+        row = self.session.find_job_row(jid)
+        sex = int(row.values.get("性別", 0) or 0) if row is not None else 0
+        st = self.session.job_status(jid)
+        tint = (230, 92, 92) if st.category == "enemy" else (82, 160, 255)
+        return sex, tint
+
+    def _refresh_header_icon(self, jid: str, icon_name: str) -> None:
+        sex, tint = self._job_icon_params(jid)
+        img = self.asset_resolver.load_job_icon(jid, icon_name=icon_name, sex=sex, tint_rgb=tint)
+        if img is not None and img.pil_image is not None:
+            photo = ga.pil_to_tk_photo(img.pil_image, 32, 32, fit_square=True)
+            self._header_icon_photo = photo
+            self.icon_slot_lbl.configure(
+                image=photo,
+                compound="left",
+                text=f" {icon_name or img.note}",
+            )
+        else:
+            self._header_icon_photo = None
+            self.icon_slot_lbl.configure(
+                image="",
+                compound="none",
+                text=f"[图标预留位 · {icon_name or '无'}]",
+            )
+
+    def _refresh_appearance_tab_if_active(
+        self,
+        *,
+        force: bool = False,
+        use_live_draft: bool = False,
+    ) -> None:
+        if not self.session or not self._cur_jid:
+            return
+        if not self._is_appearance_tab_active():
+            self._appearance_tab_loaded_key = None
+            return
+        jid = self._cur_jid
+        row = self.session.find_job_row(jid)
+        if row is None:
+            return
+        applied_icon = str(row.values.get("アイコン名", "") or "").strip()
+        applied_aid = str(row.values.get("アセットフラグ", "") or "").strip()
+        eff_icon = self._basic_vars["アイコン名"].get().strip() if use_live_draft else applied_icon
+        eff_aid = self._basic_vars["アセットフラグ"].get().strip() if use_live_draft else applied_aid
+        key = (
+            jid,
+            self.session._session_rev,
+            self.session._edit_seq,
+            self.session._person_companion_rev(),
+            self.session._item_skill_companion_rev(),
+            eff_icon,
+            eff_aid,
+        )
+        if not force and self._appearance_tab_loaded_key == key:
+            return
+        self._populate_appearance_tab(
+            jid,
+            icon_name_override=eff_icon,
+            asset_flag_override=eff_aid,
+            is_draft_preview=bool(use_live_draft and (eff_icon != applied_icon or eff_aid != applied_aid)),
+        )
+        self._appearance_tab_loaded_key = key
 
     def _refresh_raw_tab_if_active(self, *, force: bool = False) -> None:
         if not self.session or not self._cur_jid:
@@ -1611,7 +1759,13 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self._is_raw_tab_active():
             self._raw_tab_loaded_key = None
             return
-        key = (self._cur_jid, self.session._session_rev)
+        key = (
+            self._cur_jid,
+            self.session._session_rev,
+            self.session._edit_seq,
+            self.session._person_companion_rev(),
+            self.session._item_skill_companion_rev(),
+        )
         if not force and self._raw_tab_loaded_key == key:
             return
         self._refresh_raw_tree()
@@ -1698,6 +1852,18 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             if fset & skill_fields:
                 self._refresh_skill_cat_buttons()
                 self._refresh_skill_tree()
+            weapon_or_shared = (
+                {jp for _i, jp, _z, _c in jc.WEAPON_APTITUDE_FIELDS}
+                | {f"{jp}#2" for _i, jp, _z, _c in jc.WEAPON_APTITUDE_FIELDS}
+                | set(jc.SHARED_CHOICE_FIELDS)
+            )
+            if fset & weapon_or_shared:
+                self._growth_tab_loaded_key = None
+                self._refresh_growth_learn_if_active(force=True)
+            if fset & {"アイコン名", "アセットフラグ", "性別", "配備", "成長経験", "下馬先"} or (fset & skill_fields):
+                self._refresh_header_icon(jid, str(row.values.get("アイコン名", "") or ""))
+                self._appearance_tab_loaded_key = None
+                self._refresh_appearance_tab_if_active(force=True)
             if fset & {"CC必要条件", "CC秘匿条件"}:
                 self._refresh_cond_trees()
             if "CC禁止キャラ" in fset:
@@ -1953,10 +2119,16 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.equip_tree.bind("<Double-1>", lambda _e: self._jump_dedicated_equip())
 
     # ------------------------------------------------------------------
-    # Tab 4: 技能与战技 (all 8 skill arrays)
+    # Tab 4: 技能与战技 (all 8 skill arrays + Growth.bin 技能習得 linkage)
     # ------------------------------------------------------------------
     def _build_skills_tab(self, parent: ttk.Frame) -> None:
-        top = ttk.Frame(parent, style="Card.TFrame", padding=(8, 8))
+        pw = ttk.PanedWindow(parent, orient="vertical")
+        pw.pack(fill="both", expand=True)
+
+        top_pane = ttk.Frame(pw, style="Card.TFrame")
+        pw.add(top_pane, weight=3)
+
+        top = ttk.Frame(top_pane, style="Card.TFrame", padding=(8, 8))
         top.pack(fill="x")
         self._skill_cat_btns: dict[str, ttk.Button] = {}
         r1 = ttk.Frame(top, style="Card.TFrame")
@@ -1974,12 +2146,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             btn.pack(side="left", padx=(0, 6), pady=2)
             self._skill_cat_btns[sf] = btn
 
-        bar = ttk.Frame(parent, style="Card.TFrame", padding=(8, 4))
+        bar = ttk.Frame(top_pane, style="Card.TFrame", padding=(8, 4))
         bar.pack(fill="x")
         self._skill_cat_lbl = ttk.Label(bar, text="持有技能 (所持スキル)", style="SectionTitle.TLabel")
         self._skill_cat_lbl.pack(side="left")
 
-        ops = ttk.Frame(parent, style="Card.TFrame", padding=(8, 2))
+        ops = ttk.Frame(top_pane, style="Card.TFrame", padding=(8, 2))
         ops.pack(fill="x")
         ttk.Button(ops, text="添加技能…", style="Accent.TButton", command=self._add_skill).pack(side="left", padx=(0, 4))
         ttk.Button(ops, text="替换…", style="Small.TButton", command=self._replace_skill).pack(side="left", padx=(0, 4))
@@ -1988,7 +2160,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         ttk.Button(ops, text="下移", style="Small.TButton", command=lambda: self._move_skill(1)).pack(side="left", padx=(0, 8))
         ttk.Button(ops, text="清空本类", style="Small.TButton", command=self._clear_skill_cat).pack(side="left")
 
-        ops2 = ttk.Frame(parent, style="Card.TFrame", padding=(8, 2))
+        ops2 = ttk.Frame(top_pane, style="Card.TFrame", padding=(8, 2))
         ops2.pack(fill="x")
         ttk.Button(ops2, text="我方→敌方", style="Small.TButton", command=lambda: self._copy_ally_enemy_skills(True)).pack(side="left", padx=(0, 4))
         ttk.Button(ops2, text="敌方→我方", style="Small.TButton", command=lambda: self._copy_ally_enemy_skills(False)).pack(side="left", padx=(0, 4))
@@ -1996,8 +2168,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         ttk.Button(ops2, text="同步下马/骑乘", style="Small.TButton", command=lambda: self._sync_dismount_sections(("skills",))).pack(side="left", padx=(0, 4))
         ttk.Button(ops2, text="跳转特技编辑器 →", style="Small.TButton", command=self._jump_selected_skill).pack(side="right")
 
-        swrap = ScrolledTreeview(parent, columns=("sid", "help"), show="tree headings", selectmode="browse")
-        swrap.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        swrap = ScrolledTreeview(top_pane, columns=("sid", "help"), show="tree headings", selectmode="browse")
+        swrap.pack(fill="both", expand=True, padx=8, pady=(4, 6))
         self.skill_tree = swrap.tree
         self.skill_tree.heading("#0", text="技能名称", anchor="w")
         self.skill_tree.heading("sid", text="SID", anchor="w")
@@ -2006,6 +2178,61 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.skill_tree.column("sid", width=180)
         self.skill_tree.column("help", width=360)
         self.skill_tree.bind("<Double-1>", lambda _e: self._jump_selected_skill())
+
+        # Bottom pane: Growth.bin :: 技能習得 linkage (read-only)
+        bot_card = SectionCard(
+            pw,
+            title="技能习得联动（Growth.bin :: 技能習得，只读）",
+            subtitle="本作 Growth.bin 按通用资质组 LID_汎用 与角色专属组 LID_* 组织；双击任意条目可跳转特技编辑器",
+        )
+        pw.add(bot_card, weight=2)
+        gb_in = bot_card.content
+
+        gbar = ttk.Frame(gb_in, style="Card.TFrame")
+        gbar.pack(fill="x", pady=(0, 4))
+        ttk.Label(gbar, text="筛选范围:", style="Muted.TLabel").pack(side="left")
+        mode_cb = ttk.Combobox(
+            gbar,
+            textvariable=self._growth_learn_mode,
+            state="readonly",
+            width=28,
+            values=(
+                "当前兵种可用资质 (LID_汎用)",
+                "仅擅长加成/转职资质 (LID_汎用)",
+                "关联角色专属 (LID_*)",
+                "全部相关 (可用通用+角色)",
+                "全部通用资质 (LID_汎用)",
+            ),
+        )
+        mode_cb.pack(side="left", padx=(6, 8))
+        mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_growth_learn_if_active(force=False))
+        ttk.Button(
+            gbar, text="跳转特技编辑器 →", style="Small.TButton", command=self._jump_selected_growth_skill
+        ).pack(side="right")
+
+        self._growth_learn_summary_lbl = ttk.Label(gb_in, text="", style="Muted.TLabel", wraplength=760, justify="left")
+        self._growth_learn_summary_lbl.pack(anchor="w", pady=(0, 4))
+
+        gwrap = ScrolledTreeview(
+            gb_in,
+            columns=("sid", "group", "req", "help"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        gwrap.pack(fill="both", expand=True)
+        self.growth_learn_tree = gwrap.tree
+        self.growth_learn_tree.configure(height=6)
+        self.growth_learn_tree.heading("#0", text="习得技能", anchor="w")
+        self.growth_learn_tree.heading("sid", text="SID", anchor="w")
+        self.growth_learn_tree.heading("group", text="来源分组", anchor="w")
+        self.growth_learn_tree.heading("req", text="习得条件", anchor="w")
+        self.growth_learn_tree.heading("help", text="效果说明", anchor="w")
+        self.growth_learn_tree.column("#0", width=130, minwidth=90)
+        self.growth_learn_tree.column("sid", width=165, minwidth=110)
+        self.growth_learn_tree.column("group", width=145, minwidth=100)
+        self.growth_learn_tree.column("req", width=135, minwidth=95)
+        self.growth_learn_tree.column("help", width=260, minwidth=140)
+        self.growth_learn_tree.bind("<Double-1>", lambda _e: self._jump_selected_growth_skill())
 
     # ------------------------------------------------------------------
     # Tab 5: 转职与限制
@@ -2317,7 +2544,143 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.sup_users_tree.bind("<Double-1>", lambda _e: self._jump_support_user_job())
 
     # ------------------------------------------------------------------
-    # Tab 8: 全部字段与引用
+    # Tab 8: 外观与资源 (Stage 1: icon preview + AssetTable / AnimSet / Costume)
+    # ------------------------------------------------------------------
+    def _build_appearance_tab(self, parent: ttk.Frame) -> None:
+        # Card 1: Icon preview + synced アイコン名 / アセットフラグ + resource completeness summary
+        c1 = SectionCard(
+            parent,
+            title="图标预览与资源标记（与「基础信息」实时同步）",
+            subtitle="修改图标名称或资源标记后需点击顶部「应用当前修改」写入会话；可点「刷新匹配预览」提前查看匹配结果",
+        )
+        c1.pack(fill="x", pady=(0, 8))
+        b1 = c1.content
+
+        top_row = ttk.Frame(b1, style="Card.TFrame")
+        top_row.pack(fill="x", pady=(0, 6))
+
+        icon_box = ttk.Frame(top_row, style="Card.TFrame")
+        icon_box.pack(side="left", anchor="n", padx=(0, 12))
+        self._app_icon_canvas = tk.Canvas(
+            icon_box, width=72, height=72, highlightthickness=1, highlightbackground=self.p.get("border", "#3a4252")
+        )
+        self._app_icon_canvas.pack()
+        draw_icon_backdrop(self._app_icon_canvas, self.p, 72, 72)
+
+        form = ttk.Frame(top_row, style="Card.TFrame")
+        form.pack(side="left", fill="x", expand=True)
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+
+        ttk.Label(form, text="图标名称 (アイコン名):", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=self._basic_vars["アイコン名"], width=18).grid(
+            row=0, column=1, sticky="ew", padx=(6, 10), pady=3
+        )
+        ttk.Label(form, text="资源标记 (アセットフラグ):", style="Muted.TLabel").grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Entry(form, textvariable=self._basic_vars["アセットフラグ"], width=20).grid(
+            row=0, column=3, sticky="ew", padx=(6, 0), pady=3
+        )
+
+        self._app_icon_meta_lbl = ttk.Label(form, text="游戏内图标: 等待加载", style="Muted.TLabel", wraplength=600, justify="left")
+        self._app_icon_meta_lbl.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 4))
+
+        btn_row = ttk.Frame(form, style="Card.TFrame")
+        btn_row.grid(row=2, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ttk.Button(
+            btn_row,
+            text="从其他兵种复制外观引用…",
+            style="Small.TButton",
+            command=lambda: self._copy_from_other_job(("appearance",)),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_row,
+            text="刷新匹配预览",
+            style="Small.TButton",
+            command=lambda: self._refresh_appearance_tab_if_active(force=True, use_live_draft=True),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            btn_row,
+            text="指定 RomFS…",
+            style="Small.TButton",
+            command=self._pick_romfs_dir,
+        ).pack(side="left")
+
+        self._app_summary_lbl = ttk.Label(b1, text="", style="SectionTitle.TLabel", wraplength=740, justify="left")
+        self._app_summary_lbl.pack(anchor="w", pady=(2, 2))
+        self._app_warn_lbl = ttk.Label(b1, text="", style="Muted.TLabel", wraplength=740, justify="left")
+        self._app_warn_lbl.pack(anchor="w")
+
+        # Card 2: AssetTable.bin matched rules
+        c2 = SectionCard(parent, title="AssetTable.bin 模型与外观匹配规则（只读）")
+        c2.pack(fill="x", pady=(0, 8))
+        awrap = ScrolledTreeview(
+            c2.content,
+            columns=("cond", "body", "horse", "anim", "extra"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        awrap.pack(fill="x")
+        self.app_asset_tree = awrap.tree
+        self.app_asset_tree.configure(height=7)
+        self.app_asset_tree.heading("#0", text="匹配依据", anchor="w")
+        self.app_asset_tree.heading("cond", text="触发条件", anchor="w")
+        self.app_asset_tree.heading("body", text="体モデル / 体格", anchor="w")
+        self.app_asset_tree.heading("horse", text="坐骑 / 马装", anchor="w")
+        self.app_asset_tree.heading("anim", text="动画标记 (アニメ)", anchor="w")
+        self.app_asset_tree.heading("extra", text="头 / 发 / 武器 / 饰品摘要", anchor="w")
+        self.app_asset_tree.column("#0", width=95, minwidth=70, stretch=False)
+        self.app_asset_tree.column("cond", width=185, minwidth=120)
+        self.app_asset_tree.column("body", width=120, minwidth=90)
+        self.app_asset_tree.column("horse", width=110, minwidth=80)
+        self.app_asset_tree.column("anim", width=145, minwidth=100)
+        self.app_asset_tree.column("extra", width=210, minwidth=120)
+
+        # Card 3: AnimSet.bin battle animation sets
+        c3 = SectionCard(parent, title="AnimSet.bin 战斗动作关联（AnimSet(バトル用)，只读）")
+        c3.pack(fill="x", pady=(0, 8))
+        anwrap = ScrolledTreeview(
+            c3.content,
+            columns=("via", "slots", "pfx", "sample"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        anwrap.pack(fill="x")
+        self.app_anim_tree = anwrap.tree
+        self.app_anim_tree.configure(height=6)
+        self.app_anim_tree.heading("#0", text="动作集名称 (兵種名)", anchor="w")
+        self.app_anim_tree.heading("via", text="关联方式", anchor="w")
+        self.app_anim_tree.heading("slots", text="动作槽", anchor="center")
+        self.app_anim_tree.heading("pfx", text="AB 前缀", anchor="w")
+        self.app_anim_tree.heading("sample", text="代表动作片段", anchor="w")
+        self.app_anim_tree.column("#0", width=175, minwidth=120)
+        self.app_anim_tree.column("via", width=130, minwidth=95)
+        self.app_anim_tree.column("slots", width=60, minwidth=50, stretch=False)
+        self.app_anim_tree.column("pfx", width=120, minwidth=85)
+        self.app_anim_tree.column("sample", width=260, minwidth=140)
+
+        # Card 4: Costume.bin costume restrictions
+        c4 = SectionCard(parent, title="Costume.bin 服装限制关联（衣装制限，只读）")
+        c4.pack(fill="x")
+        cwrap = ScrolledTreeview(
+            c4.content,
+            columns=("char", "skill", "cond"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        cwrap.pack(fill="x")
+        self.app_costume_tree = cwrap.tree
+        self.app_costume_tree.configure(height=4)
+        self.app_costume_tree.heading("#0", text="关联方式", anchor="w")
+        self.app_costume_tree.heading("char", text="受限角色", anchor="w")
+        self.app_costume_tree.heading("skill", text="关联技能", anchor="w")
+        self.app_costume_tree.heading("cond", text="生效条件", anchor="w")
+        self.app_costume_tree.column("#0", width=135, minwidth=95)
+        self.app_costume_tree.column("char", width=180, minwidth=120)
+        self.app_costume_tree.column("skill", width=180, minwidth=120)
+        self.app_costume_tree.column("cond", width=160, minwidth=100)
+
+    # ------------------------------------------------------------------
+    # Tab 9: 全部字段与引用
     # ------------------------------------------------------------------
     def _build_raw_tab(self, parent: ttk.Frame) -> None:
         paned = ttk.PanedWindow(parent, orient="vertical")
@@ -2609,10 +2972,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 text=f"分类: {st.category} · 来源: {st.origin_status} · 阶位: {jc.RANK_LABELS.get(st.rank, st.rank)} · 移动力: {st.move_total}"
             )
             icon_name = str(row.values.get("アイコン名", "") or "")
-            _img = self.asset_resolver.load_job_icon(jid, icon_name=icon_name)
-            self.icon_slot_lbl.configure(
-                text=f"[图标预留位 · {icon_name or '无'}]" if _img is None else f"[图标: {icon_name}]"
-            )
+            self._refresh_header_icon(jid, icon_name)
 
             # Tab 1: Basic
             self._basic_vars["JID"].set(jid)
@@ -2654,9 +3014,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 )
             self._refresh_dedicated_equip_tree()
 
-            # Tab 4: Skills
+            # Tab 4: Skills + Growth.bin 技能習得 linkage (Growth tree lazy-loaded when active)
             self._refresh_skill_cat_buttons()
             self._refresh_skill_tree()
+            self._growth_tab_loaded_key = None
+            if self._is_skills_tab_active():
+                self._refresh_growth_learn_if_active(force=True)
 
             # Tab 5: CC & limits
             self._cc_vars["下級職"].set(self._fmt_job_ref(str(row.values.get("下級職", "") or "")))
@@ -2689,7 +3052,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 if target_grp:
                     self._populate_support_group(target_grp)
 
-            # Tab 8: Raw fields & reverse refs (lazy-loaded on demand when tab 8 is active)
+            # Tab 8: Appearance & resources (lazy-loaded when active)
+            self._appearance_tab_loaded_key = None
+            if self._is_appearance_tab_active():
+                self._refresh_appearance_tab_if_active(force=True)
+
+            # Tab 9: Raw fields & reverse refs (lazy-loaded on demand when active)
             self._raw_tab_loaded_key = None
             if self._is_raw_tab_active():
                 self._refresh_raw_tab_if_active(force=True)
@@ -3389,6 +3757,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 affected.extend(sf for sf, _ in jc.SKILL_ARRAY_FIELDS)
             elif sec == "cc":
                 affected.extend(("CC必要条件", "CC秘匿条件", "CC必要アイテム", "CC禁止キャラ", "不合格係数", "返還試験", "CC表示武器", "性別"))
+            elif sec == "appearance":
+                affected.extend(("アイコン名", "アセットフラグ"))
         if not self._guard_overlapping_draft(affected, "从其他兵种复制配置"):
             return
         entries = [(jid, self.session.job_name(jid)) for jid in self.session.all_job_ids() if jid != self._cur_jid]
@@ -3399,6 +3769,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         try:
             applied = self.session.copy_from_job(self._cur_jid, dlg.result, sections=sections)
             self._sync_fields_to_widgets(applied or affected)
+            if applied:
+                self._refresh_raw_tab_if_active(force=True)
+                self._notify_changed()
             self._set_status(f"已从 {dlg.result} 复制配置到 {self._cur_jid}")
         except Exception as exc:
             messagebox.showerror("复制失败", str(exc), parent=self)
@@ -3652,11 +4025,214 @@ class JobConfigEditorFrame(BaseModEditorFrame):
 
     def _jump_selected_skill(self) -> None:
         sel = self.skill_tree.selection()
-        if not sel or self._on_open_skill is None:
+        if not sel:
+            messagebox.showinfo("提示", "请先在技能列表中选择一个技能。", parent=self)
+            return
+        if self._on_open_skill is None:
             return
         vals = self.skill_tree.item(sel[0], "values")
         if vals and vals[0]:
             self._on_open_skill(vals[0])
+
+    def _refresh_growth_learn_if_active(self, *, force: bool = False) -> None:
+        if not self.session or not self._cur_jid:
+            self._growth_learn_cache = None
+            self._growth_tab_loaded_key = None
+            self.growth_learn_tree.delete(*self.growth_learn_tree.get_children())
+            self._growth_learn_summary_lbl.configure(text="")
+            return
+        if not self._is_skills_tab_active():
+            self._growth_tab_loaded_key = None
+            return
+        mode = self._growth_learn_mode.get()
+        key = (
+            self._cur_jid,
+            self.session._session_rev,
+            self.session._edit_seq,
+            self.session._person_companion_rev(),
+            self.session._item_skill_companion_rev(),
+            mode,
+        )
+        if not force and self._growth_tab_loaded_key == key:
+            return
+        need_char = mode.startswith("关联角色专属") or mode.startswith("全部相关")
+        need_all = mode.startswith("全部通用资质")
+        self._growth_learn_cache = self.session.job_skill_learning_links(
+            self._cur_jid,
+            include_char_entries=need_char,
+            include_generic_all=need_all,
+        )
+        self._growth_learn_summary_lbl.configure(text=self._growth_learn_cache["summary"])
+        self._render_growth_learn_tree()
+        self._growth_tab_loaded_key = key
+
+    def _refresh_growth_learn_tree(self) -> None:
+        self._growth_tab_loaded_key = None
+        if self._is_skills_tab_active():
+            self._refresh_growth_learn_if_active(force=True)
+
+    def _render_growth_learn_tree(self) -> None:
+        self.growth_learn_tree.delete(*self.growth_learn_tree.get_children())
+        data = self._growth_learn_cache
+        if not data:
+            return
+        mode = self._growth_learn_mode.get()
+        if mode.startswith("仅擅长加成"):
+            rows = data["generic_specialty"]
+        elif mode.startswith("关联角色专属"):
+            rows = data["char_entries"]
+        elif mode.startswith("全部相关"):
+            rows = list(data["generic_matched"]) + list(data["char_entries"])
+        elif mode.startswith("全部通用资质"):
+            rows = data["generic_all"]
+        else:
+            rows = data["generic_matched"]
+        for idx, it in enumerate(rows):
+            self.growth_learn_tree.insert(
+                "",
+                "end",
+                iid=f"gl_{idx}",
+                text=it["skill_name"],
+                values=(it["sid"], it["source_label"], it["req_text"], it["skill_help"]),
+            )
+
+    def _jump_selected_growth_skill(self) -> None:
+        sel = self.growth_learn_tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在技能习得列表中选择一个技能。", parent=self)
+            return
+        if self._on_open_skill is None:
+            return
+        vals = self.growth_learn_tree.item(sel[0], "values")
+        if vals and vals[0]:
+            self._on_open_skill(vals[0])
+
+    def _populate_appearance_tab(
+        self,
+        jid: str,
+        *,
+        icon_name_override: str | None = None,
+        asset_flag_override: str | None = None,
+        is_draft_preview: bool = False,
+    ) -> None:
+        if not self.session:
+            return
+        info = self.session.job_appearance_summary(
+            jid,
+            icon_name_override=icon_name_override,
+            asset_flag_override=asset_flag_override,
+        )
+        icon_name = info["icon_name"]
+        sex, tint = self._job_icon_params(jid)
+        job_arc = self.asset_resolver.detect_job_icon_arc()
+        res = self.asset_resolver.load_job_icon(jid, icon_name=icon_name, sex=sex, arc_rel=job_arc, tint_rgb=tint)
+        self._job_icon_photo = render_icon_preview(
+            self._app_icon_canvas,
+            self._app_icon_meta_lbl,
+            self.p,
+            res,
+            arc_available=bool(job_arc),
+            arc_filename=job_arc or "兵种图标图集",
+            explicit_name=icon_name,
+            row_key=jid,
+            canvas_size=72,
+            icon_size=64,
+        )
+        if res is None and not job_arc and ga.can_decode_bntx():
+            if self.asset_resolver.romfs_root:
+                self._app_icon_meta_lbl.configure(
+                    text=(
+                        f"游戏内图标: 已指定 RomFS ({self.asset_resolver.romfs_root.name})，"
+                        "但在 Layout/Textures/*.arc.zst 中未发现匹配兵种图标贴图（也可在 icons/jobs/ 放同名 PNG）"
+                    ),
+                    foreground=self.p.get("muted", "#9099aa"),
+                )
+            else:
+                self._app_icon_meta_lbl.configure(
+                    text=(
+                        "游戏内图标: 当前目录/主 Mod 仅含道具与技能图标，不含兵种图标图集；"
+                        "请点下方「指定 RomFS…」选择完整游戏 romfs 目录（或在 icons/jobs/ 放同名 PNG）"
+                    ),
+                    foreground=self.p.get("muted", "#9099aa"),
+                )
+
+        draft_tag = "  [草稿预览 · 尚未应用]" if is_draft_preview else ""
+        partner_txt = ""
+        if info["partner"]:
+            p_jid, p_nm = info["partner"]
+            partner_txt = f" · 骑乘/下马对应: {p_nm} ({p_jid})"
+        self._app_summary_lbl.configure(text=info["summary_line"] + partner_txt + draft_tag)
+
+        diag_warnings = list(info["warnings"])
+        if job_arc:
+            if res is None and icon_name:
+                diag_warnings.append(f"图标「{icon_name}」在 {job_arc} 中未命中")
+            elif res is not None and res.match_mode == "explicit_fallback":
+                diag_warnings.append(f"图标「{res.missing_explicit}」未命中，已回退显示 {res.note}")
+
+        if diag_warnings:
+            self._app_warn_lbl.configure(
+                text="提示: " + "；".join(diag_warnings),
+                foreground=self.p.get("modified", "#e0a958"),
+            )
+        else:
+            extra_ai = (
+                f" · 命中アセット情報: {', '.join(info['asset_info_hits'][:4])}"
+                if info["asset_info_hits"]
+                else ""
+            )
+            self._app_warn_lbl.configure(
+                text=(
+                    f"已找到相关资源规则（AssetTable: JID {info['jid_rule_count']} 条 / "
+                    f"资源标记 {info['aid_rule_count']} 条）{extra_ai}"
+                ),
+                foreground=self.p.get("muted", "#9099aa"),
+            )
+
+        self.app_asset_tree.delete(*self.app_asset_tree.get_children())
+        for i, r in enumerate(info["asset_rules"]):
+            body_txt = r["body_model"] + (f" (体格{r['physique']})" if r["physique"] else "")
+            horse_txt = r["horse_model"]
+            if r["horse_equip"]:
+                horse_txt = f"{horse_txt} [{r['horse_equip']}]" if horse_txt else r["horse_equip"]
+            self.app_asset_tree.insert(
+                "",
+                "end",
+                iid=f"at_{i}",
+                text=r["match_via"],
+                values=(
+                    r["cond_summary"],
+                    body_txt or "—",
+                    horse_txt or "—",
+                    ", ".join(r["anims"]) or "—",
+                    r["extra_summary"] or "—",
+                ),
+            )
+
+        self.app_anim_tree.delete(*self.app_anim_tree.get_children())
+        for i, r in enumerate(info["anim_sets"]):
+            self.app_anim_tree.insert(
+                "",
+                "end",
+                iid=f"an_{i}",
+                text=r["name"],
+                values=(
+                    r["match_via"],
+                    str(r["slots"]),
+                    ", ".join(r["ab_prefixes"][:3]) or "—",
+                    r["sample_motions"],
+                ),
+            )
+
+        self.app_costume_tree.delete(*self.app_costume_tree.get_children())
+        for i, r in enumerate(info["costume_rules"]):
+            self.app_costume_tree.insert(
+                "",
+                "end",
+                iid=f"cs_{i}",
+                text=r["match_via"],
+                values=(r["person_label"], r["skill_label"], r["cond_text"]),
+            )
 
     # CC & limits tab handlers
     def _pick_job_into(self, target_vars: dict[str, tk.StringVar], field: str) -> None:
@@ -4056,7 +4632,29 @@ class JobConfigEditorFrame(BaseModEditorFrame):
 
     def _save_to_mod(self) -> None:
         def _after_save(_rep: dict[str, Any]) -> None:
+            if self.session is not None:
+                self._rendered_rev = self.session._session_rev
+                self._rendered_companion_rev = (
+                    self.session._person_companion_rev(),
+                    self.session._item_skill_companion_rev(),
+                )
             self._refresh_job_list(keep_jid=self._cur_jid)
+            if self.session is not None and self._cur_jid and self.session.find_job_row(self._cur_jid) is not None:
+                st = self.session.job_status(self._cur_jid)
+                self.job_title_lbl.configure(text=f"{st.zh_name}  ({self._cur_jid})")
+                self.job_sub_lbl.configure(
+                    text=f"分类: {st.category} · 来源: {st.origin_status} · 阶位: {jc.RANK_LABELS.get(st.rank, st.rank)} · 移动力: {st.move_total}"
+                )
+                self._raw_tab_loaded_key = None
+                self._refresh_raw_tab_if_active(force=True)
+                self._appearance_tab_loaded_key = None
+                self._refresh_appearance_tab_if_active(force=True)
+                self._growth_tab_loaded_key = None
+                self._refresh_growth_learn_if_active(force=True)
+                self._update_support_hint()
+                if self._cur_support_group:
+                    self._refresh_support_users_tree(self._cur_support_group)
+            self._update_dirty_lbl()
             self._notify_changed()
 
         def _fmt(rep: dict[str, Any]) -> str:

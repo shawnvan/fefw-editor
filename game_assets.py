@@ -78,6 +78,19 @@ FACE_EXPRESSION_ARCS: tuple[tuple[str, str], ...] = (
 
 ICON_SKILL_ARC_REL = "Layout/Textures/Icon_Skill.arc.zst"
 ICON_ITEM_ARC_REL = "Layout/Textures/Icon_Item.arc.zst"
+ICON_JOB_ARC_REL = "Layout/Textures/Icon_Job.arc.zst"
+BUNDLED_JOB_ICONS_DIR = HERE / "icons" / "jobs"
+ICON_JOB_ARC_CANDIDATES: tuple[str, ...] = (
+    ICON_JOB_ARC_REL,
+    "Layout/Textures/JobIcon.arc.zst",
+    "Layout/Textures/Icon_Class.arc.zst",
+    "Layout/Textures/Icon_Unit.arc.zst",
+    "Layout/Textures/Icon_MapUnit.arc.zst",
+    "Layout/Textures/UnitIcon.arc.zst",
+)
+_JOB_ICON_PROBE_TOKENS: tuple[str, ...] = (
+    "闘士", "剣士", "兵士", "呪い師", "軽騎兵", "ヴァルキュリウム", "戦象兵",
+)
 
 ITEM_KIND_BASE_ICON: dict[int, str] = {
     0: "IconItem_剣",
@@ -351,6 +364,7 @@ def pil_to_tk_photo(
     max_h: int,
     *,
     fit_square: bool = False,
+    upscale_pixel_art: bool = False,
 ) -> tk.PhotoImage:
     """Resize a PIL RGBA image and convert to `tk.PhotoImage` via fast in-memory PNG (zero ImageTk C-ABI issues)."""
     assert _PILImage is not None
@@ -359,11 +373,16 @@ def pil_to_tk_photo(
         img = img.convert("RGBA")
     w, h = img.size
     if max_w > 0 and max_h > 0:
-        scale = min(max_w / max(1, w), max_h / max(1, h), 1.0)
-        nw = max(1, int(round(w * scale)))
-        nh = max(1, int(round(h * scale)))
-        if (nw, nh) != (w, h):
-            img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+        if upscale_pixel_art and w <= 32 and h <= 32 and max_w >= w * 2 and max_h >= h * 2:
+            factor = max(1, min(max_w // max(1, w), max_h // max(1, h)))
+            if factor > 1:
+                img = img.resize((w * factor, h * factor), _PILImage.Resampling.NEAREST)
+        else:
+            scale = min(max_w / max(1, w), max_h / max(1, h), 1.0)
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            if (nw, nh) != (w, h):
+                img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
     if fit_square and max_w > 0 and max_h > 0 and img.size != (max_w, max_h):
         canvas = _PILImage.new("RGBA", (max_w, max_h), (0, 0, 0, 0))
         ox = (max_w - img.width) // 2
@@ -449,6 +468,8 @@ class GameAssetResolver:
         self._tk_thumb_cache: OrderedDict[tuple[Any, ...], tk.PhotoImage | None] = OrderedDict()
         self._unit_meta_by_hash: dict[int, dict[str, Any]] | None = None
         self._icon_files_lower: dict[str, Path] | None = None
+        self._job_icon_arc_cache: str | None = None
+        self._job_icon_pngs_lower: dict[str, Path] | None = None
 
     def set_roots(
         self,
@@ -474,6 +495,8 @@ class GameAssetResolver:
         self._arc_layers_cache.clear()
         self._pil_cache.clear()
         self._tk_thumb_cache.clear()
+        self._job_icon_arc_cache = None
+        self._job_icon_pngs_lower = None
 
     def _search_roots(self) -> list[tuple[str, str, Path]]:
         """Ordered `(source_kind_prefix, label, root_path)` list, deduplicated by resolved path."""
@@ -1076,25 +1099,172 @@ class GameAssetResolver:
             self._tk_thumb_cache.popitem(last=False)
         return photo
 
-    # ------------------------------------------------------------------ Job Icon Placeholder Interface (Phase 1)
+    # ------------------------------------------------------------------ Job Icon Interface (Phase 2)
+    def detect_job_icon_arc(self) -> str:
+        """Auto-detect the job icon archive under `Layout/Textures/*.arc.zst` in configured RomFS/Mod/Vanilla roots."""
+        if self._job_icon_arc_cache is not None:
+            return self._job_icon_arc_cache
+        for cand in ICON_JOB_ARC_CANDIDATES:
+            if self._load_arc_layers(cand):
+                self._job_icon_arc_cache = cand
+                return cand
+        # Fallback: scan other Layout/Textures/*.arc.zst archives for textures matching Job.bin icon tokens
+        skip = {"face.arc.zst", "face0.arc.zst", "face1.arc.zst", "face2.arc.zst", "face3.arc.zst", "icon_skill.arc.zst", "icon_item.arc.zst"}
+        seen_rel: set[str] = set()
+        for _kind, _lbl, root in self._search_roots():
+            tex_dir = root / "Layout" / "Textures"
+            if not tex_dir.is_dir():
+                continue
+            for p in sorted(tex_dir.glob("*.arc.zst")):
+                if p.name.lower() in skip:
+                    continue
+                rel = f"Layout/Textures/{p.name}"
+                if rel in seen_rel:
+                    continue
+                seen_rel.add(rel)
+                layers = self._load_arc_layers(rel)
+                for _lk, _ll, mp in layers:
+                    if any(any(pt in tname for pt in _JOB_ICON_PROBE_TOKENS) for tname in mp):
+                        self._job_icon_arc_cache = rel
+                        return rel
+        self._job_icon_arc_cache = ""
+        return ""
+
+    def _find_bundled_job_icon_png(
+        self, jid: str, icon_name: str = ""
+    ) -> tuple[Path | None, str, str]:
+        if self._job_icon_pngs_lower is None:
+            self._job_icon_pngs_lower = {}
+            if BUNDLED_JOB_ICONS_DIR.is_dir():
+                for p in BUNDLED_JOB_ICONS_DIR.glob("*.png"):
+                    self._job_icon_pngs_lower[p.stem] = p
+                    self._job_icon_pngs_lower[p.stem.lower()] = p
+        if not self._job_icon_pngs_lower:
+            return None, "", ""
+
+        def _lookup(name: str) -> Path | None:
+            if not name:
+                return None
+            return self._job_icon_pngs_lower.get(name) or self._job_icon_pngs_lower.get(name.lower())  # type: ignore[union-attr]
+
+        tok = str(icon_name or "").strip()
+        if tok:
+            hit = _lookup(tok)
+            if hit is not None:
+                return hit, "explicit", ""
+            if tok.endswith("下馬") and len(tok) > 2:
+                hit_dm = _lookup(tok[:-2])
+                if hit_dm is not None:
+                    return hit_dm, "auto", ""
+
+        fallback_cands: list[str] = []
+        j_clean = str(jid or "").strip()
+        if j_clean:
+            fallback_cands.append(j_clean)
+            j_short = j_clean.removeprefix("JID_").strip()
+            if j_short and j_short not in fallback_cands:
+                fallback_cands.append(j_short)
+            if j_short.endswith("下馬") and len(j_short) > 2:
+                j_base = j_short[:-2]
+                if j_base not in fallback_cands:
+                    fallback_cands.append(j_base)
+
+        for cand in fallback_cands:
+            hit = _lookup(cand)
+            if hit is not None:
+                if tok:
+                    return hit, "explicit_fallback", tok
+                return hit, "auto", ""
+        return None, "missing_explicit" if tok else "", tok
+
+    @staticmethod
+    def _composite_job_clr_layer(base_img: Any, clr_img: Any, tint_rgb: tuple[int, int, int]) -> Any:
+        """Overlay FEFW's grayscale `*_Clr` faction mask onto the base 32x32 job sprite."""
+        if _PILImage is None:
+            return base_img
+        base = base_img.convert("RGBA")
+        clr = clr_img.convert("RGBA")
+        if clr.size != base.size:
+            clr = clr.resize(base.size, _PILImage.Resampling.NEAREST)
+        tr, tg, tb = tint_rgb
+        r_ch, g_ch, b_ch, a_ch = clr.split()
+        r_ch = r_ch.point(lambda v: (v * tr) // 255)
+        g_ch = g_ch.point(lambda v: (v * tg) // 255)
+        b_ch = b_ch.point(lambda v: (v * tb) // 255)
+        tinted = _PILImage.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+        return _PILImage.alpha_composite(base, tinted)
+
     def resolve_job_icon_detail(
         self,
         jid: str,
         *,
         icon_name: str = "",
+        sex: int = 0,
         arc_rel: str = "",
     ) -> tuple[str | None, str, str]:
-        """Reserved interface for resolving Job.bin icons once the RomFS job icon archive path is configured."""
+        """Resolve a Job.bin row to `(tex_name, match_mode, missing_explicit)` in `Icon_Job.arc.zst`.
+
+        In FEFW `Layout/Textures/Icon_Job.arc.zst`, class sprites are named `JID_<アイコン名>男`,
+        `JID_<アイコン名>女`, or `JID_<アイコン名>` (plus optional `*_Clr` faction tint masks).
+        Dismounted classes (`*下馬`) fall back cleanly to their mounted class sprite.
+        """
         tok = str(icon_name or "").strip()
-        if not arc_rel:
+        target_arc = str(arc_rel or "").strip() or self.detect_job_icon_arc()
+        if not target_arc:
             return None, "unconfigured", tok
-        layers = self._load_arc_layers(arc_rel)
+        layers = self._load_arc_layers(target_arc)
         if not layers:
             return None, "", tok
-        cands = [c for c in (tok, f"IconJob_{tok}", jid, jid.removeprefix("JID_")) if c]
-        for cand in cands:
-            if any(cand in mp for _k, _l, mp in layers):
-                return cand, "explicit" if cand == tok else "auto", ""
+
+        def _has(name: str) -> bool:
+            return any(name in mp for _k, _l, mp in layers)
+
+        def _variants(base_tok: str) -> list[str]:
+            if not base_tok:
+                return []
+            jid_form = base_tok if base_tok.startswith("JID_") else f"JID_{base_tok}"
+            out: list[str] = []
+            if sex == 2:
+                suffixes = ("女", "", "男", "小")
+            elif sex == 1:
+                suffixes = ("男", "", "女", "小")
+            else:
+                suffixes = ("男", "女", "", "小")
+            for suf in suffixes:
+                cand = f"{jid_form}{suf}"
+                if cand not in out:
+                    out.append(cand)
+            for extra in (base_tok, f"IconJob_{base_tok}", f"JobIcon_{base_tok}"):
+                if extra not in out:
+                    out.append(extra)
+            return out
+
+        # 1. Explicit アイコン名 match
+        if tok:
+            for cand in _variants(tok):
+                if _has(cand):
+                    return cand, "explicit", ""
+            # 2. Explicit dismount icon (*下馬 -> mounted base) BEFORE falling back to target job's own JID
+            if tok.endswith("下馬") and len(tok) > 2:
+                for cand in _variants(tok[:-2]):
+                    if _has(cand):
+                        return cand, "auto", ""
+
+        # 3 & 4. Auto fallback: current job's JID, then current job's mounted base (*下馬)
+        fallback_bases: list[str] = []
+        if jid:
+            fallback_bases.append(jid)
+            if jid.endswith("下馬") and len(jid) > 2:
+                stripped_jid = jid[:-2]
+                if stripped_jid not in fallback_bases:
+                    fallback_bases.append(stripped_jid)
+        for fb in fallback_bases:
+            for cand in _variants(fb):
+                if _has(cand):
+                    if tok:
+                        return cand, "explicit_fallback", tok
+                    return cand, "auto", ""
+
         return None, "missing_explicit" if tok else "", tok
 
     def load_job_icon(
@@ -1102,16 +1272,53 @@ class GameAssetResolver:
         jid: str,
         *,
         icon_name: str = "",
+        sex: int = 0,
         arc_rel: str = "",
+        tint_rgb: tuple[int, int, int] = (82, 160, 255),
     ) -> AssetImageResult | None:
-        """Reserved interface for decoding a Job.bin icon from RomFS (returns None until archive path is provided)."""
-        tex, mode, miss = self.resolve_job_icon_detail(jid, icon_name=icon_name, arc_rel=arc_rel)
-        if not tex or not arc_rel:
-            return None
-        res = self.load_icon_from_arc(arc_rel, tex)
-        if res is None:
-            return None
-        return replace(res, match_mode=mode, missing_explicit=miss)
+        """Decode & composite a Job.bin sprite (`base` + `*_Clr` tint layer) from `Icon_Job.arc.zst`."""
+        target_arc = str(arc_rel or "").strip() or self.detect_job_icon_arc()
+        if target_arc:
+            tex, mode, miss = self.resolve_job_icon_detail(jid, icon_name=icon_name, sex=sex, arc_rel=target_arc)
+            if tex:
+                cache_key = ("job_icon_comp", target_arc, tex, mode, miss, tint_rgb)
+                if cache_key in self._pil_cache:
+                    self._pil_cache.move_to_end(cache_key)
+                    return self._pil_cache[cache_key]
+                res = self.load_icon_from_arc(target_arc, tex)
+                if res is not None and res.pil_image is not None:
+                    pil_img = res.pil_image
+                    clr_res = self.load_icon_from_arc(target_arc, f"{tex}_Clr")
+                    if clr_res is not None and clr_res.pil_image is not None:
+                        pil_img = self._composite_job_clr_layer(pil_img, clr_res.pil_image, tint_rgb)
+                    # Note if both male/female variants exist
+                    note_txt = tex
+                    if tex.endswith(("男", "女")):
+                        opp = tex[:-1] + ("女" if tex.endswith("男") else "男")
+                        if self._find_in_arc(target_arc, opp) is not None:
+                            note_txt = f"{tex}（含男/女版）"
+                    out = replace(res, pil_image=pil_img, note=note_txt, match_mode=mode, missing_explicit=miss)
+                    self._put_pil_cache(cache_key, out, max_items=256)
+                    return out
+        png, png_mode, png_miss = self._find_bundled_job_icon_png(jid, icon_name=icon_name)
+        if png is not None and HAS_PILLOW and _PILImage is not None:
+            try:
+                pil_img = _PILImage.open(png).convert("RGBA")
+                return AssetImageResult(
+                    pil_image=pil_img,
+                    png_path=png,
+                    width=pil_img.width,
+                    height=pil_img.height,
+                    source_kind="bundled",
+                    source_label="本地 icons/jobs",
+                    format_str="PNG",
+                    note=png.name,
+                    match_mode=png_mode,
+                    missing_explicit=png_miss,
+                )
+            except Exception:
+                return None
+        return None
 
     # ------------------------------------------------------------------ Bundled Icon Lookup + Thumbnails
     def _ensure_bundled_index(self) -> None:

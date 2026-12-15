@@ -75,9 +75,12 @@ class TestJobConfigPhase1(unittest.TestCase):
         self.assertEqual(rinfo["name"], "马")
         self.assertIn("JID_軽騎兵", rinfo["users"])
 
-        # Reserved job icon placeholder degrades gracefully
-        resolver = ga.GameAssetResolver(vanilla_root=HERE)
-        self.assertIsNone(resolver.load_job_icon("JID_闘士", icon_name="闘士"))
+        # Missing job icon archive degrades gracefully (isolated empty dir + empty bundled job icons dir)
+        with tempfile.TemporaryDirectory() as empty_td:
+            empty_p = Path(empty_td)
+            with mock.patch.object(ga, "BUNDLED_JOB_ICONS_DIR", empty_p / "no_job_icons"):
+                resolver = ga.GameAssetResolver(vanilla_root=empty_p)
+                self.assertIsNone(resolver.load_job_icon("JID_闘士", icon_name="闘士"))
 
     def test_edits_stats_weapons_skills_cc_refs_msbt_fork_undo_and_restore(self) -> None:
         iss = ic.ItemConfigSession(HERE)
@@ -2909,6 +2912,522 @@ class TestJobConfigPhase1(unittest.TestCase):
             rebuilt = tmp / "rebuilt_hash"
             mp.build_mod(HERE, proj_dir, rebuilt)
             self.assertEqual(jc.JobConfigSession(HERE, rebuilt).support_group_summary("A#2")[4]["物攻"], 71)
+
+    # ------------------------------------------------------------------
+    # Phase 2 wrap-up: Appearance & Resources + Growth.bin 技能習得 linkage
+    # ------------------------------------------------------------------
+    def test_p2_appearance_summary_and_copy_appearance(self) -> None:
+        js = jc.JobConfigSession(HERE)
+
+        valk = js.job_appearance_summary("JID_ヴァルキュリウム")
+        self.assertEqual(valk["icon_name"], "ヴァルキュリウム")
+        self.assertEqual(valk["asset_flag"], "AID_ヴァルキュリウム")
+        self.assertGreater(len(valk["asset_rules"]), 0)
+        self.assertIn("BD_266a", valk["horse_models"])
+        self.assertGreater(len(valk["anim_sets"]), 0)
+        self.assertTrue(any(r["match_via"].startswith("关联技能") for r in valk["costume_rules"]))
+
+        ele = js.job_appearance_summary("JID_戦象兵")
+        self.assertIn("CD_284", ele["horse_models"])
+        self.assertTrue(any(r["match_via"] == "禁止兵種" for r in ele["costume_rules"]))
+
+        char = js.job_appearance_summary("JID_戦車兵")
+        self.assertTrue(any(r["match_via"] == "禁止兵種" and "3部" in r["conds"] for r in char["costume_rules"]))
+
+        fighter = js.job_appearance_summary("JID_闘士")
+        self.assertGreater(len(fighter["asset_rules"]), 0)
+        self.assertEqual(len(fighter["anim_sets"]), 0)
+        self.assertTrue(any("AnimSet.bin" in w for w in fighter["warnings"]))
+
+        # Live override preview does not mutate session
+        preview = js.job_appearance_summary(
+            "JID_闘士",
+            icon_name_override="ヴァルキュリウム",
+            asset_flag_override="AID_ヴァルキュリウム",
+        )
+        self.assertEqual(preview["icon_name"], "ヴァルキュリウム")
+        self.assertEqual(preview["asset_flag"], "AID_ヴァルキュリウム")
+        self.assertEqual(js.find_job_row("JID_闘士").values["アイコン名"], "闘士")
+
+        # copy_from_job(sections=("appearance",)) copies only アイコン名 and アセットフラグ
+        orig_hp = js.find_job_row("JID_闘士").values["HP"]
+        applied = js.copy_from_job("JID_闘士", "JID_ヴァルキュリウム", sections=("appearance",))
+        self.assertEqual(set(applied), {"アイコン名", "アセットフラグ"})
+        self.assertEqual(js.find_job_row("JID_闘士").values["アイコン名"], "ヴァルキュリウム")
+        self.assertEqual(js.find_job_row("JID_闘士").values["アセットフラグ"], "AID_ヴァルキュリウム")
+        self.assertEqual(js.find_job_row("JID_闘士").values["HP"], orig_hp)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "romfs_app"
+            js.export_romfs(out)
+            re = jc.JobConfigSession(HERE, out)
+            self.assertEqual(re.find_job_row("JID_闘士").values["アイコン名"], "ヴァルキュリウム")
+            self.assertEqual(re.find_job_row("JID_闘士").values["アセットフラグ"], "AID_ヴァルキュリウム")
+            self.assertEqual(mt.verify_bin_bytes((out / "romfs" / "GameData" / "Job.bin").read_bytes()), [])
+
+        # Job icon resolver: real Icon_Job.arc.zst (if present) + isolated empty-dir & PNG fallback checks
+        import game_assets as ga
+        with tempfile.TemporaryDirectory() as empty_td:
+            empty_p = Path(empty_td)
+            with mock.patch.object(ga, "BUNDLED_JOB_ICONS_DIR", empty_p / "no_job_icons"):
+                resolver_empty = ga.GameAssetResolver(vanilla_root=empty_p)
+                tex, mode, miss = resolver_empty.resolve_job_icon_detail("JID_ヴァルキュリウム", icon_name="ヴァルキュリウム")
+                self.assertIsNone(tex)
+                self.assertEqual(mode, "unconfigured")
+                self.assertEqual(miss, "ヴァルキュリウム")
+                self.assertIsNone(resolver_empty.load_job_icon("JID_ヴァルキュリウム", icon_name="ヴァルキュリウム"))
+
+            # Round-3 P3-4: Local PNG fallback distinguishes explicit vs explicit_fallback vs auto
+            if ga.HAS_PILLOW and ga._PILImage is not None:
+                png_dir = empty_p / "job_pngs"
+                png_dir.mkdir()
+                ga._PILImage.new("RGBA", (32, 32), (80, 120, 200, 255)).save(png_dir / "闘士.png")
+                with mock.patch.object(ga, "BUNDLED_JOB_ICONS_DIR", png_dir):
+                    r_png = ga.GameAssetResolver(vanilla_root=empty_p)
+                    im_ok = r_png.load_job_icon("JID_闘士", icon_name="闘士")
+                    self.assertIsNotNone(im_ok)
+                    assert im_ok is not None
+                    self.assertEqual(im_ok.match_mode, "explicit")
+                    self.assertEqual(im_ok.missing_explicit, "")
+
+                    im_fb = r_png.load_job_icon("JID_闘士", icon_name="不存在图标")
+                    self.assertIsNotNone(im_fb)
+                    assert im_fb is not None
+                    self.assertEqual(im_fb.match_mode, "explicit_fallback")
+                    self.assertEqual(im_fb.missing_explicit, "不存在图标")
+
+                    im_auto = r_png.load_job_icon("JID_闘士", icon_name="")
+                    self.assertIsNotNone(im_auto)
+                    assert im_auto is not None
+                    self.assertEqual(im_auto.match_mode, "auto")
+
+        if (HERE / ga.ICON_JOB_ARC_REL).is_file():
+            resolver_real = ga.GameAssetResolver(vanilla_root=HERE)
+            self.assertEqual(resolver_real.detect_job_icon_arc(), ga.ICON_JOB_ARC_REL)
+            # Playable male/unrestricted + female-only + dismount fallback
+            img_curse = resolver_real.load_job_icon("JID_呪い師", icon_name="呪い師", sex=0)
+            self.assertIsNotNone(img_curse)
+            assert img_curse is not None and img_curse.pil_image is not None
+            self.assertEqual((img_curse.width, img_curse.height), (32, 32))
+            self.assertEqual(img_curse.match_mode, "explicit")
+            self.assertIn("JID_呪い師男", img_curse.note)
+
+            tex_peg, mode_peg, _ = resolver_real.resolve_job_icon_detail("JID_天翼兵", icon_name="天翼兵", sex=2)
+            self.assertEqual(tex_peg, "JID_天翼兵女")
+            self.assertEqual(mode_peg, "explicit")
+
+            tex_dm, mode_dm, _ = resolver_real.resolve_job_icon_detail("JID_軽騎兵下馬", icon_name="軽騎兵下馬", sex=0)
+            self.assertEqual(tex_dm, "JID_軽騎兵男")
+            self.assertEqual(mode_dm, "auto")
+
+            # Round-3 P3-4: Non-下馬 invalid suffix like JID_剣士XX must report explicit_fallback, not auto!
+            tex_bad, mode_bad, miss_bad = resolver_real.resolve_job_icon_detail("JID_剣士", icon_name="JID_剣士XX", sex=0)
+            self.assertEqual(tex_bad, "JID_剣士男")
+            self.assertEqual(mode_bad, "explicit_fallback")
+            self.assertEqual(miss_bad, "JID_剣士XX")
+
+            # Round-4 P2: Copying dismount class appearance (e.g. JID_軽騎兵下馬 -> JID_剣士) resolves to
+            # JID_軽騎兵男 (stripped explicit 下馬) BEFORE falling back to target JID_剣士男!
+            js_dm = jc.JobConfigSession(HERE)
+            js_dm.copy_from_job("JID_剣士", "JID_軽騎兵下馬", sections=("appearance",))
+            copied_icon = str(js_dm.find_job_row("JID_剣士").values["アイコン名"])
+            self.assertEqual(copied_icon, "軽騎兵下馬")
+            tex_cp, mode_cp, miss_cp = resolver_real.resolve_job_icon_detail("JID_剣士", icon_name=copied_icon, sex=0)
+            self.assertEqual(tex_cp, "JID_軽騎兵男")
+            self.assertEqual(mode_cp, "auto")
+            self.assertEqual(miss_cp, "")
+
+    def test_p2_growth_skill_learning_links(self) -> None:
+        js = jc.JobConfigSession(HERE)
+
+        sword = js.job_skill_learning_links("JID_剣士")
+        self.assertTrue(sword["has_growth_bin"])
+        self.assertIn("剑术", sword["active_type_names"])
+        self.assertIn("步兵", sword["active_type_names"])
+        self.assertEqual(len(sword["generic_all"]), 57)
+        matched_sids = {e["sid"] for e in sword["generic_matched"]}
+        self.assertIn("SID_剣術ＬＶ１", matched_sids)
+        self.assertIn("SID_歩行移動術", matched_sids)
+        self.assertNotIn("SID_黒魔術ＬＶ１", matched_sids)
+        self.assertGreater(len(sword["char_groups"]), 0)
+        self.assertGreater(len(sword["char_entries"]), 0)
+
+        valk = js.job_skill_learning_links("JID_ヴァルキュリウム")
+        self.assertIn("黑魔法", valk["active_type_names"])
+        self.assertIn("白魔法", valk["active_type_names"])
+        self.assertIn("骑兵", valk["active_type_names"])
+        valk_sids = {e["sid"] for e in valk["generic_matched"]}
+        self.assertIn("SID_黒魔術ＬＶ１", valk_sids)
+        self.assertIn("SID_白魔術ＬＶ１", valk_sids)
+        self.assertIn("SID_騎士の感覚", valk_sids)
+
+        # Updating a job's weapon aptitude immediately reflects in matched generic skills
+        f_before = js.job_skill_learning_links("JID_闘士")
+        self.assertNotIn("白魔法", f_before["active_type_names"])
+        js.update_job_fields("JID_闘士", {"白魔": 2})
+        f_after = js.job_skill_learning_links("JID_闘士")
+        self.assertIn("白魔法", f_after["active_type_names"])
+        self.assertIn("SID_白魔術ＬＶ１", {e["sid"] for e in f_after["generic_matched"]})
+
+    def test_p2_appearance_tab_and_growth_learn_gui(self) -> None:
+        def _fail_modal(kind: str):
+            def _inner(*args, **kwargs):
+                raise AssertionError(f"Unexpected modal dialog ({kind}): args={args!r}")
+            return _inner
+
+        opened_skills: list[str] = []
+        with (
+            mock.patch.object(messagebox, "showerror", side_effect=_fail_modal("showerror")),
+            mock.patch.object(messagebox, "showwarning", side_effect=_fail_modal("showwarning")),
+            mock.patch.object(messagebox, "showinfo", side_effect=_fail_modal("showinfo")),
+            mock.patch.object(messagebox, "askyesno", side_effect=_fail_modal("askyesno")),
+            mock.patch.object(messagebox, "askyesnocancel", side_effect=_fail_modal("askyesnocancel")),
+            mock.patch.object(filedialog, "askdirectory", side_effect=_fail_modal("askdirectory")),
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            root.geometry("1280x800")
+            try:
+                ed = JobConfigEditorFrame(
+                    root,
+                    dict(THEMES["light"]),
+                    lambda _s: None,
+                    on_open_skill=lambda sid: opened_skills.append(sid),
+                )
+                ed.pack(fill="both", expand=True)
+                ed.load_session(HERE)
+                root.update_idletasks()
+                assert ed.session is not None
+
+                # Verify 9 tabs with 全部字段与引用 rightmost and 外观与资源 right before it
+                self.assertEqual(len(ed.tabs._tabs), 9)
+                self.assertEqual(ed.tabs._buttons[-1].cget("text"), "全部字段与引用")
+                self.assertEqual(ed.tabs._buttons[-2].cget("text"), "外观与资源")
+
+                # Select JID_ヴァルキュリウム and switch to 外观与资源 tab (lazy load)
+                self.assertTrue(ed.select_job_by_id("JID_ヴァルキュリウム"))
+                self.assertIsNone(ed._appearance_tab_loaded_key)
+                ed.tabs.select(ed._tab_appearance_panel)
+                root.update_idletasks()
+                self.assertIsNotNone(ed._appearance_tab_loaded_key)
+                self.assertGreater(len(ed.app_asset_tree.get_children()), 0)
+                self.assertGreater(len(ed.app_anim_tree.get_children()), 0)
+                self.assertGreater(len(ed.app_costume_tree.get_children()), 0)
+                self.assertIn("BD_266a", ed._app_summary_lbl.cget("text"))
+
+                # Edit アイコン名 via shared StringVar -> marks dirty & draft preview shows [草稿预览]
+                ed._basic_vars["アイコン名"].set("闘士")
+                self.assertTrue(ed.has_unapplied_draft())
+                ed._refresh_appearance_tab_if_active(force=True, use_live_draft=True)
+                self.assertIn("草稿预览", ed._app_summary_lbl.cget("text"))
+
+                # Discard draft via copy guard ("否") -> restores applied value before picker
+                def _pick_fighter(dlg: tk.Toplevel) -> None:
+                    dlg.result = "JID_闘士"
+                    dlg.destroy()
+
+                with (
+                    mock.patch.object(messagebox, "askyesnocancel", return_value=False) as m_guard,
+                    mock.patch.object(ed, "wait_window", side_effect=_pick_fighter),
+                ):
+                    ed._copy_from_other_job(("appearance",))
+                    m_guard.assert_called_once()
+                self.assertEqual(ed.session.find_job_row("JID_ヴァルキュリウム").values["アイコン名"], "闘士")
+                self.assertEqual(ed.session.find_job_row("JID_ヴァルキュリウム").values["アセットフラグ"], "AID_闘士")
+                self.assertEqual(ed._basic_vars["アイコン名"].get(), "闘士")
+                self.assertIn("闘士", ed.icon_slot_lbl.cget("text"))
+
+                # Switch to JID_剣士 and test Tab 4 Growth.bin 技能習得 linkage + jump to skill editor
+                self.assertTrue(ed.select_job_by_id("JID_剣士"))
+                ed.tabs.select(ed._tab_skills)
+                root.update_idletasks()
+                self.assertGreater(len(ed.growth_learn_tree.get_children()), 0)
+
+                # Jumping without selection shows friendly hint
+                with mock.patch.object(messagebox, "showinfo") as m_info:
+                    ed._jump_selected_growth_skill()
+                    m_info.assert_called_once()
+
+                # Selecting first row and jumping invokes on_open_skill with its SID
+                first_gl = ed.growth_learn_tree.get_children()[0]
+                expected_sid = ed.growth_learn_tree.item(first_gl, "values")[0]
+                ed.growth_learn_tree.selection_set(first_gl)
+                ed._jump_selected_growth_skill()
+                self.assertEqual(opened_skills, [expected_sid])
+
+                # Toggle all 5 filter modes cleanly via lazy loader
+                for mode_lbl in (
+                    "仅擅长加成/转职资质 (LID_汎用)",
+                    "关联角色专属 (LID_*)",
+                    "全部相关 (可用通用+角色)",
+                    "全部通用资质 (LID_汎用)",
+                    "当前兵种可用资质 (LID_汎用)",
+                ):
+                    ed._growth_learn_mode.set(mode_lbl)
+                    ed._refresh_growth_learn_if_active(force=False)
+                    self.assertGreater(len(ed.growth_learn_tree.get_children()), 0, msg=mode_lbl)
+            finally:
+                root.destroy()
+
+    # ------------------------------------------------------------------
+    # Phase 2 wrap-up Review regressions (P2-1..P2-5, P3-6, P3-7)
+    # ------------------------------------------------------------------
+    def test_p2_review_companion_invalidation_animset_diagnostics_and_growth_rules(self) -> None:
+        import time
+        import person_config as pc
+
+        iss = ic.ItemConfigSession(HERE)
+        ps = pc.PersonConfigSession(HERE, item_skill_session=iss)
+        js = jc.JobConfigSession(HERE, item_skill_session=iss, person_session=ps)
+
+        # P2-1: PersonConfigSession learnset & costume mutations invalidate JobConfigSession caches immediately
+        gl0 = js.job_skill_learning_links("JID_剣士")
+        ap0 = js.job_appearance_summary("JID_剣士")
+        base_char_cnt = len(gl0["char_entries"])
+        base_cos_cnt = len(ap0["costume_rules"])
+        self.assertGreater(len(gl0["char_groups"]), 0)
+        target_lid = gl0["char_groups"][0]
+
+        ps.add_learnset_entry(target_lid, level=5, prof_type=0, prof_level=0, skill_id="SID_剣術ＬＶ１")
+        ps.add_costume_restriction("PID_カイ", job_id="JID_剣士")
+        gl1 = js.job_skill_learning_links("JID_剣士")
+        ap1 = js.job_appearance_summary("JID_剣士")
+        self.assertEqual(len(gl1["char_entries"]), base_char_cnt + 1)
+        self.assertEqual(len(ap1["costume_rules"]), base_cos_cnt + 1)
+
+        # Removing them also invalidates caches immediately
+        grp = next(g for g in ps.growth_learn_table().groups if g.name == target_lid)
+        ps.remove_learnset_entry(target_lid, len(grp.rows) - 1)
+        ps.remove_costume_restriction(len(ps.costume_table().rows) - 1)
+        self.assertEqual(len(js.job_skill_learning_links("JID_剣士")["char_entries"]), base_char_cnt)
+        self.assertEqual(len(js.job_appearance_summary("JID_剣士")["costume_rules"]), base_cos_cnt)
+
+        # P2-3: アイコン名 must NOT affect AnimSet matching; 天翼兵 must NOT match 聖天翼兵
+        peg = js.job_appearance_summary("JID_天翼兵")
+        self.assertFalse(any("聖天翼兵" in r["name"] for r in peg["anim_sets"]))
+        for r in js.job_appearance_summary("JID_聖天翼兵")["anim_sets"]:
+            self.assertIn("推断", r["match_via"])
+
+        fighter_icon_dancer = js.job_appearance_summary(
+            "JID_闘士", icon_name_override="踊り子", asset_flag_override="AID_NOT_FOUND"
+        )
+        self.assertEqual(len(fighter_icon_dancer["anim_sets"]), 0)
+
+        # P2-4: Modified AID with 0 hits must report warning & separate JID/AID counts
+        self.assertEqual(fighter_icon_dancer["aid_rule_count"], 0)
+        self.assertGreater(fighter_icon_dancer["jid_rule_count"], 0)
+        self.assertTrue(fighter_icon_dancer["aid_modified"])
+        self.assertTrue(any("AID_NOT_FOUND" in w and "待验证" in w for w in fighter_icon_dancer["warnings"]))
+
+        # P2-5: Usable (=0) weapon/aptitude proficiencies included in generic_matched, separated from specialty (>0)
+        sword_gl = js.job_skill_learning_links("JID_剣士")
+        self.assertIn("枪术", sword_gl["usable_type_names"])
+        self.assertNotIn("枪术", sword_gl["specialty_type_names"])
+        self.assertIn("SID_槍術ＬＶ１", {e["sid"] for e in sword_gl["generic_matched"]})
+        self.assertNotIn("SID_槍術ＬＶ１", {e["sid"] for e in sword_gl["generic_specialty"]})
+
+        fighter_gl0 = js.job_skill_learning_links("JID_闘士")
+        self.assertIn("SID_歩行移動術", {e["sid"] for e in fighter_gl0["generic_matched"]})
+        self.assertNotIn("SID_黒魔術ＬＶ１", {e["sid"] for e in fighter_gl0["generic_matched"]})
+        js.update_job_fields("JID_闘士", {"黒魔": 0, "白魔": 0})
+        fighter_gl1 = js.job_skill_learning_links("JID_闘士")
+        self.assertIn("SID_黒魔術ＬＶ１", {e["sid"] for e in fighter_gl1["generic_matched"]})
+        self.assertIn("SID_白魔術ＬＶ１", {e["sid"] for e in fighter_gl1["generic_matched"]})
+
+        # P3-6: level=0 & skill_level=0 entries must NOT say "初始 / 固有"; secret books classified separately
+        unemp_gl = js.job_skill_learning_links("JID_無職")
+        lv0_entries = [e for e in unemp_gl["char_entries"] if e["level"] == 0 and e["skill_level"] == 0]
+        self.assertGreater(len(lv0_entries), 0)
+        self.assertFalse(any("初始 / 固有" in e["req_text"] for e in lv0_entries))
+        self.assertTrue(any("特殊习得 / 条件未确认" in e["req_text"] for e in lv0_entries))
+        secret_entries = [e for e in lv0_entries if e["sid"].startswith("SID_秘伝")]
+        if secret_entries:
+            self.assertTrue(all(e["entry_kind"] == "secret_book" and "秘传技能" in e["req_text"] for e in secret_entries))
+
+        # P3-7: Cached O(1) lookup + lightweight generic-only mode is fast even on JID_無職 (3815 char rows)
+        t0 = time.perf_counter()
+        fast_gl = js.job_skill_learning_links("JID_無職", include_char_entries=False, include_generic_all=False)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(fast_gl["char_entries"], [])
+        self.assertGreater(fast_gl["char_entries_count"], 1000)
+        self.assertLess(dt_ms, 50.0)
+
+        # Round-2 P2-2 & Round-3 P3-5: bonus_v == -1 with cc_v > 0 must NOT enter usable/generic_matched,
+        # yet MUST still appear in generic_specialty even in lightweight mode, and summary keeps sets independent!
+        if js.find_job_row("JID_サンドバアル") is not None:
+            sb_gl = js.job_skill_learning_links("JID_サンドバアル", include_char_entries=False, include_generic_all=False)
+            self.assertNotIn("重装", sb_gl["usable_type_names"])
+            self.assertNotIn("SID_体格", {e["sid"] for e in sb_gl["generic_matched"]})
+            self.assertIn("重装", sb_gl["specialty_type_names"])
+            self.assertIn("SID_体格", {e["sid"] for e in sb_gl["generic_specialty"]})
+            self.assertNotIn("其中", sb_gl["summary"])
+            self.assertIn("擅长或转职要求:", sb_gl["summary"])
+
+        # Round-2 P2-4 & Round-3 P2-1: Putting a JID_* string in アセットフラグ must NOT pollute
+        # EITHER Appearance summary OR find_job_references()!
+        peg_bad_aid = js.job_appearance_summary("JID_天翼兵", asset_flag_override="JID_剣士")
+        self.assertEqual(peg_bad_aid["aid_rule_count"], 0)
+        self.assertNotIn("CD_320#", peg_bad_aid["body_models"])
+        self.assertTrue(any("AID_" in w for w in peg_bad_aid["warnings"]))
+
+        orig_peg_aid = str(js.find_job_row("JID_天翼兵").values.get("アセットフラグ", "") or "")
+        js.update_job_fields("JID_天翼兵", {"アセットフラグ": ""})
+        refs_empty_aid = js.find_job_references("JID_天翼兵")
+        js.update_job_fields("JID_天翼兵", {"アセットフラグ": "JID_剣士"})
+        refs_bad_aid = js.find_job_references("JID_天翼兵")
+        self.assertEqual(len(refs_bad_aid), len(refs_empty_aid))
+        js.update_job_fields("JID_天翼兵", {"アセットフラグ": orig_peg_aid})
+
+        # Round-2 P2-3: Clearing skill help in live ItemConfigSession returns "" (no stale vanilla fallback)
+        srow = iss.find_editable_skill_row("SID_剣術ＬＶ１")
+        self.assertIsNotNone(srow)
+        assert srow is not None
+        help_key = str(srow.values.get("ヘルプ", "") or "")
+        self.assertTrue(bool(js.skill_help("SID_剣術ＬＶ１")))
+        iss.set_skill_msg_text(help_key, "")
+        self.assertEqual(js.skill_help("SID_剣術ＬＶ１"), "")
+        gl_cleared = js.job_skill_learning_links("JID_剣士", include_char_entries=False, include_generic_all=False)
+        sw1 = next(e for e in gl_cleared["generic_matched"] if e["sid"] == "SID_剣術ＬＶ１")
+        self.assertEqual(sw1["skill_help"], "")
+
+    def test_p2_review_gui_skill_edit_and_cross_editor_refresh_preserves_draft(self) -> None:
+        def _fail_modal(kind: str):
+            def _inner(*args, **kwargs):
+                raise AssertionError(f"Unexpected modal dialog ({kind}): args={args!r}")
+            return _inner
+
+        iss = ic.ItemConfigSession(HERE)
+        with (
+            mock.patch.object(messagebox, "showerror", side_effect=_fail_modal("showerror")),
+            mock.patch.object(messagebox, "showwarning", side_effect=_fail_modal("showwarning")),
+            mock.patch.object(messagebox, "showinfo", side_effect=_fail_modal("showinfo")),
+            mock.patch.object(messagebox, "askyesno", side_effect=_fail_modal("askyesno")),
+            mock.patch.object(messagebox, "askyesnocancel", side_effect=_fail_modal("askyesnocancel")),
+            mock.patch.object(filedialog, "askdirectory", side_effect=_fail_modal("askdirectory")),
+        ):
+            root = tk.Tk()
+            root.withdraw()
+            root.geometry("1280x800")
+            try:
+                ed = JobConfigEditorFrame(root, dict(THEMES["light"]), lambda _s: None)
+                ed.pack(fill="both", expand=True)
+                ed.load_session(HERE, item_skill_session=iss)
+                root.update_idletasks()
+                assert ed.session is not None
+
+                # P3-7: Growth tree stays lazy (not loaded while on Basic tab)
+                self.assertTrue(ed.select_job_by_id("JID_ヴァルキュリウム"))
+                self.assertIsNone(ed._growth_tab_loaded_key)
+
+                # P2-2 Scene A: Open Appearance tab (47 costume rules via SID_乗り降り), clear 所持スキル on Skills tab,
+                # return to Appearance tab -> Costume list MUST refresh to 0!
+                ed.tabs.select(ed._tab_appearance_panel)
+                root.update_idletasks()
+                self.assertGreater(len(ed.app_costume_tree.get_children()), 0)
+                self.assertNotIn("资源关联完整", ed._app_warn_lbl.cget("text"))
+
+                ed.tabs.select(ed._tab_skills)
+                root.update_idletasks()
+                self.assertIsNotNone(ed._growth_tab_loaded_key)
+                ed._select_skill_cat("所持スキル")
+                ed._clear_skill_cat()
+
+                ed.tabs.select(ed._tab_appearance_panel)
+                root.update_idletasks()
+                self.assertEqual(len(ed.app_costume_tree.get_children()), 0)
+
+                # P2-4 UI check: modified invalid AID shows warning and never "资源关联完整"
+                ed._basic_vars["アセットフラグ"].set("AID_NOT_FOUND")
+                ed._refresh_appearance_tab_if_active(force=True, use_live_draft=True)
+                self.assertIn("AID_NOT_FOUND", ed._app_warn_lbl.cget("text"))
+                self.assertNotIn("资源关联完整", ed._app_warn_lbl.cget("text"))
+                ed._discard_current_draft()
+
+                # P2-2 Scene B: Rename a skill in shared ItemConfigSession while Job editor has an unapplied HP draft,
+                # then call refresh_all_views() -> Growth list shows new skill name AND HP draft is preserved!
+                self.assertTrue(ed.select_job_by_id("JID_剣士"))
+                ed.tabs.select(ed._tab_skills)
+                root.update_idletasks()
+                ed._stat_vars["HP"].set("91")
+                self.assertTrue(ed.has_unapplied_draft())
+
+                srow = iss.find_editable_skill_row("SID_剣術ＬＶ１")
+                self.assertIsNotNone(srow)
+                assert srow is not None
+                name_key = str(srow.values.get("名前", "") or "")
+                iss.set_skill_msg_text(name_key, "剑术改名测试")
+
+                ed.refresh_all_views()
+                root.update_idletasks()
+                names_shown = [ed.growth_learn_tree.item(iid, "text") for iid in ed.growth_learn_tree.get_children()]
+                self.assertIn("剑术改名测试", names_shown)
+                self.assertEqual(ed._stat_vars["HP"].get(), "91")
+                self.assertTrue(ed.has_unapplied_draft())
+                ed._discard_current_draft()
+
+                # Round-2 P3-6: Theme change while Appearance tab is inactive invalidates cache so return repaints
+                ed.tabs.select(ed._tab_appearance_panel)
+                root.update_idletasks()
+                self.assertIsNotNone(ed._appearance_tab_loaded_key)
+                ed.tabs.select(ed._tab_basic_panel)
+                root.update_idletasks()
+                ed.apply_theme(dict(THEMES["dark"]))
+                self.assertIsNone(ed._appearance_tab_loaded_key)
+                ed.tabs.select(ed._tab_appearance_panel)
+                root.update_idletasks()
+                self.assertIsNotNone(ed._appearance_tab_loaded_key)
+
+                # Round-2 P3-5: Quick sex unlock refreshes header icon & Appearance tab
+                ed.session.update_job_fields("JID_剣士", {"性別": 2})
+                ed._sync_fields_to_widgets(["性別"])
+                if (HERE / ga.ICON_JOB_ARC_REL).is_file():
+                    self.assertIn("JID_剣士女", ed._app_icon_meta_lbl.cget("text"))
+                with mock.patch.object(ed, "_refresh_header_icon", wraps=ed._refresh_header_icon) as m_hdr:
+                    ed._quick_cc_clear("sex")
+                    m_hdr.assert_called()
+                if (HERE / ga.ICON_JOB_ARC_REL).is_file():
+                    self.assertIn("JID_剣士男", ed._app_icon_meta_lbl.cget("text"))
+
+                # Round-2 P2-1 & Round-3 P2-2: Saving to Mod dir syncs _rendered_rev AND refreshes
+                # header origin + raw Mod baseline column; subsequent draft survives cross-editor refresh!
+                with tempfile.TemporaryDirectory() as td:
+                    mod_dir = Path(td) / "romfs"
+                    (mod_dir / "GameData").mkdir(parents=True)
+                    ed.load_session(HERE, mod_dir, item_skill_session=iss)
+                    root.update_idletasks()
+                    self.assertTrue(ed.select_job_by_id("JID_剣士"))
+                    ed.tabs.select(ed._tab_raw)
+                    root.update_idletasks()
+                    ed._stat_vars["HP"].set("34")
+                    with (
+                        mock.patch.object(messagebox, "askyesno", return_value=True),
+                        mock.patch.object(messagebox, "showinfo"),
+                    ):
+                        ed._save_to_mod()
+                    self.assertEqual(ed._rendered_rev, ed.session._session_rev)
+                    self.assertIn("来源: mod_modified", ed.job_sub_lbl.cget("text"))
+                    hp_raw_vals = ed.raw_tree.item("HP", "values")
+                    self.assertEqual(hp_raw_vals[3], "34")  # Mod底稿值 refreshed to 34!
+
+                    # Round-3 P3-3: Cross-editor skill rename refreshes left skill filter without clobbering draft
+                    ed._stat_vars["HP"].set("48")
+                    self.assertTrue(ed.has_unapplied_draft())
+                    ed._filter_skill.set("专属检索词XYZ")
+                    ed._refresh_job_list(keep_jid=ed._cur_jid)
+                    self.assertEqual(len(ed.job_tree.get_children()), 0)
+
+                    ride_row = iss.find_editable_skill_row("SID_乗り降り")
+                    self.assertIsNotNone(ride_row)
+                    assert ride_row is not None
+                    ride_nk = str(ride_row.values.get("名前", "") or "")
+                    iss.set_skill_msg_text(ride_nk, "专属检索词XYZ")
+                    ed.refresh_all_views()
+                    root.update_idletasks()
+                    self.assertGreater(len(ed.job_tree.get_children()), 0)
+                    self.assertEqual(ed._stat_vars["HP"].get(), "48")
+                    self.assertTrue(ed.has_unapplied_draft())
+            finally:
+                root.destroy()
 
 
 if __name__ == "__main__":

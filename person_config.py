@@ -2372,10 +2372,14 @@ class PersonConfigSession(PersonPortraitAssetMixin):
             fdef = fmap.get(k)
             if fdef is not None:
                 coerced_updates[k] = ic.coerce_field_value(fdef.ftype, v)
+        profile_changed = False
         for k, coerced in coerced_updates.items():
             if prf.values.get(k) != coerced:
                 prf.values[k] = coerced
                 self.dirty_bins["profile"] = True
+                profile_changed = True
+        if profile_changed:
+            self._edit_seq += 1
         if roster_texts:
             for lbl, txt in roster_texts.items():
                 if lbl:
@@ -2401,6 +2405,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         )
         ctbl.rows.append(row)
         self.dirty_bins["costume"] = True
+        self._edit_seq += 1
 
     def remove_costume_restriction(self, row_index: int) -> None:
         ctbl = self.costume_table()
@@ -2409,6 +2414,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
             for i, r in enumerate(ctbl.rows):
                 r.idx = i
             self.dirty_bins["costume"] = True
+            self._edit_seq += 1
 
     def add_learnset_entry(
         self,
@@ -2446,6 +2452,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         )
         grp.rows.append(row)
         self.dirty_bins["growth"] = True
+        self._edit_seq += 1
 
     def remove_learnset_entry(self, lid_group: str, row_idx_in_group: int) -> None:
         ltbl = self.growth_learn_table()
@@ -2456,6 +2463,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         for i, r in enumerate(grp.rows):
             r.idx = i
         self.dirty_bins["growth"] = True
+        self._edit_seq += 1
 
     def ensure_growth_list_group(self, glid: str, *, template_glid: str | None = None) -> gb.Group:
         glid = glid.strip()
@@ -2500,6 +2508,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
                 )
             gtbl.groups.append(grp)
         self.dirty_bins["growth"] = True
+        self._edit_seq += 1
         return grp
 
     def clone_growth_list_group(
@@ -2523,6 +2532,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         else:
             grp = self._clone_growth_group(gtbl, tpl, new_glid)
         self.dirty_bins["growth"] = True
+        self._edit_seq += 1
         if assign_to_pid:
             self.update_person_row(assign_to_pid, {"成長リスト": new_glid})
         return grp
@@ -2573,6 +2583,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         if row.values.get(level_col) != norm:
             row.values[level_col] = norm
             self.dirty_bins["growth"] = True
+            self._edit_seq += 1
 
     def remove_growth_list_step(self, glid: str, category: int, level_col: str) -> None:
         grp = self.find_growth_list_group(glid)
@@ -2582,6 +2593,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         if row is not None and row.values.get(level_col, ""):
             row.values[level_col] = ""
             self.dirty_bins["growth"] = True
+            self._edit_seq += 1
 
     def revert_growth_list_group(self, glid: str) -> None:
         gtbl = self.growth_list_table()
@@ -2595,6 +2607,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
                     for j, gg in enumerate(gtbl.groups):
                         gg.idx = j
                     self.dirty_bins["growth"] = True
+                    self._edit_seq += 1
                     return
             raise ValueError(f"未找到可还原的成长表: {glid}")
         cur_grp = self.find_growth_list_group(glid)
@@ -2603,6 +2616,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         else:
             cur_grp.rows = copy.deepcopy(base_grp.rows)
         self.dirty_bins["growth"] = True
+        self._edit_seq += 1
 
     def update_person_default_jobs(
         self,

@@ -796,7 +796,7 @@ class ModViewerApp(tk.Tk):
         if self._skill_editor is not None:
             self._skill_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
         if self._job_editor is not None:
-            self._job_editor.set_romfs_dir(self._romfs_dir)
+            self._job_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
 
     def _pick_vanilla(self) -> None:
         picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
@@ -891,6 +891,7 @@ class ModViewerApp(tk.Tk):
                     on_open_person=self._open_person_in_editor,
                     on_job_changed=self._sync_job_views,
                     romfs_dir=self._romfs_dir,
+                    on_romfs_change=self.set_romfs_dir,
                 )
                 self._job_editor.pack(fill="both", expand=True)
                 self._load_job_editor()
