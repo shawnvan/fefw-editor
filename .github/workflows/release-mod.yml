@@ -123,7 +123,7 @@ jobs:
           $stage = "stage/$name"
           New-Item -ItemType Directory -Force "$stage" | Out-Null
           Copy-Item "dist/FEFW Mod Workbench.exe", README.md -Destination $stage
-          # Development notes are export-ignored in .gitattributes, so take docs/ from git.
+          # Take docs/ via git archive so .gitattributes export-ignore rules apply.
           git archive --format zip -o docs.zip HEAD docs
           Expand-Archive docs.zip -DestinationPath $stage
           New-Item -ItemType Directory -Force out | Out-Null
@@ -231,7 +231,7 @@ jobs:
           stage="stage/$name"
           mkdir -p "$stage" out
           cp dist/fefw-mod-workbench README.md "$stage/"
-          # Development notes are export-ignored in .gitattributes, so take docs/ from git.
+          # Take docs/ via git archive so .gitattributes export-ignore rules apply.
           git archive --format tar HEAD docs | tar -x -C "$stage"
           tar -C stage -czf "out/$name-linux-x86_64.tar.gz" "$name"
 

@@ -1,6 +1,6 @@
 # Project instructions
 
-This branch (`feat/mod-bin-prototype`) holds the Mod Workbench (`mod_viewer.py`)
+This branch (`mod-workbench`) holds the Mod Workbench (`mod_viewer.py`)
 and nothing else. It is independent of `main`, the save editor: do not merge
 `main` into it or it into `main`, and do not bring save-editor code or
 catalogues back.
