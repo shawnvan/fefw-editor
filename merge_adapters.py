@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 import re
 import struct
-from typing import Any
+from typing import Any, Callable
 
 import gamedata_bin as gb
 
@@ -342,6 +342,9 @@ def _merge_positional_rows_three_way(
     inc_rows: list[gb.Row],
     ours_rows: list[gb.Row],
     conflicts: list[dict[str, Any]],
+    *,
+    conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    events: list[dict[str, Any]] | None = None,
 ) -> list[gb.Row]:
     """Positional stage-index 3-way merge for fixed-stage grouped tables like `支援効果`."""
     if len(base_rows) != len(inc_rows) or len(base_rows) != len(ours_rows):
@@ -349,6 +352,7 @@ def _merge_positional_rows_three_way(
             "table": table_name,
             "group": group_name,
             "row": group_name,
+            "resolvable": False,
             "reason": (
                 f"fixed-stage row count mismatch: base={len(base_rows)}, "
                 f"incoming={len(inc_rows)}, ours={len(ours_rows)}"
@@ -360,27 +364,86 @@ def _merge_positional_rows_three_way(
     for ri in range(len(base_rows)):
         br, ir, or_ = base_rows[ri], inc_rows[ri], ours_rows[ri]
         merged = copy.deepcopy(ir)
+        row_label = f"{group_name}[Lv{ri}]"
+        row_id = f"stage:{ri}"
         all_fields = list(dict.fromkeys([*br.values.keys(), *ir.values.keys(), *or_.values.keys()]))
         for fn in all_fields:
             bv = br.values.get(fn)
             iv = ir.values.get(fn)
             ov = or_.values.get(fn)
             bn, in_, on = _norm_json(bv), _norm_json(iv), _norm_json(ov)
-            if on == bn:
+            if in_ == bn and on == bn:
                 continue
-            if in_ == bn or in_ == on:
+            if on == bn:
+                if events is not None:
+                    events.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_label,
+                        "row_id": row_id,
+                        "field": fn,
+                        "base": bv,
+                        "incoming": iv,
+                        "ours": ov,
+                        "result": iv,
+                        "status": "auto_a",
+                    })
+                continue
+            if in_ == bn:
                 merged.values[fn] = copy.deepcopy(ov)
+                if events is not None:
+                    events.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_label,
+                        "row_id": row_id,
+                        "field": fn,
+                        "base": bv,
+                        "incoming": iv,
+                        "ours": ov,
+                        "result": ov,
+                        "status": "auto_b",
+                    })
+            elif in_ == on:
+                merged.values[fn] = copy.deepcopy(ov)
+                if events is not None:
+                    events.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_label,
+                        "row_id": row_id,
+                        "field": fn,
+                        "base": bv,
+                        "incoming": iv,
+                        "ours": ov,
+                        "result": ov,
+                        "status": "auto_same",
+                    })
             else:
-                conflicts.append({
+                cdict = {
                     "table": table_name,
                     "group": group_name,
-                    "row": f"{group_name}[Lv{ri}]",
+                    "row": row_label,
+                    "row_id": row_id,
                     "field": fn,
                     "base": bv,
                     "incoming": iv,
                     "ours": ov,
                     "reason": "both sides modified same field",
-                })
+                    "resolvable": True,
+                }
+                if conflict_resolver is not None:
+                    choice = conflict_resolver(cdict)
+                    if choice == "A":
+                        merged.values[fn] = copy.deepcopy(iv)
+                    elif choice == "B":
+                        merged.values[fn] = copy.deepcopy(ov)
+                    elif choice == "BASE":
+                        merged.values[fn] = copy.deepcopy(bv)
+                    else:
+                        conflicts.append(cdict)
+                else:
+                    conflicts.append(cdict)
         merged.idx = ri
         out_rows.append(merged)
     return out_rows
@@ -396,6 +459,9 @@ def _merge_row_list_three_way(
     *,
     reused_elsewhere_inc: set[int] = frozenset(),
     reused_elsewhere_ours: set[int] = frozenset(),
+    conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    strict_identity: bool = False,
 ) -> list[gb.Row]:
     allowed_shop_ers: set[int] | None = None
     if table_name == "店":
@@ -427,6 +493,7 @@ def _merge_row_list_three_way(
                         "table": table_name,
                         "group": group_name,
                         "row": _format_row_identity(ident),
+                        "resolvable": False,
                         "reason": f"duplicate カテゴリ in 成長リスト ({side_lbl})",
                     })
 
@@ -441,6 +508,58 @@ def _merge_row_list_three_way(
     b2o = {b_i: o_i for b_i, o_i in ours_matches}
     matched_i = {i_i for _, i_i in inc_matches}
     matched_o = {o_i for _, o_i in ours_matches}
+
+    if strict_identity:
+        # Detect ambiguous concurrent edits on anonymous rows or duplicate-key rows
+        base_anon_sigs = [
+            _row_content_sig(r)
+            for r in base_rows
+            if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) is None
+        ]
+        inc_anon_sigs = [
+            _row_content_sig(r)
+            for r in inc_rows
+            if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) is None
+        ]
+        ours_anon_sigs = [
+            _row_content_sig(r)
+            for r in ours_rows
+            if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) is None
+        ]
+        if inc_anon_sigs != base_anon_sigs and ours_anon_sigs != base_anon_sigs:
+            unmatched_base_anon = any(
+                (b_i not in b2i or b_i not in b2o)
+                for b_i, r in enumerate(base_rows)
+                if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers)
+                is None
+            )
+            if unmatched_base_anon:
+                conflicts.append({
+                    "table": table_name,
+                    "group": group_name,
+                    "row": group_name or table_name,
+                    "resolvable": False,
+                    "reason": "ambiguous row identity: anonymous rows modified or removed on both sides",
+                })
+
+        all_idents = set(base_id_counts) | set(inc_id_counts) | set(ours_id_counts)
+        for ident in sorted(all_idents):
+            if base_id_counts.get(ident, 0) <= 1 and inc_id_counts.get(ident, 0) <= 1 and ours_id_counts.get(ident, 0) <= 1:
+                continue
+            b_sub = [_row_content_sig(r) for r in base_rows if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) == ident]
+            i_sub = [_row_content_sig(r) for r in inc_rows if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) == ident]
+            o_sub = [_row_content_sig(r) for r in ours_rows if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) == ident]
+            if (i_sub != b_sub and o_sub != b_sub and i_sub != o_sub) or (
+                base_id_counts.get(ident, 0) <= 1 and (inc_id_counts.get(ident, 0) > 1 or ours_id_counts.get(ident, 0) > 1)
+                and (i_sub != b_sub and o_sub != b_sub)
+            ):
+                conflicts.append({
+                    "table": table_name,
+                    "group": group_name,
+                    "row": _format_row_identity(ident),
+                    "resolvable": False,
+                    "reason": f"ambiguous duplicate row identity ({_format_row_identity(ident)}) modified on both sides",
+                })
 
     # Group unmatched insertions in ours by the base index they precede (or len(base_rows) for tail)
     ours_inserts_before: dict[int, list[gb.Row]] = collections.defaultdict(list)
@@ -476,6 +595,51 @@ def _merge_row_list_three_way(
     }
     inc_sig_counts = collections.Counter(_row_content_sig(r) for r in inc_rows)
     base_sig_counts = collections.Counter(_row_content_sig(r) for r in base_rows)
+    ours_extra_sigs = collections.Counter(_row_content_sig(r) for rows_l in ours_inserts_before.values() for r in rows_l)
+    both_same_unique_ids: set[tuple[str, str]] = set()
+    if events is not None:
+        ours_unmatched_by_ident = {
+            ident: r
+            for rows_l in ours_inserts_before.values()
+            for r in rows_l
+            for ident in (_row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers),)
+            if ident is not None and ours_id_counts.get(ident, 0) == 1
+        }
+        for rows_l in inc_inserts_before.values():
+            for r in rows_l:
+                ident = _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers)
+                if ident is not None and ident in inc_unique_ids and ident in ours_unmatched_by_ident:
+                    if _row_content_sig(r) == _row_content_sig(ours_unmatched_by_ident[ident]):
+                        both_same_unique_ids.add(ident)
+
+    def _emit_row_event(row: gb.Row, status: str, *, base_idx: int | None = None) -> None:
+        if events is None:
+            return
+        ident = _row_identity(row, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers)
+        row_lbl = _format_row_identity(ident) if ident is not None else (row.key or (f"#{base_idx}" if base_idx is not None else "(匿名行)"))
+        row_id = f"{ident[0]}:{ident[1]}" if ident is not None else (f"idx:{base_idx}" if base_idx is not None else f"anon:{_row_content_sig(row)[:12]}")
+        if status.startswith("row_add"):
+            base_v = "（无）"
+            a_v = "新增行" if status in ("row_add_a", "row_add_same") else "（无）"
+            b_v = "新增行" if status in ("row_add_b", "row_add_same") else "（无）"
+            res_v = "保留新增行"
+        else:
+            base_v = "原版行"
+            a_v = "已删除" if status in ("row_del_a", "row_del_same") else "未改动"
+            b_v = "已删除" if status in ("row_del_b", "row_del_same") else "未改动"
+            res_v = "删除行"
+        events.append({
+            "table": table_name,
+            "group": group_name,
+            "row": row_lbl,
+            "row_id": row_id,
+            "field": "",
+            "base": base_v,
+            "incoming": a_v,
+            "ours": b_v,
+            "result": res_v,
+            "status": status,
+        })
 
     def _dedup_and_clone_ours_insert(row: gb.Row) -> gb.Row | None:
         ident = _row_identity(
@@ -490,7 +654,7 @@ def _merge_row_list_three_way(
         if is_unique and ident in inc_unique_ids:
             # Same unique record already added/present in incoming -> skip duplicate or flag conflict
             inc_row = next(
-                (r for r in inc_rows if _row_identity(r, table_name=table_name, group_name=group_name) == ident),
+                (r for r in inc_rows if _row_identity(r, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers) == ident),
                 None,
             )
             if inc_row is not None and _row_content_sig(inc_row) != _row_content_sig(row):
@@ -498,6 +662,7 @@ def _merge_row_list_three_way(
                     "table": table_name,
                     "group": group_name,
                     "row": _format_row_identity(ident),
+                    "resolvable": False,
                     "reason": "both mods added same key with different contents",
                 })
             return None
@@ -508,12 +673,27 @@ def _merge_row_list_three_way(
             return None
         if is_unique and ident is not None:
             inc_unique_ids.add(ident)
+        _emit_row_event(row, "row_add_b")
+        return copy.deepcopy(row)
+
+    def _clone_inc_insert(row: gb.Row) -> gb.Row:
+        if events is not None:
+            ident = _row_identity(row, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers)
+            if ident is not None and ident in both_same_unique_ids:
+                _emit_row_event(row, "row_add_same")
+            else:
+                sig = _row_content_sig(row)
+                if ident is None and ours_extra_sigs[sig] > 0:
+                    ours_extra_sigs[sig] -= 1
+                    _emit_row_event(row, "row_add_same")
+                else:
+                    _emit_row_event(row, "row_add_a")
         return copy.deepcopy(row)
 
     out: list[gb.Row] = []
     for b_i, b_row in enumerate(base_rows):
         for r in inc_inserts_before.get(b_i, ()):
-            out.append(copy.deepcopy(r))
+            out.append(_clone_inc_insert(r))
         for r in ours_inserts_before.get(b_i, ()):
             cloned = _dedup_and_clone_ours_insert(r)
             if cloned is not None:
@@ -522,6 +702,7 @@ def _merge_row_list_three_way(
         i_i = b2i.get(b_i)
         o_i = b2o.get(b_i)
         if i_i is None and o_i is None:
+            _emit_row_event(b_row, "row_del_same", base_idx=b_i)
             continue  # deleted in both
         if i_i is None:
             # Deleted in incoming; keep only if ours modified it (record conflict)
@@ -531,8 +712,11 @@ def _merge_row_list_three_way(
                     "table": table_name,
                     "group": group_name,
                     "row": b_row.key or f"#{b_i}",
+                    "resolvable": False,
                     "reason": "deleted in incoming, modified in ours",
                 })
+            else:
+                _emit_row_event(b_row, "row_del_a", base_idx=b_i)
             continue
         if o_i is None:
             # Deleted in ours; drop unless incoming modified it
@@ -542,35 +726,130 @@ def _merge_row_list_three_way(
                     "table": table_name,
                     "group": group_name,
                     "row": b_row.key or f"#{b_i}",
+                    "resolvable": False,
                     "reason": "modified in incoming, deleted in ours",
                 })
                 out.append(copy.deepcopy(i_row))
+            else:
+                _emit_row_event(b_row, "row_del_b", base_idx=b_i)
             continue
 
         # Present in base, incoming, and ours -> field-level 3-way merge
         i_row = inc_rows[i_i]
         o_row = ours_rows[o_i]
         merged = copy.deepcopy(i_row)
+        b_ident = _row_identity(
+            b_row, table_name=table_name, group_name=group_name, allowed_shop_ers=allowed_shop_ers,
+        )
+        unique_ident = (
+            b_ident
+            if (
+                b_ident is not None
+                and base_id_counts.get(b_ident, 0) == 1
+                and inc_id_counts.get(b_ident, 0) == 1
+                and ours_id_counts.get(b_ident, 0) == 1
+            )
+            else None
+        )
+        row_lbl = _format_row_identity(unique_ident) if unique_ident is not None else (b_row.key or f"#{b_i}")
+        row_id = f"{unique_ident[0]}:{unique_ident[1]}" if unique_ident is not None else f"idx:{b_i}"
         for fname in b_row.values:
-            bv = _norm_json(b_row.values.get(fname))
-            iv = _norm_json(i_row.values.get(fname))
-            ov = _norm_json(o_row.values.get(fname))
-            if ov == bv or ov == iv:
+            raw_bv = b_row.values.get(fname)
+            raw_iv = i_row.values.get(fname)
+            raw_ov = o_row.values.get(fname)
+            bv = _norm_json(raw_bv)
+            iv = _norm_json(raw_iv)
+            ov = _norm_json(raw_ov)
+            if iv == bv and ov == bv:
+                continue
+            if ov == bv:
+                if events is not None:
+                    events.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_lbl,
+                        "row_id": row_id,
+                        "field": fname,
+                        "base": raw_bv,
+                        "incoming": raw_iv,
+                        "ours": raw_ov,
+                        "result": raw_iv,
+                        "status": "auto_a",
+                    })
+                continue
+            if ov == iv:
+                if events is not None:
+                    events.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_lbl,
+                        "row_id": row_id,
+                        "field": fname,
+                        "base": raw_bv,
+                        "incoming": raw_iv,
+                        "ours": raw_ov,
+                        "result": raw_iv,
+                        "status": "auto_same",
+                    })
                 continue
             if iv == bv:
-                merged.values[fname] = copy.deepcopy(o_row.values[fname])
+                merged.values[fname] = copy.deepcopy(raw_ov)
+                if events is not None:
+                    events.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_lbl,
+                        "row_id": row_id,
+                        "field": fname,
+                        "base": raw_bv,
+                        "incoming": raw_iv,
+                        "ours": raw_ov,
+                        "result": raw_ov,
+                        "status": "auto_b",
+                    })
             else:
-                conflicts.append({
-                    "table": table_name,
-                    "group": group_name,
-                    "row": b_row.key or f"#{b_i}",
-                    "field": fname,
-                    "reason": "both mods modified same field differently",
-                })
+                if strict_identity and unique_ident is None:
+                    conflicts.append({
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_lbl,
+                        "row_id": row_id,
+                        "field": fname,
+                        "base": raw_bv,
+                        "incoming": raw_iv,
+                        "ours": raw_ov,
+                        "resolvable": False,
+                        "reason": "ambiguous row identity for field conflict",
+                    })
+                else:
+                    cdict = {
+                        "table": table_name,
+                        "group": group_name,
+                        "row": row_lbl,
+                        "row_id": row_id,
+                        "field": fname,
+                        "base": raw_bv,
+                        "incoming": raw_iv,
+                        "ours": raw_ov,
+                        "resolvable": unique_ident is not None or not strict_identity,
+                        "reason": "both mods modified same field differently",
+                    }
+                    if conflict_resolver is not None and cdict["resolvable"]:
+                        choice = conflict_resolver(cdict)
+                        if choice == "A":
+                            merged.values[fname] = copy.deepcopy(raw_iv)
+                        elif choice == "B":
+                            merged.values[fname] = copy.deepcopy(raw_ov)
+                        elif choice == "BASE":
+                            merged.values[fname] = copy.deepcopy(raw_bv)
+                        else:
+                            conflicts.append(cdict)
+                    else:
+                        conflicts.append(cdict)
         out.append(merged)
 
     for r in inc_inserts_before.get(len(base_rows), ()):
-        out.append(copy.deepcopy(r))
+        out.append(_clone_inc_insert(r))
     for r in ours_inserts_before.get(len(base_rows), ()):
         cloned = _dedup_and_clone_ours_insert(r)
         if cloned is not None:
@@ -603,42 +882,129 @@ def validate_growth_list_categories(bf: gb.BinFile) -> list[dict[str, Any]]:
     return dups
 
 
-def merge_bin_three_way(
-    base_data: bytes | Path | gb.BinFile,
-    incoming_data: bytes | Path | gb.BinFile,
-    ours_data: bytes | Path | gb.BinFile,
-) -> tuple[bytes, dict[str, Any]]:
-    """Three-way merge two modded `.bin` files against vanilla using structural alignment.
+def _table_schema_sig(t: gb.Table) -> tuple[int, list[tuple[str, str]]]:
+    """Return canonical structural signature `(kind, [(unique_name, ftype), ...])` for a table."""
+    return (t.kind, [(f.unique_name, f.ftype) for f in t.fields])
 
-    Handles:
-    - Middle insertions & reordered rows (AssetTable, Recall, Variable)
-    - Anonymous / duplicate-key rows (Costume, Ending, Situation, Reliance sub-tables)
-    - Group additions & per-group 3-way row merges for `kind == 2` tables
-    """
-    base_bf = base_data if isinstance(base_data, gb.BinFile) else gb.read_bin(base_data)
-    inc_bf = incoming_data if isinstance(incoming_data, gb.BinFile) else gb.read_bin(incoming_data)
-    ours_bf = ours_data if isinstance(ours_data, gb.BinFile) else gb.read_bin(ours_data)
 
+def _merge_tables_three_way(
+    base_bf: gb.BinFile,
+    inc_bf: gb.BinFile,
+    ours_bf: gb.BinFile,
+    out_bf: gb.BinFile,
+    conflicts: list[dict[str, Any]],
+    *,
+    skip_tables: frozenset[str] = frozenset(),
+    conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    strict_identity: bool = False,
+    reject_new_tables: bool = False,
+) -> int:
+    """Shared three-way table schema validator and merger for regular `.bin` and `Reliance.bin` sub-tables."""
     base_map = {t.name: t for t in base_bf.tables}
     inc_map = {t.name: t for t in inc_bf.tables}
     ours_map = {t.name: t for t in ours_bf.tables}
-
-    out_bf = copy.deepcopy(inc_bf)
-    conflicts: list[dict[str, Any]] = []
     added_rows = 0
 
+    if strict_identity:
+        for side_lbl, bf_side, tmap in (("原版", base_bf, base_map), ("Mod A", inc_bf, inc_map), ("Mod B", ours_bf, ours_map)):
+            if len(bf_side.tables) != len(tmap):
+                conflicts.append({
+                    "table": "",
+                    "group": "",
+                    "row": "",
+                    "resolvable": False,
+                    "reason": f"{side_lbl} 存在重复的数据表名（表结构不兼容）",
+                })
+        # Check for tables removed from base on either side
+        for bname in base_map:
+            if bname in skip_tables:
+                continue
+            in_i = bname in inc_map
+            in_o = bname in ours_map
+            if not in_i or not in_o:
+                missing_sides = "Mod A 与 Mod B" if (not in_i and not in_o) else ("Mod A" if not in_i else "Mod B")
+                conflicts.append({
+                    "table": bname,
+                    "group": "",
+                    "row": bname,
+                    "resolvable": False,
+                    "reason": f"table {bname} missing from {missing_sides} (incompatible schema)",
+                })
+
     for tbl in out_bf.tables:
+        if tbl.name in skip_tables:
+            continue
         bt = base_map.get(tbl.name)
         ot = ours_map.get(tbl.name)
         it = inc_map[tbl.name]
-        if bt is None or ot is None:
+        if bt is None:
+            if strict_identity and reject_new_tables:
+                conflicts.append({
+                    "table": tbl.name,
+                    "group": "",
+                    "row": tbl.name,
+                    "resolvable": False,
+                    "reason": f"unsupported newly added sub-table {tbl.name} (incompatible schema)",
+                })
+                continue
+            if strict_identity and ot is not None:
+                # Both A and B added the same new table
+                if _table_schema_sig(tbl) != _table_schema_sig(ot) or [_row_content_sig(r) for r in it.rows] != [_row_content_sig(r) for r in ot.rows]:
+                    conflicts.append({
+                        "table": tbl.name,
+                        "group": "",
+                        "row": tbl.name,
+                        "resolvable": False,
+                        "reason": "both mods added same table with different contents",
+                    })
+                elif events is not None:
+                    events.append({
+                        "table": tbl.name,
+                        "group": "",
+                        "row": tbl.name,
+                        "row_id": f"table:{tbl.name}",
+                        "field": "",
+                        "base": "（无）",
+                        "incoming": "新增表",
+                        "ours": "新增表",
+                        "result": "保留新增表",
+                        "status": "auto_same",
+                    })
+            elif events is not None and ot is None:
+                events.append({
+                    "table": tbl.name,
+                    "group": "",
+                    "row": tbl.name,
+                    "row_id": f"table:{tbl.name}",
+                    "field": "",
+                    "base": "（无）",
+                    "incoming": "新增表",
+                    "ours": "（无）",
+                    "result": "保留新增表",
+                    "status": "auto_a",
+                })
+            continue
+        if ot is None:
             continue
         if tbl.kind != ot.kind or [f.unique_name for f in tbl.fields] != [f.unique_name for f in ot.fields]:
             raise ValueError(f"表 {tbl.name} 的字段结构与基线不一致，无法合并")
+        if strict_identity and (_table_schema_sig(tbl) != _table_schema_sig(bt) or _table_schema_sig(ot) != _table_schema_sig(bt)):
+            raise ValueError(f"表 {tbl.name} 的字段结构与原版基线不一致，无法合并")
 
         if tbl.kind == 1:
             before_n = len(it.rows)
-            tbl.rows = _merge_row_list_three_way(tbl.name, "", bt.rows, it.rows, ot.rows, conflicts)
+            tbl.rows = _merge_row_list_three_way(
+                tbl.name,
+                "",
+                bt.rows,
+                it.rows,
+                ot.rows,
+                conflicts,
+                conflict_resolver=conflict_resolver,
+                events=events,
+                strict_identity=strict_identity,
+            )
             added_rows += max(0, len(tbl.rows) - before_n)
         else:
             bg_map = {g.name: g for g in bt.groups}
@@ -669,6 +1035,8 @@ def merge_bin_three_way(
                             g.rows,
                             og.rows,
                             conflicts,
+                            conflict_resolver=conflict_resolver,
+                            events=events,
                         )
                     else:
                         g.rows = _merge_row_list_three_way(
@@ -680,6 +1048,9 @@ def merge_bin_three_way(
                             conflicts,
                             reused_elsewhere_inc=reused_inc,
                             reused_elsewhere_ours=reused_ours,
+                            conflict_resolver=conflict_resolver,
+                            events=events,
+                            strict_identity=strict_identity,
                         )
                     added_rows += max(0, len(g.rows) - before_n)
                 elif bg is not None and og is None:
@@ -688,9 +1059,24 @@ def merge_bin_three_way(
                         conflicts.append({
                             "table": tbl.name,
                             "group": g.name,
+                            "resolvable": False,
                             "reason": "modified in incoming, deleted in ours",
                         })
                         new_groups.append(g)
+                    else:
+                        if events is not None:
+                            events.append({
+                                "table": tbl.name,
+                                "group": g.name,
+                                "row": g.name,
+                                "row_id": f"group:{g.name}",
+                                "field": "",
+                                "base": f"原版分组({len(bg.rows)}行)",
+                                "incoming": "未改动",
+                                "ours": "已删除",
+                                "result": "删除分组",
+                                "status": "auto_b",
+                            })
                     continue
                 elif og is not None and bg is None:
                     # Both mods added the same group name
@@ -698,7 +1084,35 @@ def merge_bin_three_way(
                         conflicts.append({
                             "table": tbl.name,
                             "group": g.name,
+                            "resolvable": False,
                             "reason": "both mods added same group with different contents",
+                        })
+                    elif events is not None:
+                        events.append({
+                            "table": tbl.name,
+                            "group": g.name,
+                            "row": g.name,
+                            "row_id": f"group:{g.name}",
+                            "field": "",
+                            "base": "（无）",
+                            "incoming": f"新增分组({len(g.rows)}行)",
+                            "ours": f"新增分组({len(og.rows)}行)",
+                            "result": f"保留新增分组({len(g.rows)}行)",
+                            "status": "auto_same",
+                        })
+                elif og is None and bg is None:
+                    if events is not None:
+                        events.append({
+                            "table": tbl.name,
+                            "group": g.name,
+                            "row": g.name,
+                            "row_id": f"group:{g.name}",
+                            "field": "",
+                            "base": "（无）",
+                            "incoming": f"新增分组({len(g.rows)}行)",
+                            "ours": "（无）",
+                            "result": f"保留新增分组({len(g.rows)}行)",
+                            "status": "auto_a",
                         })
                 new_groups.append(g)
 
@@ -711,12 +1125,55 @@ def merge_bin_three_way(
                     cloned_g.idx = len(new_groups)
                     new_groups.append(cloned_g)
                     added_rows += len(cloned_g.rows)
+                    if events is not None:
+                        events.append({
+                            "table": tbl.name,
+                            "group": og.name,
+                            "row": og.name,
+                            "row_id": f"group:{og.name}",
+                            "field": "",
+                            "base": "（无）",
+                            "incoming": "（无）",
+                            "ours": f"新增分组({len(og.rows)}行)",
+                            "result": f"保留新增分组({len(og.rows)}行)",
+                            "status": "auto_b",
+                        })
                 elif [_row_content_sig(r) for r in og.rows] != [_row_content_sig(r) for r in bg.rows]:
                     conflicts.append({
                         "table": tbl.name,
                         "group": og.name,
+                        "resolvable": False,
                         "reason": "deleted in incoming, modified in ours",
                     })
+                elif events is not None:
+                    events.append({
+                        "table": tbl.name,
+                        "group": og.name,
+                        "row": og.name,
+                        "row_id": f"group:{og.name}",
+                        "field": "",
+                        "base": f"原版分组({len(bg.rows)}行)",
+                        "incoming": "已删除",
+                        "ours": "未改动",
+                        "result": "删除分组",
+                        "status": "auto_a",
+                    })
+
+            if events is not None:
+                for bg in bt.groups:
+                    if bg.name not in ig_map and bg.name not in og_map:
+                        events.append({
+                            "table": tbl.name,
+                            "group": bg.name,
+                            "row": bg.name,
+                            "row_id": f"group:{bg.name}",
+                            "field": "",
+                            "base": f"原版分组({len(bg.rows)}行)",
+                            "incoming": "已删除",
+                            "ours": "已删除",
+                            "result": "删除分组",
+                            "status": "auto_same",
+                        })
 
             tbl.groups = new_groups
             if tbl.name == "店":
@@ -743,9 +1200,69 @@ def merge_bin_three_way(
     # Also carry over any brand-new tables added only in ours
     inc_table_names = {t.name for t in out_bf.tables}
     for ot in ours_bf.tables:
+        if ot.name in skip_tables:
+            continue
         if ot.name not in inc_table_names and ot.name not in base_map:
+            if strict_identity and reject_new_tables:
+                conflicts.append({
+                    "table": ot.name,
+                    "group": "",
+                    "row": ot.name,
+                    "resolvable": False,
+                    "reason": f"unsupported newly added sub-table {ot.name} (incompatible schema)",
+                })
+                continue
             out_bf.tables.append(copy.deepcopy(ot))
             added_rows += len(ot.rows)
+            if events is not None:
+                events.append({
+                    "table": ot.name,
+                    "group": "",
+                    "row": ot.name,
+                    "row_id": f"table:{ot.name}",
+                    "field": "",
+                    "base": "（无）",
+                    "incoming": "（无）",
+                    "ours": "新增表",
+                    "result": "保留新增表",
+                    "status": "auto_b",
+                })
+
+    return added_rows
+
+
+def merge_bin_three_way(
+    base_data: bytes | Path | gb.BinFile,
+    incoming_data: bytes | Path | gb.BinFile,
+    ours_data: bytes | Path | gb.BinFile,
+    *,
+    conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    strict_identity: bool = False,
+) -> tuple[bytes, dict[str, Any]]:
+    """Three-way merge two modded `.bin` files against vanilla using structural alignment.
+
+    Handles:
+    - Middle insertions & reordered rows (AssetTable, Recall, Variable)
+    - Anonymous / duplicate-key rows (Costume, Ending, Situation, Reliance sub-tables)
+    - Group additions & per-group 3-way row merges for `kind == 2` tables
+    """
+    base_bf = base_data if isinstance(base_data, gb.BinFile) else gb.read_bin(base_data)
+    inc_bf = incoming_data if isinstance(incoming_data, gb.BinFile) else gb.read_bin(incoming_data)
+    ours_bf = ours_data if isinstance(ours_data, gb.BinFile) else gb.read_bin(ours_data)
+
+    out_bf = copy.deepcopy(inc_bf)
+    conflicts: list[dict[str, Any]] = []
+    added_rows = _merge_tables_three_way(
+        base_bf,
+        inc_bf,
+        ours_bf,
+        out_bf,
+        conflicts,
+        conflict_resolver=conflict_resolver,
+        events=events,
+        strict_identity=strict_identity,
+    )
 
     seen_conflict_keys = {
         (c.get("table"), c.get("group"), c.get("row"))
@@ -755,6 +1272,7 @@ def merge_bin_three_way(
         ckey = (d.get("table"), d.get("group"), d.get("row"))
         if ckey not in seen_conflict_keys:
             seen_conflict_keys.add(ckey)
+            d.setdefault("resolvable", False)
             conflicts.append(d)
 
     out_bytes = gb.write_bin(out_bf)
@@ -945,6 +1463,12 @@ def merge_person_and_reliance(
     base_reliance_bytes: bytes | Path | None = None,
     incoming_reliance_bytes: bytes | Path | None = None,
     ours_reliance_bytes: bytes | Path | None = None,
+    *,
+    person_conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    reliance_conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    person_events: list[dict[str, Any]] | None = None,
+    reliance_events: list[dict[str, Any]] | None = None,
+    strict_identity: bool = False,
 ) -> tuple[bytes, bytes | None, dict[str, Any]]:
     """Coordinated 3-way merge for Person.bin and Reliance.bin (`支援一覧` N x N matrix).
 
@@ -957,9 +1481,15 @@ def merge_person_and_reliance(
     ip = gb.read_bin(incoming_person_bytes)
     op = gb.read_bin(ours_person_bytes)
 
-    bp_rows = bp.table("個人").rows
-    ip_rows = ip.table("個人").rows
-    op_rows = op.table("個人").rows
+    bp_tbl = bp.table("個人")
+    ip_tbl = ip.table("個人")
+    op_tbl = op.table("個人")
+    if bp_tbl is None or ip_tbl is None or op_tbl is None:
+        raise ValueError("Person.bin 缺少 '個人' 表，无法合并")
+
+    bp_rows = bp_tbl.rows
+    ip_rows = ip_tbl.rows
+    op_rows = op_tbl.rows
 
     base_pids = {r.key for r in bp_rows if r.key}
     inc_pids = {r.key for r in ip_rows if r.key}
@@ -998,7 +1528,14 @@ def merge_person_and_reliance(
     if hash_errors:
         raise ValueError("; ".join(hash_errors))
 
-    merged_person_bytes, p_info = merge_bin_three_way(bp, ip, op_remapped)
+    merged_person_bytes, p_info = merge_bin_three_way(
+        bp,
+        ip,
+        op_remapped,
+        conflict_resolver=person_conflict_resolver,
+        events=person_events,
+        strict_identity=strict_identity,
+    )
 
     merged_reliance_bytes: bytes | None = None
     reliance_info: dict[str, Any] = {}
@@ -1007,7 +1544,14 @@ def merge_person_and_reliance(
         ir = gb.read_bin(incoming_reliance_bytes)
         or_ = gb.read_bin(ours_reliance_bytes)
 
-        merged_r, r_conflicts, matrix_dim = _merge_reliance_matrix_and_tables(br, ir, or_)
+        merged_r, r_conflicts, matrix_dim = _merge_reliance_matrix_and_tables(
+            br,
+            ir,
+            or_,
+            conflict_resolver=reliance_conflict_resolver,
+            events=reliance_events,
+            strict_identity=strict_identity,
+        )
         merged_reliance_bytes = gb.write_bin(merged_r)
         reliance_info = {
             "matrix_dim": matrix_dim,
@@ -1025,6 +1569,10 @@ def _merge_reliance_matrix_and_tables(
     br: gb.BinFile,
     ir: gb.BinFile,
     or_: gb.BinFile,
+    *,
+    conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    strict_identity: bool = False,
 ) -> tuple[gb.BinFile, list[dict[str, Any]], int]:
     out_r = copy.deepcopy(ir)
     conflicts: list[dict[str, Any]] = []
@@ -1033,13 +1581,55 @@ def _merge_reliance_matrix_and_tables(
     i_sup = ir.table("支援一覧")
     o_sup = or_.table("支援一覧")
     m_sup = out_r.table("支援一覧")
+    if b_sup is None or i_sup is None or o_sup is None or m_sup is None:
+        raise ValueError("Reliance.bin 缺少 '支援一覧' 表，无法合并")
+    if strict_identity and (
+        _table_schema_sig(i_sup) != _table_schema_sig(b_sup)
+        or _table_schema_sig(o_sup) != _table_schema_sig(b_sup)
+    ):
+        raise ValueError("Reliance.bin 的 '支援一覧' 表字段结构与原版基线不一致，无法合并")
 
+    col_name = "相性(縦軸と横軸の並び、数を揃える)"
     b_keys = [r.key for r in b_sup.rows]
     i_keys = [r.key for r in i_sup.rows]
     o_keys = [r.key for r in o_sup.rows]
+
+    if strict_identity:
+        for side_lbl, sup_tbl, keys in (("原版", b_sup, b_keys), ("Mod A", i_sup, i_keys), ("Mod B", o_sup, o_keys)):
+            if any(not k for k in keys) or len(set(keys)) != len(keys):
+                conflicts.append({
+                    "table": "支援一覧",
+                    "group": "",
+                    "row": "支援一覧",
+                    "resolvable": False,
+                    "reason": f"{side_lbl} 的 支援一覧 存在空键或重复 RID",
+                })
+            for r in sup_tbl.rows:
+                vec = r.values.get(col_name)
+                if not isinstance(vec, list) or len(vec) != len(keys):
+                    conflicts.append({
+                        "table": "支援一覧",
+                        "group": "",
+                        "row": r.key or "支援一覧",
+                        "resolvable": False,
+                        "reason": f"{side_lbl} 的 支援一覧 矩阵维度不一致（行 {r.key} 长度 {len(vec) if isinstance(vec, list) else '无效'} != {len(keys)}）",
+                    })
+                    break
+
     b_idx = {k: idx for idx, k in enumerate(b_keys)}
     i_idx = {k: idx for idx, k in enumerate(i_keys)}
     o_idx = {k: idx for idx, k in enumerate(o_keys)}
+
+    if strict_identity:
+        for bk in b_keys:
+            if bk not in i_idx or bk not in o_idx:
+                conflicts.append({
+                    "table": "支援一覧",
+                    "group": "",
+                    "row": bk,
+                    "resolvable": False,
+                    "reason": f"支援一覧 删除了原版条目 {bk}，首版不支持缩减支援矩阵",
+                })
 
     # Preserve incoming RID order, then append ours-only RIDs
     merged_keys = list(i_keys)
@@ -1048,58 +1638,160 @@ def _merge_reliance_matrix_and_tables(
             merged_keys.append(k)
 
     dim = len(merged_keys)
-    col_name = "相性(縦軸と横軸の並び、数を揃える)"
 
     b_rows_by_k = {r.key: r for r in b_sup.rows}
     i_rows_by_k = {r.key: r for r in i_sup.rows}
     o_rows_by_k = {r.key: r for r in o_sup.rows}
 
-    new_sup_rows: list[gb.Row] = []
-    for r_i, rk in enumerate(merged_keys):
-        template = copy.deepcopy(i_rows_by_k.get(rk) or o_rows_by_k[rk])
-        template.idx = r_i
-        vec: list[int] = []
-        for ck in merged_keys:
-            if rk in b_idx and ck in b_idx and rk in i_idx and ck in i_idx and rk in o_idx and ck in o_idx:
-                bv = int(b_rows_by_k[rk].values[col_name][b_idx[ck]])
-                iv = int(i_rows_by_k[rk].values[col_name][i_idx[ck]])
-                ov = int(o_rows_by_k[rk].values[col_name][o_idx[ck]])
-                if ov == bv or ov == iv:
-                    vec.append(iv)
-                elif iv == bv:
-                    vec.append(ov)
-                else:
+    if strict_identity:
+        for rk in merged_keys:
+            if rk not in b_idx and rk in i_idx and rk in o_idx:
+                # Both A and B added the same new RID -> ensure identical compatibility values
+                i_map = {ck: int(i_rows_by_k[rk].values[col_name][i_idx[ck]]) for ck in i_keys if ck in i_idx and len(i_rows_by_k[rk].values.get(col_name, [])) == len(i_keys)}
+                o_map = {ck: int(o_rows_by_k[rk].values[col_name][o_idx[ck]]) for ck in o_keys if ck in o_idx and len(o_rows_by_k[rk].values.get(col_name, [])) == len(o_keys)}
+                if i_map != o_map:
                     conflicts.append({
                         "table": "支援一覧",
-                        "row": f"{rk} <-> {ck}",
-                        "reason": "both mods changed compatibility value",
+                        "group": "",
+                        "row": rk,
+                        "resolvable": False,
+                        "reason": f"A 与 B 均新增了相同的支援矩阵键 {rk} 且相性内容不同",
                     })
-                    vec.append(iv)
-            elif rk in i_idx and ck in i_idx:
-                vec.append(int(i_rows_by_k[rk].values[col_name][i_idx[ck]]))
-            elif rk in o_idx and ck in o_idx:
-                vec.append(int(o_rows_by_k[rk].values[col_name][o_idx[ck]]))
-            else:
-                vec.append(0)
-        template.values[col_name] = vec
-        new_sup_rows.append(template)
 
-    m_sup.rows = new_sup_rows
+    if events is not None:
+        for rk in merged_keys:
+            if rk not in b_idx:
+                if rk in i_idx and rk in o_idx:
+                    st = "auto_same"
+                    a_s, b_s = "新增矩阵行", "新增矩阵行"
+                elif rk in i_idx:
+                    st = "auto_a"
+                    a_s, b_s = "新增矩阵行", "（无）"
+                else:
+                    st = "auto_b"
+                    a_s, b_s = "（无）", "新增矩阵行"
+                events.append({
+                    "table": "支援一覧",
+                    "group": "",
+                    "row": rk,
+                    "row_id": f"matrix_row:{rk}",
+                    "field": "",
+                    "base": "（无）",
+                    "incoming": a_s,
+                    "ours": b_s,
+                    "result": f"扩展矩阵至 {dim}x{dim}",
+                    "status": st,
+                })
 
-    # Merge all remaining tables in Reliance.bin with the extended 3-way row merger
-    b_tmap = {t.name: t for t in br.tables}
-    i_tmap = {t.name: t for t in ir.tables}
-    o_tmap = {t.name: t for t in or_.tables}
-    for tbl in out_r.tables:
-        if tbl.name == "支援一覧":
-            continue
-        bt = b_tmap.get(tbl.name)
-        it = i_tmap.get(tbl.name)
-        ot = o_tmap.get(tbl.name)
-        if bt is None or it is None or ot is None:
-            continue
-        if tbl.kind == 1:
-            tbl.rows = _merge_row_list_three_way(tbl.name, "", bt.rows, it.rows, ot.rows, conflicts)
+    if not any(not c.get("resolvable", True) for c in conflicts):
+        new_sup_rows: list[gb.Row] = []
+        for r_i, rk in enumerate(merged_keys):
+            template = copy.deepcopy(i_rows_by_k.get(rk) or o_rows_by_k[rk])
+            template.idx = r_i
+            vec: list[int] = []
+            for ck in merged_keys:
+                if rk in b_idx and ck in b_idx and rk in i_idx and ck in i_idx and rk in o_idx and ck in o_idx:
+                    bv = int(b_rows_by_k[rk].values[col_name][b_idx[ck]])
+                    iv = int(i_rows_by_k[rk].values[col_name][i_idx[ck]])
+                    ov = int(o_rows_by_k[rk].values[col_name][o_idx[ck]])
+                    if iv == bv and ov == bv:
+                        vec.append(iv)
+                    elif ov == bv:
+                        vec.append(iv)
+                        if events is not None:
+                            events.append({
+                                "table": "支援一覧",
+                                "group": "",
+                                "row": f"{rk} <-> {ck}",
+                                "row_id": f"matrix:{rk}::{ck}",
+                                "field": col_name,
+                                "base": bv,
+                                "incoming": iv,
+                                "ours": ov,
+                                "result": iv,
+                                "status": "auto_a",
+                            })
+                    elif ov == iv:
+                        vec.append(iv)
+                        if events is not None:
+                            events.append({
+                                "table": "支援一覧",
+                                "group": "",
+                                "row": f"{rk} <-> {ck}",
+                                "row_id": f"matrix:{rk}::{ck}",
+                                "field": col_name,
+                                "base": bv,
+                                "incoming": iv,
+                                "ours": ov,
+                                "result": iv,
+                                "status": "auto_same",
+                            })
+                    elif iv == bv:
+                        vec.append(ov)
+                        if events is not None:
+                            events.append({
+                                "table": "支援一覧",
+                                "group": "",
+                                "row": f"{rk} <-> {ck}",
+                                "row_id": f"matrix:{rk}::{ck}",
+                                "field": col_name,
+                                "base": bv,
+                                "incoming": iv,
+                                "ours": ov,
+                                "result": ov,
+                                "status": "auto_b",
+                            })
+                    else:
+                        cdict = {
+                            "table": "支援一覧",
+                            "group": "",
+                            "row": f"{rk} <-> {ck}",
+                            "row_id": f"matrix:{rk}::{ck}",
+                            "field": col_name,
+                            "base": bv,
+                            "incoming": iv,
+                            "ours": ov,
+                            "resolvable": True,
+                            "reason": "both mods changed compatibility value",
+                        }
+                        if conflict_resolver is not None:
+                            choice = conflict_resolver(cdict)
+                            if choice == "A":
+                                vec.append(iv)
+                            elif choice == "B":
+                                vec.append(ov)
+                            elif choice == "BASE":
+                                vec.append(bv)
+                            else:
+                                conflicts.append(cdict)
+                                vec.append(iv)
+                        else:
+                            conflicts.append(cdict)
+                            vec.append(iv)
+                elif rk in i_idx and ck in i_idx:
+                    vec.append(int(i_rows_by_k[rk].values[col_name][i_idx[ck]]))
+                elif rk in o_idx and ck in o_idx:
+                    vec.append(int(o_rows_by_k[rk].values[col_name][o_idx[ck]]))
+                else:
+                    vec.append(0)
+            template.values[col_name] = vec
+            new_sup_rows.append(template)
+
+        m_sup.rows = new_sup_rows
+
+    # Merge and validate all remaining sub-tables in Reliance.bin with the shared 3-way table validator/merger
+    _merge_tables_three_way(
+        br,
+        ir,
+        or_,
+        out_r,
+        conflicts,
+        skip_tables=frozenset({"支援一覧"}),
+        conflict_resolver=conflict_resolver,
+        events=events,
+        strict_identity=strict_identity,
+        reject_new_tables=strict_identity,
+    )
     return out_r, conflicts, dim
 
 

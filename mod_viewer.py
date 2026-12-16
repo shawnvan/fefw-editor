@@ -22,6 +22,7 @@ from job_config_ui import JobConfigEditorFrame
 import map_config as mc
 from map_config_ui import MapConfigEditorFrame
 import mod_global_save as mgs
+from mod_merge_ui import ModMergeFrame
 import mod_project as mp
 from mod_ui_theme import (
     FONT_PRESETS,
@@ -134,6 +135,7 @@ MODE_NAV_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
         "数据浏览与对比",
         (
             ("diff", "Mod 差分对比", "对比 Mod 与基线差异"),
+            ("merge", "Mod 合并", "合并两个同基线 Mod 并处理冲突"),
             ("browse", "全量数据浏览", "浏览全部 GameData/*.bin"),
             ("terrain", "地形与宝箱", "Terrains/*.txt 只读浏览"),
         ),
@@ -294,6 +296,8 @@ class ModViewerApp(tk.Tk):
             self._skill_editor.apply_theme(self.palette)
         if self._job_editor is not None:
             self._job_editor.apply_theme(self.palette)
+        if self._merge_frame is not None:
+            self._merge_frame.apply_theme(self.palette)
         self._sync_nav_state()
 
     def _toggle_sidebar(self) -> None:
@@ -435,6 +439,7 @@ class ModViewerApp(tk.Tk):
         self._skill_editor: SkillConfigEditorFrame | None = None
         self._job_editor: JobConfigEditorFrame | None = None
         self._person_editor: PersonConfigEditorFrame | None = None
+        self._merge_frame: ModMergeFrame | None = None
         self._shared_item_skill_session: ic.ItemConfigSession | None = None
 
         # Pane 1: file list
@@ -571,7 +576,7 @@ class ModViewerApp(tk.Tk):
 
     # ------------------------------------------------------------------ loading
     def _load_initial(self) -> None:
-        if self._mode.get() in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
+        if self._mode.get() in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
             self._on_mode_change()
         else:
             self._reload()
@@ -963,6 +968,13 @@ class ModViewerApp(tk.Tk):
         return True
 
     def _on_close(self) -> None:
+        if self._merge_frame is not None and self._merge_frame.is_exporting():
+            if not messagebox.askyesno(
+                "合并导出进行中",
+                "后台正在导出合并 RomFS，现在退出将尝试在最终交付前中止导出。\n确认退出吗？",
+                parent=self,
+            ):
+                return
         if not self._confirm_discard_unsaved("退出程序"):
             return
         self.destroy()
@@ -1058,6 +1070,13 @@ class ModViewerApp(tk.Tk):
             raise
 
     def set_vanilla_dir(self, path: Path) -> bool:
+        if self._merge_frame is not None and self._merge_frame.is_exporting():
+            messagebox.showwarning(
+                "合并导出进行中",
+                "「Mod 合并」正在后台导出 RomFS，请等待导出完成后再切换原版基线。",
+                parent=self,
+            )
+            return False
         editors = tuple(
             e
             for e, ed in (
@@ -1079,13 +1098,22 @@ class ModViewerApp(tk.Tk):
         self._bin_cache.clear()
         self._diff_cache.clear()
         self._sync_global_action_buttons()
+        if self._merge_frame is not None:
+            self._merge_frame.set_vanilla_dir(self.vanilla_dir)
         if self._mode.get() == "diff":
             self._reload()
-        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
             self._reload()
         return True
 
     def set_mod_dir(self, path: Path) -> bool:
+        if self._merge_frame is not None and self._merge_frame.is_exporting():
+            messagebox.showinfo(
+                "提示",
+                "Mod 合并正在导出，请等待完成后再切换 Mod 目录。",
+                parent=self,
+            )
+            return False
         editors = tuple(
             e
             for e, ed in (
@@ -1107,9 +1135,11 @@ class ModViewerApp(tk.Tk):
         self._bin_cache.clear()
         self._diff_cache.clear()
         self._sync_global_action_buttons()
+        if self._merge_frame is not None:
+            self._merge_frame.set_active_mod_dir(self.mod_dir)
         if self._mode.get() == "diff":
             self._reload()
-        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
             self._mode.set("diff")
             self._reload()
         return True
@@ -1129,6 +1159,8 @@ class ModViewerApp(tk.Tk):
             self._skill_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
         if self._job_editor is not None:
             self._job_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
+        if self._merge_frame is not None:
+            self._merge_frame.set_romfs_dir(self._romfs_dir)
 
     def _pick_vanilla(self) -> None:
         picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
@@ -1163,6 +1195,26 @@ class ModViewerApp(tk.Tk):
             ):
                 if ed is not None:
                     ed.pack_forget()
+            if self._merge_frame is not None:
+                self._merge_frame.on_hidden()
+                self._merge_frame.pack_forget()
+
+        if mode == "merge":
+            _hide_all_editors()
+            if self._merge_frame is None:
+                self._merge_frame = ModMergeFrame(
+                    self._body,
+                    self.palette,
+                    self.status_var.set,
+                    vanilla_dir=self.vanilla_dir,
+                    active_mod_dir=self.mod_dir,
+                    romfs_dir=self._romfs_dir,
+                    get_unsaved_parts=self._unsaved_editor_parts,
+                )
+            self._merge_frame.pack(fill="both", expand=True)
+            self._merge_frame.on_shown()
+            self._sync_nav_state()
+            return
 
         if mode == "map_edit":
             _hide_all_editors()
@@ -1416,6 +1468,12 @@ class ModViewerApp(tk.Tk):
             if not self._confirm_discard_unsaved("重新解析", editors=("person_edit",)):
                 return
             self._load_person_editor()
+            return
+        if mode == "merge":
+            if self._merge_frame is not None:
+                self._merge_frame.refresh_unsaved_notice()
+                if self._merge_frame._mod_a_dir is not None and self._merge_frame._mod_b_dir is not None:
+                    self._merge_frame.start_analysis()
             return
         if mode == "diff" and self.mod_dir and self.mod_dir.is_dir():
             self._loading = True
@@ -1886,7 +1944,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mod", type=Path, default=None, help="Mod 目录（支持 romfs/、g0-data/ 或 GameData/）")
     parser.add_argument(
         "--mode",
-        choices=("diff", "browse", "terrain", "map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"),
+        choices=("diff", "merge", "browse", "terrain", "map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"),
         default=None,
         help="启动时直接进入的视图模式",
     )
