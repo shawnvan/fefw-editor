@@ -17,8 +17,9 @@ Before every release (a pushed `mod-v*` tag):
   released. The suites read local game data that is not in Git.
 - Preserve evidence labels such as 推断 (inferred) on fields whose behaviour has
   not been tested in game; releasing is not acceptance.
-- Keep private saves, screenshots, videos, game binaries and personal mod
-  folders out of Git.
+- Keep local `GOAL.md` / `GOAL_*.md` task specs, private saves, screenshots,
+  videos, game binaries and personal mod folders out of Git (add similar local
+  planning files to `.gitignore` as well).
 
 These are standing user requirements, not a separate permission gate. Follow
 the user's existing authorization to publish their branches.

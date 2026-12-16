@@ -21,3 +21,7 @@ chinese_names_report.csv
 
 # save data
 000/
+
+# local agent goal / task specifications
+GOAL.md
+GOAL_*.md
