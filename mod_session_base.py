@@ -112,7 +112,9 @@ def commit_staged_files_with_backup(staged: list[tuple[Path, bytes]]) -> None:
         return
     tmp_paths: list[tuple[Path, Path]] = []
     backups: list[tuple[Path, Path | None]] = []
-    replaced: list[tuple[Path, Path | None]] = []
+    # Record each replacement attempt BEFORE calling os.replace so even an
+    # interrupt landing right after os.replace completes still rolls back.
+    attempted: list[list[Any]] = []  # [dest, tp, bak, confirmed]
     try:
         for idx, (dest, blob) in enumerate(staged):
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -122,25 +124,72 @@ def commit_staged_files_with_backup(staged: list[tuple[Path, bytes]]) -> None:
         for dest, tp in tmp_paths:
             bak = backup_file(dest)
             backups.append((dest, bak))
+            rec: list[Any] = [dest, tp, bak, False]
+            attempted.append(rec)
             os.replace(tp, dest)
-            replaced.append((dest, bak))
-    except Exception:
+            rec[3] = True
+    except BaseException as commit_exc:
+        rollback_errors: list[str] = []
+        preserved_backups: list[Path] = []
+        restored_backups: set[Path] = set()
+        attempted_dests: set[Path] = {rec[0] for rec in attempted}
+
+        # Snapshot temp-file presence BEFORE cleanup so we can tell whether an
+        # in-flight os.replace(tp, dest) for a brand-new file already consumed tp.
+        tp_existed_before_cleanup: dict[Path, bool] = {}
         for _d, tp in tmp_paths:
-            tp.unlink(missing_ok=True)
-        for dest, bak in reversed(replaced):
             try:
-                if bak is not None and bak.is_file():
+                tp_existed_before_cleanup[tp] = tp.exists()
+            except OSError:
+                tp_existed_before_cleanup[tp] = False
+
+        for _d, tp in tmp_paths:
+            try:
+                tp.unlink(missing_ok=True)
+            except OSError as tmp_exc:
+                rollback_errors.append(f"清理临时文件 {tp} 失败: {tmp_exc}")
+
+        for dest, tp, bak, confirmed in reversed(attempted):
+            if bak is not None:
+                if not bak.is_file():
+                    rollback_errors.append(f"恢复 {dest} 失败: 备份文件缺失 ({bak})")
+                    continue
+                try:
                     shutil.copy2(bak, dest)
-                else:
-                    dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-        for _d, bak in reversed(backups):
-            try:
-                if bak is not None and bak.is_file():
-                    bak.unlink(missing_ok=True)
-            except OSError:
-                pass
+                    restored_backups.add(bak)
+                except BaseException as rb_exc:
+                    preserved_backups.append(bak)
+                    rollback_errors.append(f"恢复 {dest} 失败（已保留原始备份 {bak}）: {rb_exc}")
+            else:
+                # Brand-new target (no pre-existing file): remove only when
+                # replacement was confirmed or tp was already consumed by os.replace.
+                replace_completed = bool(confirmed or not tp_existed_before_cleanup.get(tp, True))
+                if replace_completed:
+                    try:
+                        dest.unlink(missing_ok=True)
+                    except BaseException as rb_exc:
+                        rollback_errors.append(f"清理新增文件 {dest} 失败: {rb_exc}")
+
+        preserved_set = set(preserved_backups)
+        for dest, bak in reversed(backups):
+            if bak is None or bak in preserved_set:
+                continue
+            if bak in restored_backups or dest not in attempted_dests:
+                try:
+                    if bak.is_file():
+                        bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if rollback_errors:
+            backup_note = (
+                f"；已保留备份: {', '.join(str(p) for p in preserved_backups)}"
+                if preserved_backups
+                else ""
+            )
+            raise RuntimeError(
+                f"写入失败 ({commit_exc})，回滚过程中出现错误{backup_note}；详情: {'; '.join(rollback_errors)}"
+            ) from commit_exc
         raise
 
 

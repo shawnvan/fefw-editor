@@ -21,6 +21,7 @@ import job_config as jc
 from job_config_ui import JobConfigEditorFrame
 import map_config as mc
 from map_config_ui import MapConfigEditorFrame
+import mod_global_save as mgs
 import mod_project as mp
 from mod_ui_theme import (
     FONT_PRESETS,
@@ -261,10 +262,12 @@ class ModViewerApp(tk.Tk):
         self._bring_front_after_id: str | None = None
         self._topmost_after_id: str | None = None
         self._poll_after_id: str | None = None
+        self._global_g0_blocked_reason: str = ""
 
         self._setup_style()
         self._build_ui()
         self._sync_nav_state()
+        self._sync_global_action_buttons()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._load_initial()
 
@@ -333,23 +336,40 @@ class ModViewerApp(tk.Tk):
         right_hdr.pack(side="right")
 
         self.van_lbl = ttk.Label(
-            right_hdr, text=f"基线: {_short_path(self.vanilla_dir)}", style="SideMuted.TLabel"
+            right_hdr, text=f"基线: {_short_path(self.vanilla_dir, 26)}", style="SideMuted.TLabel"
         )
         self.van_lbl.pack(side="left")
         ttk.Button(right_hdr, text="切换基线…", style="Small.TButton", command=self._pick_vanilla).pack(
-            side="left", padx=(6, 14)
+            side="left", padx=(6, 10)
         )
 
         self.mod_lbl = ttk.Label(
-            right_hdr, text=f"Mod: {_short_path(self.mod_dir)}", style="SideMuted.TLabel"
+            right_hdr, text=f"Mod: {_short_path(self.mod_dir, 26)}", style="SideMuted.TLabel"
         )
         self.mod_lbl.pack(side="left")
         ttk.Button(right_hdr, text="切换 Mod…", style="Small.TButton", command=self._pick_mod).pack(
-            side="left", padx=(6, 12)
+            side="left", padx=(6, 10)
         )
-        ttk.Button(right_hdr, text="重新解析", style="Accent.TButton", command=self._reload).pack(side="left")
+        self._save_all_btn = ttk.Button(
+            right_hdr, text="保存全部", style="Accent.TButton", command=self._on_save_all
+        )
+        self._save_all_btn.pack(side="left", padx=(0, 6))
+        self._export_all_romfs_btn = ttk.Button(
+            right_hdr, text="统一导出 RomFS…", style="Small.TButton", command=self._on_export_unified_romfs
+        )
+        self._export_all_romfs_btn.pack(side="left", padx=(0, 8))
+        ttk.Button(right_hdr, text="重新解析", style="Small.TButton", command=self._reload).pack(side="left")
 
-        ttk.Separator(self, orient="horizontal").pack(fill="x")
+        self._top_sep = ttk.Separator(self, orient="horizontal")
+        self._top_sep.pack(fill="x")
+
+        self._global_g0_banner = ttk.Frame(self, style="Header.TFrame", padding=(12, 3))
+        self._global_g0_hint_lbl = ttk.Label(
+            self._global_g0_banner,
+            text="提示：当前加载的是 G0 增量 Mod，首版「保存全部」与「统一导出 RomFS」已禁用，请继续使用各编辑页原有保存/导出入口。",
+            style="SideMuted.TLabel",
+        )
+        self._global_g0_hint_lbl.pack(side="left")
 
         # Status bar (packed bottom before workspace so switching views keeps it visible)
         status_bar = ttk.Frame(self, style="Header.TFrame", padding=(12, 5))
@@ -637,6 +657,311 @@ class ModViewerApp(tk.Tk):
             )
         )
 
+    def _build_global_session_bundle(self) -> mgs.GlobalSessionBundle:
+        van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+        return mgs.GlobalSessionBundle(
+            vanilla_root=van_root,
+            mod_data_root=mod_root,
+            romfs_root=self._romfs_dir,
+            item_skill_session=self._shared_item_skill_session,
+            job_session=self._job_editor.session if self._job_editor is not None else None,
+            person_session=self._person_editor.session if self._person_editor is not None else None,
+            map_session=self._map_editor.session if self._map_editor is not None else None,
+        )
+
+    def _sync_global_action_buttons(self) -> None:
+        if not hasattr(self, "_save_all_btn") or not hasattr(self, "_export_all_romfs_btn"):
+            return
+        bundle = self._build_global_session_bundle()
+        is_g0, g0_reason = mgs.detect_g0_unsupported(bundle)
+        self._global_g0_blocked_reason = g0_reason if is_g0 else ""
+        if is_g0:
+            self._save_all_btn.configure(state="disabled")
+            self._export_all_romfs_btn.configure(state="disabled")
+            if not self._global_g0_banner.winfo_manager():
+                self._global_g0_banner.pack(fill="x", after=self._top_sep)
+        else:
+            if self._global_g0_banner.winfo_manager():
+                self._global_g0_banner.pack_forget()
+            self._export_all_romfs_btn.configure(state="normal")
+            self._save_all_btn.configure(state="normal" if self.mod_dir is not None else "disabled")
+
+    def _check_unapplied_drafts(self) -> tuple[list[str], list[str]]:
+        draft_pages: list[str] = []
+        undetectable_pages: list[str] = []
+        editor_specs = (
+            ("道具与商店", self._item_editor),
+            ("特技与加护", self._skill_editor),
+            ("兵种与转职", self._job_editor),
+            ("角色与立绘", self._person_editor),
+            ("地图与关卡", self._map_editor),
+        )
+        for label, ed in editor_specs:
+            if ed is None or getattr(ed, "session", None) is None:
+                continue
+            draft_fn = getattr(ed, "has_unapplied_draft", None)
+            if callable(draft_fn):
+                if draft_fn():
+                    draft_pages.append(label)
+            else:
+                undetectable_pages.append(label)
+        return draft_pages, undetectable_pages
+
+    def _confirm_global_action(
+        self,
+        *,
+        action_title: str,
+        target_path: Path,
+        summary: mgs.GlobalChangeSummary,
+        undetectable_pages: list[str],
+        is_export: bool,
+    ) -> bool:
+        mod_lines = [f"• {name}: {', '.join(items)}" for name, items in summary.modules]
+        lines = [
+            f"即将执行「{action_title}」，涉及以下已应用的修改：",
+            *mod_lines,
+            "",
+        ]
+        if is_export:
+            revert_cnt = len(summary.reverted_paths)
+            extra_parts: list[str] = []
+            if revert_cnt:
+                extra_parts.append(f"其中 {revert_cnt} 个已恢复原版，不会带回旧底稿")
+            if summary.base_mod_copy_count:
+                extra_parts.append(f"另保留当前 Mod 原有文件 {summary.base_mod_copy_count} 个")
+            extra_txt = f"（{'；'.join(extra_parts)}）" if extra_parts else ""
+            lines.append(f"涉及变更文件：{summary.file_count} 个{extra_txt}")
+        else:
+            lines.append(f"待写入文件：{summary.file_count} 个（沿用现有 .bak 备份规则）")
+        lines.append(f"目标路径：{target_path}")
+        if summary.has_person_both_sides:
+            lines.append("提示：角色与地图均修改了 Person.bin，将按共同底稿执行三路合并。")
+        lines.append("")
+        if undetectable_pages:
+            lines.append(
+                f"注意：仅处理已应用到会话的内容；{'、'.join(undetectable_pages)} 页面暂无草稿检测，"
+                "请确认已先点击对应表单的「应用」按钮。"
+            )
+        else:
+            lines.append("注意：仅处理已应用到会话的内容。")
+        return bool(messagebox.askokcancel(action_title, "\n".join(lines), parent=self))
+
+    def _snapshot_editor_selections(self) -> dict[str, Any]:
+        snap: dict[str, Any] = {}
+        if self._item_editor is not None and self._item_editor.session is not None:
+            idx = self._item_editor._cur_item_idx
+            rows = self._item_editor.session.items_table().rows
+            iid = rows[idx].key if (idx is not None and 0 <= idx < len(rows)) else None
+            snap["item"] = {"iid": iid, "subview": self._item_editor._subview.get()}
+        if self._skill_editor is not None and self._skill_editor.session is not None:
+            idx = self._skill_editor._cur_skill_idx
+            tbl = self._skill_editor.session.skill_table()
+            sid = tbl.rows[idx].key if (tbl is not None and idx is not None and 0 <= idx < len(tbl.rows)) else None
+            snap["skill"] = {"sid": sid, "subview": self._skill_editor._subview.get()}
+        if self._job_editor is not None and self._job_editor.session is not None:
+            snap["job"] = {"jid": self._job_editor._cur_jid}
+        if self._person_editor is not None and self._person_editor.session is not None:
+            snap["person"] = {"pid": self._person_editor._cur_pid}
+        if self._map_editor is not None and self._map_editor.session is not None:
+            snap["map"] = self._map_editor.snapshot_selection()
+        return snap
+
+    def _restore_editor_selections(self, snap: dict[str, Any]) -> None:
+        item_snap = snap.get("item")
+        if item_snap and self._item_editor is not None and self._item_editor.session is not None:
+            if item_snap.get("iid"):
+                self._item_editor.select_item_by_id(item_snap["iid"])
+            sub = item_snap.get("subview")
+            if sub and self._item_editor._subview.get() != sub:
+                self._item_editor._subview.set(sub)
+                self._item_editor._on_subview_change()
+        skill_snap = snap.get("skill")
+        if skill_snap and self._skill_editor is not None and self._skill_editor.session is not None:
+            if skill_snap.get("sid"):
+                self._skill_editor.select_skill_by_id(skill_snap["sid"])
+            sub = skill_snap.get("subview")
+            if sub and self._skill_editor._subview.get() != sub:
+                self._skill_editor._subview.set(sub)
+                self._skill_editor._on_subview_change()
+        job_snap = snap.get("job")
+        if job_snap and self._job_editor is not None and self._job_editor.session is not None:
+            if job_snap.get("jid"):
+                self._job_editor.select_job_by_id(job_snap["jid"])
+        person_snap = snap.get("person")
+        if person_snap and self._person_editor is not None and self._person_editor.session is not None:
+            if person_snap.get("pid"):
+                self._person_editor.select_person_by_id(person_snap["pid"])
+        map_snap = snap.get("map")
+        if map_snap and self._map_editor is not None and self._map_editor.session is not None:
+            self._map_editor.restore_selection(map_snap)
+
+    def _on_save_all(self) -> bool:
+        bundle = self._build_global_session_bundle()
+        is_g0, g0_reason = mgs.detect_g0_unsupported(bundle)
+        if is_g0:
+            messagebox.showinfo("暂不支持 G0 模式", g0_reason, parent=self)
+            return False
+        if self.mod_dir is None:
+            messagebox.showinfo("提示", "当前未加载普通 Mod 目录，请改用「统一导出 RomFS…」。", parent=self)
+            return False
+
+        draft_pages, undetectable_pages = self._check_unapplied_drafts()
+        if draft_pages:
+            messagebox.showwarning(
+                "存在未应用草稿",
+                f"检测到以下页面存在未应用的表单草稿：{'、'.join(draft_pages)}\n\n"
+                "已停止保存并保留当前输入，请先在对应页面应用或放弃草稿后再试。",
+                parent=self,
+            )
+            return False
+
+        try:
+            summary = mgs.preview_global_changes(bundle)
+        except Exception as exc:
+            messagebox.showerror("保存全部失败", str(exc), parent=self)
+            return False
+        if not summary.has_changes:
+            messagebox.showinfo(
+                "无改动",
+                "当前没有已应用的未保存改动。\n（若刚在表单中修改了内容，请先点击对应页面的「应用」按钮。）",
+                parent=self,
+            )
+            return False
+
+        target_root = mp.resolve_mod_data_root(self.mod_dir)
+        if not self._confirm_global_action(
+            action_title="保存全部",
+            target_path=target_root,
+            summary=summary,
+            undetectable_pages=undetectable_pages,
+            is_export=False,
+        ):
+            return False
+
+        sel_snap = self._snapshot_editor_selections()
+        try:
+            res = mgs.save_all_to_mod_dir(bundle, target_data_root=target_root)
+        except Exception as exc:
+            messagebox.showerror("保存全部失败", str(exc), parent=self)
+            return False
+
+        # Reload all loaded sessions from saved disk state & restore current selections
+        try:
+            staged = self._stage_editor_sessions(self.vanilla_dir, self.mod_dir)
+            self._commit_editor_sessions(staged)
+            self._restore_editor_selections(sel_snap)
+        except Exception:
+            # Sessions are already synced in-place; refresh all visible editor views as fallback
+            self._sync_item_skill_views()
+            self._sync_job_views()
+            if self._map_editor is not None:
+                self._map_editor._update_dirty_lbl()
+
+        self._bin_cache.clear()
+        self._diff_cache.clear()
+        self._sync_global_action_buttons()
+        if self._mode.get() == "diff":
+            self._reload()
+
+        n_files = len(res.get("rel_paths", []))
+        self.status_var.set(f"保存全部完成：已写入 {n_files} 个文件至 {target_root}")
+        msg_lines = [
+            f"已成功保存 {n_files} 个文件到：",
+            str(target_root),
+        ]
+        if res.get("merged_person"):
+            msg_lines.append("（已完成角色与地图对 Person.bin 的三路合并并同步双方会话）")
+        warns = res.get("warnings") or []
+        if warns:
+            msg_lines.append("\n注意事项：")
+            msg_lines.extend(f"• {w}" for w in warns[:6])
+        messagebox.showinfo("保存全部完成", "\n".join(msg_lines), parent=self)
+        return True
+
+    def _on_export_unified_romfs(self, target_dir: Path | None = None) -> bool:
+        bundle = self._build_global_session_bundle()
+        is_g0, g0_reason = mgs.detect_g0_unsupported(bundle)
+        if is_g0:
+            messagebox.showinfo("暂不支持 G0 模式", g0_reason, parent=self)
+            return False
+
+        draft_pages, undetectable_pages = self._check_unapplied_drafts()
+        if draft_pages:
+            messagebox.showwarning(
+                "存在未应用草稿",
+                f"检测到以下页面存在未应用的表单草稿：{'、'.join(draft_pages)}\n\n"
+                "已停止导出并保留当前输入，请先在对应页面应用或放弃草稿后再试。",
+                parent=self,
+            )
+            return False
+
+        try:
+            summary = mgs.preview_global_changes(bundle)
+        except Exception as exc:
+            messagebox.showerror("统一导出失败", str(exc), parent=self)
+            return False
+        if not summary.has_changes:
+            messagebox.showinfo(
+                "无改动",
+                "当前没有已应用的未保存改动。\n（若刚在表单中修改了内容，请先点击对应页面的「应用」按钮。）",
+                parent=self,
+            )
+            return False
+
+        if target_dir is None:
+            picked = filedialog.askdirectory(
+                title="选择空的统一导出目录（将在其下生成一层 romfs/）",
+                initialdir=str(HERE),
+                parent=self,
+            )
+            if not picked:
+                return False
+            selected_dir = Path(picked)
+        else:
+            selected_dir = Path(target_dir)
+
+        try:
+            _raw_dir, out_romfs, _deliver_in_place = mgs.validate_export_target_dir(bundle, selected_dir)
+        except Exception as exc:
+            messagebox.showerror("导出目录无效", str(exc), parent=self)
+            return False
+
+        if not self._confirm_global_action(
+            action_title="统一导出 RomFS",
+            target_path=out_romfs,
+            summary=summary,
+            undetectable_pages=undetectable_pages,
+            is_export=True,
+        ):
+            return False
+
+        try:
+            res = mgs.export_unified_romfs(bundle, selected_dir)
+        except Exception as exc:
+            messagebox.showerror("统一导出失败", str(exc), parent=self)
+            return False
+
+        n_written = len(res.get("rel_paths", []))
+        n_copied = int(res.get("copied_base_files", 0))
+        n_reverted = len(res.get("reverted_paths", []))
+        self.status_var.set(f"统一导出完成：{res['target']}（变更 {n_written} 个，保留底稿 {n_copied} 个）")
+        msg_lines = [
+            f"已成功导出到：{res['target']}",
+            f"写入变更文件：{n_written} 个",
+        ]
+        if n_reverted:
+            msg_lines.append(f"恢复原版移除：{n_reverted} 个")
+        if n_copied:
+            msg_lines.append(f"保留当前 Mod 底稿文件：{n_copied} 个")
+        msg_lines.append("（原会话、源 Mod 与未保存标记均保持不变）")
+        warns = res.get("warnings") or []
+        if warns:
+            msg_lines.append("\n注意事项：")
+            msg_lines.extend(f"• {w}" for w in warns[:6])
+        messagebox.showinfo("统一导出完成", "\n".join(msg_lines), parent=self)
+        return True
+
     def _on_close(self) -> None:
         if not self._confirm_discard_unsaved("退出程序"):
             return
@@ -750,9 +1075,12 @@ class ModViewerApp(tk.Tk):
         staged = self._stage_editor_sessions(new_van_gd, self.mod_dir)
         self._commit_editor_sessions(staged)
         self.vanilla_dir = new_van_gd
-        self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir)}")
+        self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir, 26)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
+        self._sync_global_action_buttons()
+        if self._mode.get() == "diff":
+            self._reload()
         if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
             self._reload()
         return True
@@ -775,9 +1103,12 @@ class ModViewerApp(tk.Tk):
         staged = self._stage_editor_sessions(self.vanilla_dir, new_mod_dir)
         self._commit_editor_sessions(staged)
         self.mod_dir = new_mod_dir
-        self.mod_lbl.configure(text=f"Mod: {_short_path(self.mod_dir)}")
+        self.mod_lbl.configure(text=f"Mod: {_short_path(self.mod_dir, 26)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
+        self._sync_global_action_buttons()
+        if self._mode.get() == "diff":
+            self._reload()
         if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"):
             self._mode.set("diff")
             self._reload()

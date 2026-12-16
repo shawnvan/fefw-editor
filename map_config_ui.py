@@ -111,6 +111,55 @@ class MapConfigEditorFrame(BaseModEditorFrame):
     ) -> None:
         self.set_session(mc.MapConfigSession(vanilla_root, mod_root, job_session=job_session))
 
+    def snapshot_selection(self) -> dict[str, Any]:
+        return {
+            "stage_id": self._cur_stage.stage_id if self._cur_stage is not None else None,
+            "unit_key": (self._cur_unit[0], self._cur_unit[1]) if self._cur_unit is not None else None,
+            "chest_key": (
+                bool(self._cur_chest.get("editable")),
+                self._cur_chest.get("under_index"),
+                self._cur_chest.get("x"),
+                self._cur_chest.get("z"),
+            )
+            if self._cur_chest is not None
+            else None,
+            "list_subview": self._list_subview.get(),
+        }
+
+    def restore_selection(self, snap: dict[str, Any] | None) -> None:
+        if not snap or not self.session:
+            return
+        stage_id = snap.get("stage_id")
+        if stage_id and self.stage_tree.exists(stage_id):
+            self.stage_tree.selection_set(stage_id)
+            self.stage_tree.see(stage_id)
+            self._on_stage_select()
+            unit_key = snap.get("unit_key")
+            if unit_key is not None:
+                uid = f"U:{unit_key[0]}:{unit_key[1]}"
+                if uid in self._unit_rows and self.unit_tree.exists(uid):
+                    self.unit_tree.selection_set(uid)
+                    self.unit_tree.see(uid)
+                    self._on_unit_select()
+            chest_key = snap.get("chest_key")
+            if chest_key is not None:
+                is_edit, u_idx, cx, cz = chest_key
+                for cid, row in self._chest_rows.items():
+                    if is_edit and row.get("editable") and row.get("under_index") == u_idx:
+                        self.chest_tree.selection_set(cid)
+                        self.chest_tree.see(cid)
+                        self._on_chest_select()
+                        break
+                    if (not is_edit) and (not row.get("editable")) and row.get("x") == cx and row.get("z") == cz:
+                        self.chest_tree.selection_set(cid)
+                        self.chest_tree.see(cid)
+                        self._on_chest_select()
+                        break
+        subview = snap.get("list_subview")
+        if subview in ("units", "chests") and self._list_subview.get() != subview:
+            self._list_subview.set(subview)
+            self._on_list_subview_change()
+
     def refresh_job_references(self, *, refresh_catalog: bool = True) -> None:
         if self.session is None:
             return
@@ -768,10 +817,10 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         try:
             rel_lv = int(self.st_rel_lv.get())
             abs_lv = int(self.st_abs_lv.get())
-        except ValueError:
-            messagebox.showerror("输入错误", "关卡等级必须为整数。")
+            self.session.set_stage_levels(self._cur_stage, rel_lv, abs_lv)
+        except ValueError as exc:
+            messagebox.showerror("输入错误", f"关卡等级输入无效：{exc}")
             return
-        self.session.set_stage_levels(self._cur_stage, rel_lv, abs_lv)
         self._update_dirty_lbl()
         self._set_status(f"已更新 {self._cur_stage.stage_id} 关卡等级")
 
@@ -780,16 +829,32 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             return
         _, _, row = self._cur_unit
         try:
-            row.values["レベル"] = max(0, min(99, int(self.u_vars["lv"].get())))
-            row.values["軍"] = int(self.u_vars["army"].get())
-            row.values["ノーマル"] = int(self.u_vars["diff"].get())
-            row.values["配置X"] = int(self.u_vars["x"].get())
-            row.values["配置Z"] = int(self.u_vars["z"].get())
-            row.values["出現X"] = int(self.u_vars["ax"].get())
-            row.values["出現Z"] = int(self.u_vars["az"].get())
-        except ValueError:
-            messagebox.showerror("输入错误", "等级、阵营与坐标必须为整数。")
+            lv = int(self.u_vars["lv"].get())
+            army = int(self.u_vars["army"].get())
+            diff = int(self.u_vars["diff"].get())
+            x = int(self.u_vars["x"].get())
+            z = int(self.u_vars["z"].get())
+            ax = int(self.u_vars["ax"].get())
+            az = int(self.u_vars["az"].get())
+            if not (0 <= lv <= 99):
+                raise ValueError(f"等级 (レベル) 需在 0..99 范围内：{lv}")
+            if not (0 <= army <= 255):
+                raise ValueError(f"阵营 (軍, u8) 需在 0..255 范围内：{army}")
+            if not (0 <= diff <= 65535):
+                raise ValueError(f"难度掩码 (ノーマル, b16) 需在 0..65535 范围内：{diff}")
+            for lbl_c, cv in (("配置X", x), ("配置Z", z), ("出現X", ax), ("出現Z", az)):
+                if not (-128 <= cv <= 127):
+                    raise ValueError(f"坐标 ({lbl_c}, s8) 需在 -128..127 范围内：{cv}")
+        except ValueError as exc:
+            messagebox.showerror("输入错误", f"单位配置输入无效：{exc}")
             return
+        row.values["レベル"] = lv
+        row.values["軍"] = army
+        row.values["ノーマル"] = diff
+        row.values["配置X"] = x
+        row.values["配置Z"] = z
+        row.values["出現X"] = ax
+        row.values["出現Z"] = az
         row.values["軍団兵"] = self.u_vars["legion"].get().strip()
         row.values["乗り物"] = self.u_vars["ride"].get().strip()
         for (ik, dk), (ivar, lbl, dvar) in zip(mc.ITEM_SLOTS, self.item_vars):
@@ -807,14 +872,26 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             return
         prow = self._cur_person
         try:
-            prow.values["相対成長"] = int(self.p_rel_g.get())
-            prow.values["固定成長"] = int(self.p_fix_g.get())
+            rel_g = int(self.p_rel_g.get())
+            fix_g = int(self.p_fix_g.get())
+            if not (-128 <= rel_g <= 127):
+                raise ValueError(f"相对成长 (相対成長, s8) 需在 -128..127 范围内：{rel_g}")
+            if not (0 <= fix_g <= 255):
+                raise ValueError(f"固定成长 (固定成長, u8) 需在 0..255 范围内：{fix_g}")
+            parsed_stats: dict[str, int] = {}
             for sk, _ in mc.STAT_FIELDS:
                 for suf, _ in mc.DIFF_GROUPS:
-                    prow.values[sk + suf] = int(self.p_stat_vars[(sk, suf)].get())
-        except ValueError:
-            messagebox.showerror("输入错误", "属性和成长数值必须为整数。")
+                    val = int(self.p_stat_vars[(sk, suf)].get())
+                    if not (-32768 <= val <= 32767):
+                        raise ValueError(f"属性 ({sk + suf}, s16) 需在 -32768..32767 范围内：{val}")
+                    parsed_stats[sk + suf] = val
+        except ValueError as exc:
+            messagebox.showerror("输入错误", f"角色模板数值输入无效：{exc}")
             return
+        prow.values["相対成長"] = rel_g
+        prow.values["固定成長"] = fix_g
+        for k, v in parsed_stats.items():
+            prow.values[k] = v
         prow.values["兵種"] = self.p_job_var.get().strip()
         prow.values["落下アイテム"] = [x.strip() for x in self.p_drops_var.get().split(",") if x.strip()]
         prow.values["強制スキル"] = [x.strip() for x in self.p_skills_var.get().split(",") if x.strip()]

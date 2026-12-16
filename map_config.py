@@ -357,6 +357,7 @@ class MapConfigSession:
         self._dirty_bins: set[str] = set()
 
         self._van_terrains: dict[str, dict[str, Any]] = {}
+        self._base_terrains: dict[str, dict[str, Any]] = {}
         self._cur_terrains: dict[str, dict[str, Any]] = {}
         self._dirty_terrains: set[str] = set()
 
@@ -381,8 +382,6 @@ class MapConfigSession:
                 bbf = gb.read_bin(mod_p)
                 self._base_bins[rel] = bbf
                 self._cur_bins[rel] = copy.deepcopy(bbf)
-                if gb.diff_bins(vbf, bbf)["tables"]:
-                    self._dirty_bins.add(rel)
             else:
                 self._base_bins[rel] = copy.deepcopy(vbf)
                 self._cur_bins[rel] = copy.deepcopy(vbf)
@@ -399,10 +398,10 @@ class MapConfigSession:
             mod_p = (self.mod_romfs / "GameData" / "Terrains" / fname) if self.mod_romfs else None
             if mod_p and mod_p.is_file():
                 mobj = json.loads(mod_p.read_text(encoding="utf-8"))
+                self._base_terrains[fname] = copy.deepcopy(mobj)
                 self._cur_terrains[fname] = mobj
-                if mobj != vobj:
-                    self._dirty_terrains.add(fname)
             else:
+                self._base_terrains[fname] = copy.deepcopy(vobj)
                 self._cur_terrains[fname] = copy.deepcopy(vobj)
         return self._cur_terrains[fname]
 
@@ -410,11 +409,48 @@ class MapConfigSession:
         self._dirty_bins.add(rel)
         self._edit_seq += 1
 
+    def _sync_bin_dirty(self, rel: str) -> None:
+        cur = self._cur_bins.get(rel)
+        base = self._base_bins.get(rel)
+        if cur is not None and base is not None and not gb.diff_bins(base, cur).get("tables"):
+            self._dirty_bins.discard(rel)
+        else:
+            self._dirty_bins.add(rel)
+        self._edit_seq += 1
+
     def mark_terrain_dirty(self, terrain_name: str) -> None:
-        self._dirty_terrains.add(f"{terrain_name}.txt")
+        fname = f"{terrain_name}.txt"
+        cur = self._cur_terrains.get(fname)
+        base = self._base_terrains.get(fname)
+        if cur is not None and base is not None and cur == base:
+            self._dirty_terrains.discard(fname)
+        else:
+            self._dirty_terrains.add(fname)
+        self._edit_seq += 1
+
+    def reconcile_dirty_flags(self) -> None:
+        """Drop dirty markers whose current data matches the loaded Mod/vanilla baseline."""
+        for rel in list(self._dirty_bins):
+            cur = self._cur_bins.get(rel)
+            base = self._base_bins.get(rel)
+            if cur is not None and base is not None and not gb.diff_bins(base, cur).get("tables"):
+                self._dirty_bins.discard(rel)
+        for fname in list(self._dirty_terrains):
+            cur = self._cur_terrains.get(fname)
+            base = self._base_terrains.get(fname)
+            if cur is not None and base is not None and cur == base:
+                self._dirty_terrains.discard(fname)
 
     def dirty_summary(self) -> tuple[int, int]:
         return len(self._dirty_bins), len(self._dirty_terrains)
+
+    def has_unsaved_changes(self) -> bool:
+        return bool(self._dirty_bins or self._dirty_terrains)
+
+    def unsaved_summary(self) -> list[str]:
+        items = sorted(self._dirty_bins)
+        items.extend(f"Terrains/{fname}" for fname in sorted(self._dirty_terrains))
+        return items
 
     # ------------------------------------------------------------------ stages
     def stages(self) -> list[StageInfo]:
@@ -454,14 +490,20 @@ class MapConfigSession:
         return next((r for r in tbl.rows if r.key == stage_id), None)
 
     def set_stage_levels(self, stage: StageInfo, rel_level: int, abs_level: int) -> None:
+        rel_v = int(rel_level)
+        abs_v = int(abs_level)
+        if not (-128 <= rel_v <= 127):
+            raise ValueError(f"关卡 {stage.stage_id} 的相对等级 (相対#2, s8) 超出范围 [-128, 127]：{rel_v}")
+        if not (0 <= abs_v <= 255):
+            raise ValueError(f"关卡 {stage.stage_id} 的绝对等级 (絶対, u8) 超出范围 [0, 255]：{abs_v}")
         row = self.battlefield_row(stage.stage_id)
         if row is None:
             return
-        row.values["相対#2"] = int(rel_level)
-        row.values["絶対"] = int(abs_level)
-        stage.rel_level = int(rel_level)
-        stage.abs_level = int(abs_level)
-        self.mark_bin_dirty("BattleField.bin")
+        row.values["相対#2"] = rel_v
+        row.values["絶対"] = abs_v
+        stage.rel_level = rel_v
+        stage.abs_level = abs_v
+        self._sync_bin_dirty("BattleField.bin")
 
     # ------------------------------------------------------------------ Dispos & Person
     def dispos_groups(self, stage: StageInfo) -> list[gb.Group]:
@@ -721,7 +763,12 @@ class MapConfigSession:
             gd_patches = list(existing.get("gamedata_patches", []))
             terr_patches = list(existing.get("terrain_patches", []))
 
-            candidate_rels = sorted(set(self._dirty_bins) | set(snap.keys()))
+            loaded_mod_bins = {
+                rel
+                for rel in self._cur_bins
+                if gb.diff_bins(self._van_bins[rel], self._cur_bins[rel]).get("tables")
+            }
+            candidate_rels = sorted(set(self._dirty_bins) | set(snap.keys()) | loaded_mod_bins)
             for rel in candidate_rels:
                 plan = msb.plan_three_way_bin_patch(
                     project_dir,
@@ -744,7 +791,12 @@ class MapConfigSession:
                         planned_unlinks.append(plan["dest"])
                     gd_patches = [p for p in gd_patches if p != rel]
 
-            for fname in sorted(self._dirty_terrains):
+            loaded_mod_terrains = {
+                fname
+                for fname, cur in self._cur_terrains.items()
+                if cur != self._van_terrains.get(fname)
+            }
+            for fname in sorted(set(self._dirty_terrains) | loaded_mod_terrains):
                 cur = self._cur_terrains[fname]
                 if cur == self._van_terrains.get(fname):
                     continue
@@ -789,7 +841,12 @@ class MapConfigSession:
                 shutil.copy2(src, dest)
                 counts["copied_mod_files"] += 1
 
-        for rel in sorted(self._dirty_bins):
+        loaded_mod_bins = {
+            rel
+            for rel in self._cur_bins
+            if gb.diff_bins(self._van_bins[rel], self._cur_bins[rel]).get("tables")
+        }
+        for rel in sorted(set(self._dirty_bins) | loaded_mod_bins):
             vbf = self._van_bins[rel]
             cbf = self._cur_bins[rel]
             if not gb.diff_bins(vbf, cbf).get("tables"):
@@ -799,7 +856,12 @@ class MapConfigSession:
             dest.write_bytes(gb.write_bin(cbf))
             counts["gamedata"] += 1
 
-        for fname in sorted(self._dirty_terrains):
+        loaded_mod_terrains = {
+            fname
+            for fname, cur in self._cur_terrains.items()
+            if cur != self._van_terrains.get(fname)
+        }
+        for fname in sorted(set(self._dirty_terrains) | loaded_mod_terrains):
             cur = self._cur_terrains[fname]
             if cur == self._van_terrains.get(fname):
                 continue
