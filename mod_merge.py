@@ -21,7 +21,9 @@ import job_config as jc
 import map_config as mc
 import merge_adapters as ma
 import mod_global_save as mgs
+import mod_merge_face as mmf
 import mod_merge_msbt as mmm
+import mod_merge_terrain as mmt
 import mod_project as mp
 import mod_session_base as msb
 import mod_tool as mt
@@ -106,6 +108,21 @@ _STATUS_LABELS: dict[str, str] = {
     "msbt_del_a": "删除标签(A)",
     "msbt_del_b": "删除标签(B)",
     "msbt_del_same": "两侧同删除",
+    "terrain_add_a": "新增覆盖(A)",
+    "terrain_add_b": "新增覆盖(B)",
+    "terrain_add_same": "两侧同新增覆盖",
+    "terrain_del_a": "移除覆盖(A)",
+    "terrain_del_b": "移除覆盖(B)",
+    "terrain_del_same": "两侧同移除覆盖",
+    "terrain_submap_add_a": "新增子地图(A)",
+    "terrain_submap_add_b": "新增子地图(B)",
+    "terrain_submap_add_same": "两侧同新增子地图",
+    "face_add_a": "新增贴图(A)",
+    "face_add_b": "新增贴图(B)",
+    "face_add_same": "两侧同新增",
+    "face_del_a": "删除贴图(A)",
+    "face_del_b": "删除贴图(B)",
+    "face_del_same": "两侧同删除",
     "conflict": "待解决冲突",
     "blocker": "阻断",
 }
@@ -229,6 +246,21 @@ class MergeItem:
     reason: str = ""
     conflict_id: str | None = None
     base_absent: bool = False
+    face_meta: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class FaceBaselineRecord:
+    """Recorded disk resolution & digest of the baseline source for one `Face*.arc.zst` pack."""
+
+    rel_path: str
+    tier: str  # "romfs" | "vanilla" | "none" | "error"
+    source_label: str
+    resolved_path: Path | None
+    exists: bool
+    size: int = 0
+    sha256: str = ""
+    error: str = ""
 
 
 @dataclass
@@ -270,7 +302,13 @@ class MergePlan:
     baseline_notices: list[str]
     baseline_version_verified: bool = False
     warnings: list[str] = field(default_factory=list)
+    warning_details: list[str] = field(default_factory=list)
     person_slot_remaps: dict[str, dict[str, int]] = field(default_factory=dict)
+    track_vanilla_terrains: bool = False
+    vanilla_terrain_rels: tuple[str, ...] = ()
+    vanilla_terrain_scan_errors: tuple[str, ...] = ()
+    face_baseline_records: dict[str, FaceBaselineRecord] = field(default_factory=dict)
+    vanilla_raw: Path | None = None
 
     @property
     def total_files_count(self) -> int:
@@ -314,6 +352,9 @@ class MergeNameResolver:
         self.vanilla_gd = vanilla_gd
         self._id_to_zh: dict[str, str] = {}
         self._msg_texts: dict[str, str] = {}
+        self._terrain_msgs: dict[str, str] = {}
+        self._terrain_id_to_zh: dict[str, str] = {}
+        self._fid_to_zh: dict[str, str | None] = {}
         self._loaded = False
 
     def _ensure_loaded(self) -> None:
@@ -354,6 +395,8 @@ class MergeNameResolver:
                 if not clean:
                     continue
                 self._msg_texts.setdefault(k, clean)
+                if fname == "Terrain.msbt.zst":
+                    self._terrain_msgs.setdefault(k, clean)
                 # Direct prefix mapping: MJID_X -> JID_X, MPID_X -> PID_X, etc.
                 for m_pref, id_pref in (
                     ("MJID_", "JID_"),
@@ -408,12 +451,14 @@ class MergeNameResolver:
             ("Item.bin", "アイテム"),
             ("Skill.bin", "スキル"),
             ("Legion.bin", "軍団兵"),
+            ("Terrain.bin", "地形属性"),
         )
         cache: dict[str, gb.BinFile | None] = {}
+        van_index = _VanillaPathIndex(self.vanilla_root, self.vanilla_gd)
         for fname, tname in specs:
             if fname not in cache:
-                p = self.vanilla_gd / fname
-                if p.is_file():
+                p = find_vanilla_file(self.vanilla_root, self.vanilla_gd, f"GameData/{fname}", van_index=van_index)
+                if p is not None and p.is_file():
                     try:
                         cache[fname] = gb.read_bin(p)
                     except Exception:
@@ -427,11 +472,100 @@ class MergeNameResolver:
             if tbl is None:
                 continue
             for r in tbl.rows:
-                if not r.key or r.key in self._id_to_zh:
+                if not r.key:
                     continue
                 nkey = str(r.values.get("名前", "") or "")
+                if fname == "Terrain.bin" and tname == "地形属性":
+                    if nkey:
+                        tzh = self._terrain_msgs.get(nkey) or self._msg_texts.get(nkey)
+                        if tzh:
+                            self._terrain_id_to_zh[r.key] = tzh
+                            self._id_to_zh.setdefault(r.key, tzh)
+                    continue
+                if r.key in self._id_to_zh:
+                    continue
                 if nkey and nkey in self._msg_texts:
                     self._id_to_zh[r.key] = self._msg_texts[nkey]
+
+        # Build conservative FID -> unique Chinese character name lookup from Person.bin + AssetTable.bin
+        person_bf = cache.get("Person.bin")
+        asset_p = find_vanilla_file(self.vanilla_root, self.vanilla_gd, "GameData/AssetTable.bin", van_index=van_index)
+        asset_bf: gb.BinFile | None = None
+        if asset_p is not None and asset_p.is_file():
+            try:
+                asset_bf = gb.read_bin(asset_p)
+            except Exception:
+                asset_bf = None
+
+        fid_zh_sets: dict[str, set[str]] = {}
+        if person_bf is not None and asset_bf is not None:
+            p_tbl = person_bf.table("個人")
+            at_rules = asset_bf.table("アセットテーブル")
+            at_app = asset_bf.table("容姿情報")
+            if p_tbl is not None and at_rules is not None and at_app is not None:
+                app_keys: dict[str, str] = {}
+                for ar in at_app.rows:
+                    if ar.key:
+                        app_keys[ar.key] = ar.key
+                        if ar.key.startswith("FID_"):
+                            app_keys[ar.key[4:]] = ar.key
+                tok_to_fids: dict[str, set[str]] = {}
+                for rr in at_rules.rows:
+                    app_ref = str(rr.values.get("容姿", "") or "").strip()
+                    if not app_ref:
+                        continue
+                    fid_norm = app_keys.get(app_ref)
+                    if not fid_norm:
+                        continue
+                    for cl in (rr.values.get("条件") or []):
+                        for tok in cl:
+                            if tok:
+                                tok_to_fids.setdefault(tok, set()).add(fid_norm)
+                for pr in p_tbl.rows:
+                    if not pr.key:
+                        continue
+                    zh = self._id_to_zh.get(pr.key)
+                    if not zh:
+                        continue
+                    tokens: set[str] = {pr.key}
+                    raw_flags = str(pr.values.get("アセットフラグ", "") or "")
+                    for part in raw_flags.split(","):
+                        pt = part.strip()
+                        if pt:
+                            tokens.add(pt)
+                    matched_fids: set[str] = set()
+                    for tok in tokens:
+                        matched_fids.update(tok_to_fids.get(tok, ()))
+                    for fid_norm in matched_fids:
+                        fid_zh_sets.setdefault(fid_norm, set()).add(zh)
+
+        for fid_norm, zhs in fid_zh_sets.items():
+            if len(zhs) == 1:
+                self._fid_to_zh[fid_norm] = next(iter(zhs))
+            else:
+                # Multiple distinct character names share this FID: mark ambiguous -> show raw FID
+                self._fid_to_zh[fid_norm] = None
+
+    def resolve_face_fid_zh(self, raw_fid: str) -> str | None:
+        """Resolve an unambiguous Chinese character name for a `FID_*` texture name, or None."""
+        if not raw_fid:
+            return None
+        self._ensure_loaded()
+        if raw_fid in self._fid_to_zh:
+            return self._fid_to_zh[raw_fid]
+        if raw_fid.startswith("FID_"):
+            pid_guess = "PID_" + raw_fid[4:]
+            zh = self._id_to_zh.get(pid_guess)
+            if zh:
+                return zh
+        return None
+
+    def resolve_terrain_zh(self, raw_tid: str) -> str | None:
+        """Resolve Chinese terrain name strictly via vanilla Terrain.bin -> CNzh/Terrain.msbt.zst."""
+        if not raw_tid:
+            return None
+        self._ensure_loaded()
+        return self._terrain_id_to_zh.get(raw_tid)
 
     def resolve_id_zh(self, raw_id: str) -> str | None:
         if not raw_id:
@@ -637,6 +771,9 @@ class _VanillaPathIndex:
         self.van_gd = van_gd
         self._by_low: dict[str, list[tuple[str, Path]]] = {}
         self._seen_exact: set[str] = set()
+        self._walk_errors: list[tuple[str, str]] = []
+        self._symlink_dirs: list[tuple[str, str]] = []
+        self._symlink_files: list[tuple[str, str]] = []
         self._build()
 
     def _register(self, rel_posix: str, path: Path) -> None:
@@ -646,14 +783,52 @@ class _VanillaPathIndex:
         self._by_low.setdefault(rel_posix.lower(), []).append((rel_posix, path))
 
     def _walk_dir(self, root: Path, prefix: str) -> None:
-        if not root.is_dir():
+        if root.is_symlink():
+            lbl = prefix or root.name
+            self._symlink_dirs.append((lbl, f"原版目录为符号链接：{lbl}（无法安全遍历）"))
             return
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if not mp.is_macos_metadata(d))
+        if not root.exists() or not root.is_dir():
+            return
+
+        def _on_walk_error(exc: OSError) -> None:
+            bad_p = Path(exc.filename) if exc.filename else root
+            try:
+                sub = bad_p.relative_to(root).as_posix()
+                rel = f"{prefix}/{sub}" if (prefix and sub != ".") else (prefix or sub)
+            except ValueError:
+                rel = f"{prefix}/{bad_p.name}" if prefix else str(bad_p)
+            self._walk_errors.append((rel, f"无法遍历原版目录 {rel}：{exc}"))
+
+        for dirpath, dirnames, filenames in os.walk(
+            root, topdown=True, followlinks=False, onerror=_on_walk_error
+        ):
+            cur_dir = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if mp.is_macos_metadata(dname):
+                    continue
+                dpath = cur_dir / dname
+                sub_rel = dpath.relative_to(root).as_posix()
+                rel_posix = f"{prefix}/{sub_rel}" if prefix else sub_rel
+                if dpath.is_symlink():
+                    self._symlink_dirs.append(
+                        (rel_posix, f"原版目录包含符号链接：{rel_posix}（无法安全遍历）")
+                    )
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
             for fname in sorted(filenames):
                 if mp.is_macos_metadata(fname):
                     continue
-                fpath = Path(dirpath) / fname
+                fpath = cur_dir / fname
+                if fpath.is_symlink():
+                    sub_rel = fpath.relative_to(root).as_posix()
+                    rel_posix = f"{prefix}/{sub_rel}" if prefix else sub_rel
+                    self._symlink_files.append(
+                        (rel_posix, f"原版文件为符号链接：{rel_posix}（无法安全核验）")
+                    )
+                    continue
                 if not fpath.is_file():
                     continue
                 sub_rel = fpath.relative_to(root).as_posix()
@@ -684,9 +859,31 @@ class _VanillaPathIndex:
             f"路径 {rel_posix!r} 在原版基线中匹配到多个仅大小写不同的文件，无法确定唯一规范路径",
         )
 
+    def iter_matching(self, predicate: Callable[[str], bool]) -> list[tuple[str, Path]]:
+        """Return sorted `(canonical_rel, disk_path)` pairs matching `predicate` across the vanilla index."""
+        out: list[tuple[str, Path]] = []
+        for entries in self._by_low.values():
+            for canon, path in entries:
+                if predicate(canon):
+                    out.append((canon, path))
+        out.sort(key=lambda kv: kv[0])
+        return out
+
+    def terrain_scan_issues(self) -> list[str]:
+        """Return directory-walk or symlink errors affecting `GameData` or `GameData/Terrains`."""
+        issues: list[str] = []
+        for rel, msg in self._walk_errors + self._symlink_dirs + self._symlink_files:
+            low = rel.lower().rstrip("/")
+            if low == "gamedata" or low == "gamedata/terrains" or low.startswith("gamedata/terrains/"):
+                if msg not in issues:
+                    issues.append(msg)
+        return issues
+
 
 def _normalize_new_romfs_rel(rel_posix: str) -> str:
     """Normalize standard top-level RomFS folder casing for brand-new (non-vanilla) files."""
+    if mmf.is_face_arc_rel_path(rel_posix):
+        return mmf.canonical_face_arc_rel(rel_posix)
     parts = list(Path(rel_posix).parts)
     if not parts:
         return rel_posix
@@ -723,7 +920,229 @@ def _normalize_new_romfs_rel(rel_posix: str) -> str:
         p1_low = parts[1].lower()
         if p1_low in lang_map:
             parts[1] = lang_map[p1_low]
+    elif len(parts) >= 2 and parts[0] == "Layout":
+        if parts[1].lower() == "textures":
+            parts[1] = "Textures"
+    elif len(parts) >= 2 and parts[0] == "UI":
+        if parts[1].lower() == "face":
+            parts[1] = "Face"
     return Path(*parts).as_posix()
+
+
+def _same_optional_root(a: Path | None, b: Path | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    if msb.same_fs_entry(a, b):
+        return True
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
+def _find_face_candidates_in_root(
+    root: Path,
+    canon_rel: str,
+    tier_label: str,
+) -> tuple[list[Path], list[str]]:
+    """Case-insensitively find `Layout/Textures/Face*.arc.zst` under `root` without following symlinks."""
+    errors: list[str] = []
+    if root.is_symlink():
+        errors.append(f"{tier_label} 目录为符号链接，无法安全读取头像基线：{root}")
+        return [], errors
+    if not root.exists() or not root.is_dir():
+        return [], errors
+
+    target_parts = Path(canon_rel).parts  # ("Layout", "Textures", "Face*.arc.zst")
+    cur_dirs: list[Path] = [root]
+    for seg_idx, seg in enumerate(target_parts):
+        seg_low = seg.lower()
+        is_last = seg_idx == len(target_parts) - 1
+        next_items: list[Path] = []
+        for parent in cur_dirs:
+            try:
+                children = sorted(parent.iterdir(), key=lambda p: p.name)
+            except OSError as exc:
+                errors.append(f"无法读取 {tier_label} 目录 {parent}：{exc}")
+                continue
+            for child in children:
+                if mp.is_macos_metadata(child.name):
+                    continue
+                if child.name.lower() != seg_low:
+                    continue
+                if child.is_symlink():
+                    errors.append(f"{tier_label} 中的头像基线路径包含符号链接：{child}")
+                    continue
+                if is_last:
+                    if child.is_file():
+                        next_items.append(child)
+                else:
+                    if child.is_dir():
+                        next_items.append(child)
+        cur_dirs = next_items
+        if not cur_dirs:
+            break
+    return cur_dirs, errors
+
+
+def _dedup_fs_paths(paths: list[Path]) -> list[Path]:
+    unique: list[Path] = []
+    for cand in paths:
+        if any(msb.same_fs_entry(cand, prev) for prev in unique):
+            continue
+        unique.append(cand)
+    return unique
+
+
+def _path_mixes_with_mod(cand: Path, mod_root: Path) -> bool:
+    if msb.same_fs_entry(cand, mod_root) or msb.is_same_or_within_fs(cand, mod_root):
+        return True
+    try:
+        rc = cand.resolve()
+        rm = mod_root.resolve()
+        if rc == rm or rm in rc.parents:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _vanilla_face_candidate_roots(
+    van_base: Path,
+    van_gd: Path,
+    vanilla_raw: Path | None = None,
+) -> list[Path]:
+    """Return deduplicated vanilla baseline root candidates for Face pack lookup and export protection."""
+    v_cands: list[Path] = []
+    if vanilla_raw is not None:
+        vr = Path(vanilla_raw)
+        vr_sub = vr / "romfs"
+        if vr_sub.exists() or vr_sub.is_symlink():
+            v_cands.append(vr_sub)
+        v_cands.append(vr)
+    v_sub = van_base / "romfs"
+    if v_sub.exists() or v_sub.is_symlink():
+        v_cands.append(v_sub)
+    v_cands.append(van_base)
+    if van_gd.parent != van_base:
+        v_cands.append(van_gd.parent)
+    return _dedup_fs_paths(v_cands)
+
+
+def resolve_face_baseline_pack(
+    rel_posix: str,
+    van_base: Path,
+    van_gd: Path,
+    romfs_root: Path | None,
+    *,
+    vanilla_raw: Path | None = None,
+    mod_a_root: Path | None = None,
+    mod_b_root: Path | None = None,
+    mod_a_disk_path: Path | None = None,
+    mod_b_disk_path: Path | None = None,
+) -> FaceBaselineRecord:
+    """Resolve the single authoritative read-only baseline archive for one `Face*.arc.zst` pack.
+
+    Priority (independent per pack):
+      1. Explicit read-only `romfs_root` (accepts `romfs` itself or outer directory containing `romfs/`).
+      2. Selected vanilla baseline (`vanilla_raw`, `vanilla_raw/romfs`, `van_base/romfs`, `van_base`, `van_gd.parent`).
+    Never falls back to working directory (`HERE`), active Mod, or another expression pack.
+    """
+    canon_rel = mmf.canonical_face_arc_rel(rel_posix)
+
+    def _check_mod_mixing(p: Path, tier_lbl: str) -> str | None:
+        for mlbl, mroot, mfile in (
+            ("Mod A", mod_a_root, mod_a_disk_path),
+            ("Mod B", mod_b_root, mod_b_disk_path),
+        ):
+            if mfile is not None and mfile.exists() and msb.same_fs_entry(p, mfile):
+                return f"{tier_lbl} 选中的头像基线包与 {mlbl} 指向同一文件，禁止与源 Mod 混用：{p}"
+            if mroot is not None and _path_mixes_with_mod(p, mroot):
+                return f"{tier_lbl} 选中的头像基线包位于 {mlbl} 目录内，禁止与源 Mod 混用：{p}"
+        return None
+
+    tiers: list[tuple[str, str, list[Path]]] = []
+    if romfs_root is not None:
+        r_raw = Path(romfs_root)
+        r_cands: list[Path] = [r_raw]
+        r_sub = r_raw / "romfs"
+        if r_sub.exists() or r_sub.is_symlink():
+            r_cands.append(r_sub)
+        tiers.append(("romfs", "外置只读 RomFS", _dedup_fs_paths(r_cands)))
+
+    tiers.append(
+        ("vanilla", "原版基线", _vanilla_face_candidate_roots(van_base, van_gd, vanilla_raw))
+    )
+
+    for tier_code, tier_lbl, tier_roots in tiers:
+        found: list[Path] = []
+        errs: list[str] = []
+        for root in tier_roots:
+            cands, root_errs = _find_face_candidates_in_root(root, canon_rel, tier_lbl)
+            found.extend(cands)
+            errs.extend(root_errs)
+        if errs:
+            return FaceBaselineRecord(
+                rel_path=canon_rel,
+                tier="error",
+                source_label=tier_lbl,
+                resolved_path=None,
+                exists=False,
+                error=errs[0],
+            )
+        unique_found = _dedup_fs_paths(found)
+        if len(unique_found) > 1:
+            paths_txt = " 与 ".join(str(p) for p in unique_found[:3])
+            return FaceBaselineRecord(
+                rel_path=canon_rel,
+                tier="error",
+                source_label=tier_lbl,
+                resolved_path=None,
+                exists=False,
+                error=f"{tier_lbl} 中存在多个不同的同名头像包 {canon_rel}，来源歧义：{paths_txt}",
+            )
+        if len(unique_found) == 1:
+            chosen = unique_found[0]
+            mix_err = _check_mod_mixing(chosen, tier_lbl)
+            if mix_err is not None:
+                return FaceBaselineRecord(
+                    rel_path=canon_rel,
+                    tier="error",
+                    source_label=tier_lbl,
+                    resolved_path=chosen,
+                    exists=True,
+                    error=mix_err,
+                )
+            try:
+                dig = _digest_file(chosen, canon_rel)
+            except OSError as exc:
+                return FaceBaselineRecord(
+                    rel_path=canon_rel,
+                    tier="error",
+                    source_label=tier_lbl,
+                    resolved_path=chosen,
+                    exists=True,
+                    error=f"读取 {tier_lbl} 头像包失败（{chosen}）：{exc}",
+                )
+            return FaceBaselineRecord(
+                rel_path=canon_rel,
+                tier=tier_code,
+                source_label=f"{tier_lbl} ({chosen})",
+                resolved_path=chosen,
+                exists=True,
+                size=dig.size,
+                sha256=dig.sha256,
+            )
+
+    return FaceBaselineRecord(
+        rel_path=canon_rel,
+        tier="none",
+        source_label="无原版头像包",
+        resolved_path=None,
+        exists=False,
+    )
 
 
 def _mod_disk_path(mod_root: Path, files_map: dict[str, FileDigest], canon_rel: str) -> Path:
@@ -789,7 +1208,19 @@ def _scan_mod_root(
     issues: list[tuple[str, str]] = []
     seen_lower: dict[str, str] = {}
 
-    for dirpath, dirnames, filenames in os.walk(mod_root, topdown=True, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        bad_p = Path(exc.filename) if exc.filename else mod_root
+        try:
+            rel_s = bad_p.relative_to(mod_root).as_posix()
+            if rel_s == ".":
+                rel_s = mod_root.name or "."
+        except ValueError:
+            rel_s = str(bad_p)
+        issues.append((rel_s, f"无法遍历 {side_label} 目录 {rel_s}：{exc}"))
+
+    for dirpath, dirnames, filenames in os.walk(
+        mod_root, topdown=True, followlinks=False, onerror=_on_walk_error
+    ):
         cur_dir = Path(dirpath)
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
@@ -870,14 +1301,66 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
         if vp is None or not vp.is_file():
             drifts.append(f"原版基线文件已缺失：{rel}")
             continue
-        cur_dig = _digest_file(vp, rel)
+        try:
+            cur_dig = _digest_file(vp, rel)
+        except OSError as exc:
+            if expected_dig.sha256 != "__READ_ERROR__":
+                drifts.append(f"原版基线文件读取失败：{rel}（{exc}）")
+            continue
         if cur_dig.sha256 != expected_dig.sha256:
             drifts.append(f"原版基线文件内容已变更：{rel}")
 
+    if plan.track_vanilla_terrains:
+        cur_terr_rels = {canon for canon, _vp in van_index.iter_matching(mmt.is_terrain_rel_path)}
+        prev_terr_rels = set(plan.vanilla_terrain_rels)
+        for added_rel in sorted(cur_terr_rels - prev_terr_rels):
+            drifts.append(f"原版基线新增了地形文件：{added_rel}")
+        for removed_rel in sorted(prev_terr_rels - cur_terr_rels):
+            if removed_rel not in checked_van:
+                drifts.append(f"原版基线地形文件已缺失：{removed_rel}")
+        prev_scan_errs = set(plan.vanilla_terrain_scan_errors)
+        for scan_err in van_index.terrain_scan_issues():
+            if scan_err not in prev_scan_errs:
+                drifts.append(scan_err)
+
     for rel in sorted((set(plan.mod_a_files) | set(plan.mod_b_files)) - checked_van):
+        if mmf.is_face_arc_rel_path(rel):
+            continue
         vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
         if vp is not None and vp.is_file():
             drifts.append(f"原版基线新增了可比文件：{rel}")
+
+    # Re-verify every Face*.arc.zst baseline source (including external RomFS priority, replacement, deletion, or new pack)
+    for rel, rec in sorted(plan.face_baseline_records.items()):
+        a_dp = _mod_disk_path(plan.mod_a_root, plan.mod_a_files, rel) if rel in plan.mod_a_files else None
+        b_dp = _mod_disk_path(plan.mod_b_root, plan.mod_b_files, rel) if rel in plan.mod_b_files else None
+        cur_rec = resolve_face_baseline_pack(
+            rel,
+            plan.vanilla_root,
+            plan.vanilla_gamedata,
+            plan.romfs_root,
+            vanilla_raw=plan.vanilla_raw or plan.vanilla_root,
+            mod_a_root=plan.mod_a_root,
+            mod_b_root=plan.mod_b_root,
+            mod_a_disk_path=a_dp,
+            mod_b_disk_path=b_dp,
+        )
+        if cur_rec.tier == "error":
+            drifts.append(f"头像基线来源校验异常 ({rel})：{cur_rec.error}")
+            continue
+        if cur_rec.tier != rec.tier or cur_rec.exists != rec.exists:
+            drifts.append(
+                f"头像基线来源已发生变化 ({rel})：分析时={rec.source_label}，当前={cur_rec.source_label}"
+            )
+            continue
+        if rec.exists and cur_rec.exists:
+            assert rec.resolved_path is not None and cur_rec.resolved_path is not None
+            if not _same_optional_root(rec.resolved_path, cur_rec.resolved_path):
+                drifts.append(
+                    f"头像基线文件路径已替换 ({rel})：分析时={rec.resolved_path}，当前={cur_rec.resolved_path}"
+                )
+            elif cur_rec.sha256 != rec.sha256:
+                drifts.append(f"头像基线文件内容已变更 ({rel})：{cur_rec.resolved_path}")
 
     return drifts
 
@@ -1968,6 +2451,361 @@ def _analyze_msbt_file(
     )
 
 
+def _analyze_terrain_file(
+    rel_posix: str,
+    van_path: Path | None,
+    a_path: Path | None,
+    b_path: Path | None,
+    vanilla_files: dict[str, FileDigest],
+    resolver: MergeNameResolver,
+    seen_cids: set[str],
+    seq_box: list[int],
+) -> tuple[FilePlan | None, bool, list[tuple[str, str]]]:
+    """Analyze a `GameData/Terrains/*.txt` file at coordinate/layer granularity."""
+    def _next_seq() -> int:
+        seq_box[0] += 1
+        return seq_box[0]
+
+    van_bytes = van_path.read_bytes() if van_path is not None else None
+    if van_path is not None:
+        vanilla_files.setdefault(rel_posix, _digest_file(van_path, rel_posix))
+    a_bytes = a_path.read_bytes() if a_path is not None else None
+    b_bytes = b_path.read_bytes() if b_path is not None else None
+
+    ana = mmt.analyze_terrain_merge(
+        rel_posix,
+        van_bytes,
+        a_bytes,
+        b_bytes,
+        tid_zh_lookup=resolver.resolve_terrain_zh,
+    )
+    if ana.unchanged:
+        return None, True, []
+
+    items: list[MergeItem] = []
+    for rec in ana.records:
+        if rec.kind == "blocker":
+            items.append(
+                _make_blocker_item(
+                    rel_posix,
+                    rec.reason,
+                    table="地形",
+                    group=rec.scope_display,
+                    row_key=rec.row_key,
+                    row_display=rec.row_display or Path(rel_posix).name,
+                    field_name=rec.field,
+                    field_display=rec.field_display,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    seq=_next_seq(),
+                )
+            )
+            continue
+
+        if rec.kind == "conflict":
+            cid = rec.conflict_id or make_conflict_id(
+                rel_posix,
+                "Terrain",
+                rec.scope_group_key,
+                rec.row_id,
+                rec.field,
+            )
+            if cid in seen_cids:
+                items.append(
+                    _make_blocker_item(
+                        rel_posix,
+                        f"检测到无法唯一定位的重复地形冲突标识：{rel_posix}::{rec.scope_group_key}::{rec.row_id}::{rec.field}",
+                        table="地形",
+                        group=rec.scope_display,
+                        row_key=rec.row_key,
+                        row_display=rec.row_display,
+                        field_name=rec.field,
+                        field_display=rec.field_display,
+                        base_val=rec.base_display,
+                        a_val=rec.a_display,
+                        b_val=rec.b_display,
+                        seq=_next_seq(),
+                    )
+                )
+                continue
+            seen_cids.add(cid)
+            items.append(
+                MergeItem(
+                    item_id=cid,
+                    kind="conflict",
+                    rel_path=rel_posix,
+                    table="地形",
+                    group=rec.scope_display,
+                    row_id=rec.row_id,
+                    row_key=rec.row_key,
+                    row_display=rec.row_display,
+                    field=rec.field,
+                    field_display=rec.field_display,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    auto_result=None,
+                    status="conflict",
+                    status_label=_STATUS_LABELS["conflict"],
+                    reason=rec.reason,
+                    conflict_id=cid,
+                    base_absent=rec.base_absent,
+                )
+            )
+            continue
+
+        iid = json.dumps(
+            ["terrain_auto", rel_posix, rec.scope_group_key, rec.row_id, rec.field, _next_seq()],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        items.append(
+            MergeItem(
+                item_id=iid,
+                kind="auto",
+                rel_path=rel_posix,
+                table="地形",
+                group=rec.scope_display,
+                row_id=rec.row_id,
+                row_key=rec.row_key,
+                row_display=rec.row_display,
+                field=rec.field,
+                field_display=rec.field_display,
+                base_val=rec.base_display,
+                a_val=rec.a_display,
+                b_val=rec.b_display,
+                auto_result=rec.auto_result_display,
+                status=rec.status,
+                status_label=_STATUS_LABELS.get(rec.status, rec.status),
+                reason=rec.reason,
+                conflict_id=None,
+                base_absent=rec.base_absent,
+            )
+        )
+
+    auto_cnt = sum(1 for it in items if it.kind == "auto")
+    conf_cnt = sum(1 for it in items if it.kind == "conflict")
+    blk_cnt = sum(1 for it in items if it.kind == "blocker")
+    strat = "blocked" if blk_cnt else ana.strategy
+    return (
+        FilePlan(
+            rel_path=rel_posix,
+            category="terrain",
+            in_vanilla=ana.in_vanilla,
+            in_a=ana.in_a,
+            in_b=ana.in_b,
+            strategy=strat,
+            auto_count=auto_cnt,
+            conflict_count=conf_cnt,
+            blocker_count=blk_cnt,
+            items=items,
+            notes=list(ana.notes),
+        ),
+        False,
+        list(ana.introduced_preview_tids),
+    )
+
+
+def _analyze_face_file(
+    rel_posix: str,
+    base_rec: FaceBaselineRecord,
+    a_path: Path | None,
+    b_path: Path | None,
+    resolver: MergeNameResolver,
+    seen_cids: set[str],
+    seq_box: list[int],
+) -> tuple[FilePlan | None, bool]:
+    """Analyze a `Layout/Textures/Face{,0,1,2,3}.arc.zst` archive at per-texture granularity."""
+    def _next_seq() -> int:
+        seq_box[0] += 1
+        return seq_box[0]
+
+    pack_stem = mmf.face_pack_stem(rel_posix)
+    if base_rec.tier == "error":
+        blk = _make_blocker_item(
+            rel_posix,
+            base_rec.error or f"解析 {rel_posix} 原版基线来源失败",
+            table="头像",
+            group=pack_stem,
+            row_key=Path(rel_posix).name,
+            row_display=Path(rel_posix).name,
+            field_name="texture",
+            field_display="头像基线",
+            base_val=base_rec.source_label,
+            a_val="Mod A 头像包" if a_path is not None else mmf.FACE_ABSENT_SIDE_DISPLAY,
+            b_val="Mod B 头像包" if b_path is not None else mmf.FACE_ABSENT_SIDE_DISPLAY,
+            seq=_next_seq(),
+        )
+        return (
+            FilePlan(
+                rel_path=rel_posix,
+                category="face",
+                in_vanilla=base_rec.exists,
+                in_a=a_path is not None,
+                in_b=b_path is not None,
+                strategy="blocked",
+                blocker_count=1,
+                items=[blk],
+                notes=[f"基线来源：{base_rec.source_label}"],
+            ),
+            False,
+        )
+
+    van_bytes = base_rec.resolved_path.read_bytes() if (base_rec.exists and base_rec.resolved_path is not None) else None
+    a_bytes = a_path.read_bytes() if a_path is not None else None
+    b_bytes = b_path.read_bytes() if b_path is not None else None
+
+    ana = mmf.analyze_face_merge(
+        rel_posix,
+        van_bytes,
+        a_bytes,
+        b_bytes,
+        fid_zh_lookup=resolver.resolve_face_fid_zh,
+    )
+    if ana.unchanged:
+        return None, True
+
+    items: list[MergeItem] = []
+    for rec in ana.records:
+        fmeta: dict[str, Any] = {
+            "sarc_entry": rec.sarc_entry,
+            "texture_name": rec.texture_name,
+            "pack_stem": pack_stem,
+            "base_summary": rec.base_summary,
+            "a_summary": rec.a_summary,
+            "b_summary": rec.b_summary,
+            "diff_attrs": rec.diff_attrs,
+            "baseline_tier": base_rec.tier,
+            "baseline_source_label": base_rec.source_label,
+            "baseline_path": base_rec.resolved_path,
+            "baseline_sha256": base_rec.sha256,
+        }
+        if rec.kind == "blocker":
+            blk = _make_blocker_item(
+                rel_posix,
+                rec.reason,
+                table="头像",
+                group=pack_stem,
+                row_key=rec.row_key,
+                row_display=rec.row_display or Path(rel_posix).name,
+                field_name=rec.field,
+                field_display=rec.field_display,
+                base_val=rec.base_display,
+                a_val=rec.a_display,
+                b_val=rec.b_display,
+                seq=_next_seq(),
+            )
+            blk.face_meta = fmeta
+            items.append(blk)
+            continue
+
+        if rec.kind == "conflict":
+            cid = rec.conflict_id or make_conflict_id(
+                rel_posix,
+                "Face",
+                rec.sarc_entry,
+                rec.texture_name,
+                "texture",
+            )
+            if cid in seen_cids:
+                blk = _make_blocker_item(
+                    rel_posix,
+                    f"检测到无法唯一定位的重复头像冲突标识：{rel_posix}::{rec.sarc_entry}::{rec.texture_name}",
+                    table="头像",
+                    group=pack_stem,
+                    row_key=rec.row_key,
+                    row_display=rec.row_display,
+                    field_name=rec.field,
+                    field_display=rec.field_display,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    seq=_next_seq(),
+                )
+                blk.face_meta = fmeta
+                items.append(blk)
+                continue
+            seen_cids.add(cid)
+            items.append(
+                MergeItem(
+                    item_id=cid,
+                    kind="conflict",
+                    rel_path=rel_posix,
+                    table="头像",
+                    group=pack_stem,
+                    row_id=rec.row_id,
+                    row_key=rec.row_key,
+                    row_display=rec.row_display,
+                    field=rec.field,
+                    field_display=rec.field_display,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    auto_result=None,
+                    status="conflict",
+                    status_label=_STATUS_LABELS["conflict"],
+                    reason=rec.reason,
+                    conflict_id=cid,
+                    base_absent=rec.base_absent,
+                    face_meta=fmeta,
+                )
+            )
+            continue
+
+        iid = json.dumps(
+            ["face_auto", rel_posix, rec.sarc_entry, rec.row_id, rec.field, _next_seq()],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        items.append(
+            MergeItem(
+                item_id=iid,
+                kind="auto",
+                rel_path=rel_posix,
+                table="头像",
+                group=pack_stem,
+                row_id=rec.row_id,
+                row_key=rec.row_key,
+                row_display=rec.row_display,
+                field=rec.field,
+                field_display=rec.field_display,
+                base_val=rec.base_display,
+                a_val=rec.a_display,
+                b_val=rec.b_display,
+                auto_result=rec.auto_result_display,
+                status=rec.status,
+                status_label=_STATUS_LABELS.get(rec.status, rec.status),
+                reason=rec.reason,
+                conflict_id=None,
+                base_absent=rec.base_absent,
+                face_meta=fmeta,
+            )
+        )
+
+    auto_cnt = sum(1 for it in items if it.kind == "auto")
+    conf_cnt = sum(1 for it in items if it.kind == "conflict")
+    blk_cnt = sum(1 for it in items if it.kind == "blocker")
+    strat = "blocked" if blk_cnt else ana.strategy
+    notes = [f"基线来源：{base_rec.source_label}", *ana.notes]
+    return (
+        FilePlan(
+            rel_path=rel_posix,
+            category="face",
+            in_vanilla=ana.in_vanilla,
+            in_a=ana.in_a,
+            in_b=ana.in_b,
+            strategy=strat,
+            auto_count=auto_cnt,
+            conflict_count=conf_cnt,
+            blocker_count=blk_cnt,
+            items=items,
+            notes=notes,
+        ),
+        False,
+    )
+
+
 def _analyze_resource_file(
     rel_posix: str,
     van_path: Path | None,
@@ -2081,6 +2919,43 @@ def _analyze_resource_file(
     )
 
 
+def _aggregate_unknown_tid_warnings(
+    entries: list[tuple[str, str, str]],
+    *,
+    verb: str,
+) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """Aggregate unrecognized terrain TID warnings by `(rel_path, tid)` while preserving every coordinate detail."""
+    grouped: dict[tuple[str, str], list[str]] = {}
+    seen_per_key: dict[tuple[str, str], set[str]] = {}
+    for rel_p, loc_s, tid in entries:
+        key = (rel_p, tid)
+        seen = seen_per_key.setdefault(key, set())
+        if loc_s in seen:
+            continue
+        seen.add(loc_s)
+        grouped.setdefault(key, []).append(loc_s)
+
+    summaries: list[str] = []
+    details: list[str] = []
+    by_file: dict[str, list[str]] = {}
+    for (rel_p, tid), locs in sorted(grouped.items()):
+        cnt = len(locs)
+        if cnt == 1:
+            msg = f"{rel_p} [{locs[0]}] {verb}未在 Terrain.bin「地形属性」表中收录的地形 ID：{tid}"
+        else:
+            sample = "、".join(locs[:3])
+            more = " 等" if cnt > 3 else ""
+            msg = (
+                f"{rel_p} 共有 {cnt} 处坐标{verb}未在 Terrain.bin「地形属性」表中收录的地形 ID：{tid}"
+                f"（示例：{sample}{more}）"
+            )
+        summaries.append(msg)
+        by_file.setdefault(rel_p, []).append(msg)
+        for loc_s in locs:
+            details.append(f"{rel_p} [{loc_s}] {verb}未在 Terrain.bin「地形属性」表中收录的地形 ID：{tid}")
+    return summaries, details, by_file
+
+
 def analyze_merge(
     vanilla: Path,
     mod_a: Path,
@@ -2093,11 +2968,24 @@ def analyze_merge(
     Never writes to disk and never requires an export target path.
     Convention: Mod A = `incoming`, Mod B = `ours`, vanilla = `base`.
     """
-    van_base, van_gd = resolve_and_validate_vanilla(Path(vanilla))
+    van_raw = Path(vanilla)
+    van_base, van_gd = resolve_and_validate_vanilla(van_raw)
     mod_a_raw = Path(mod_a)
     mod_b_raw = Path(mod_b)
     mod_a_root = resolve_and_validate_mod_input(mod_a_raw, "Mod A", van_base, van_gd)
     mod_b_root = resolve_and_validate_mod_input(mod_b_raw, "Mod B", van_base, van_gd)
+
+    romfs_path: Path | None = Path(romfs_root) if romfs_root is not None else None
+    if romfs_path is not None:
+        if romfs_path.is_symlink():
+            raise MergeInputError(f"只读 RomFS 目录不能是符号链接：{romfs_path}")
+        if not romfs_path.exists() or not romfs_path.is_dir():
+            raise MergeInputError(f"只读 RomFS 目录不存在或不是目录：{romfs_path}")
+        for mlbl, mroot in (("Mod A", mod_a_root), ("Mod B", mod_b_root)):
+            if _paths_overlap(romfs_path, mroot):
+                raise MergeInputError(
+                    f"只读 RomFS 目录不能与源 {mlbl} 目录重叠或混用：{romfs_path} <-> {mroot}"
+                )
 
     a_raw_files, a_scan_issues = _scan_mod_root(mod_a_root, "Mod A")
     b_raw_files, b_scan_issues = _scan_mod_root(mod_b_root, "Mod B")
@@ -2105,6 +2993,7 @@ def analyze_merge(
     van_index = _VanillaPathIndex(van_base, van_gd)
     resolver = MergeNameResolver(van_base, van_gd)
     vanilla_files: dict[str, FileDigest] = {}
+    face_baseline_records: dict[str, FaceBaselineRecord] = {}
     file_plans: dict[str, FilePlan] = {}
     unchanged_files: list[str] = []
     seen_cids: set[str] = set()
@@ -2147,6 +3036,20 @@ def analyze_merge(
         da = a_by_low.get(lkey)
         db = b_by_low.get(lkey)
         sample_rel = da.rel_path if da is not None else db.rel_path  # type: ignore[union-attr]
+        if mmf.is_face_arc_rel_path(sample_rel):
+            canon_rel = mmf.canonical_face_arc_rel(sample_rel)
+            if da is not None:
+                a_files[canon_rel] = FileDigest(
+                    rel_path=canon_rel, size=da.size, sha256=da.sha256, disk_rel=da.source_rel
+                )
+            if db is not None:
+                b_files[canon_rel] = FileDigest(
+                    rel_path=canon_rel, size=db.size, sha256=db.sha256, disk_rel=db.source_rel
+                )
+            if canon_rel not in file_plans:
+                union_rels.append(canon_rel)
+            continue
+
         van_canon, _van_p, ambig_err = van_index.resolve(sample_rel)
 
         if ambig_err is not None:
@@ -2238,10 +3141,15 @@ def analyze_merge(
         "GameData/Legion.bin",
         "GameData/Growth.bin",
         "GameData/Costume.bin",
+        "GameData/Terrain.bin",
     ):
-        vp = find_vanilla_file(van_base, van_gd, comp)
+        van_canon, vp_idx, ambig = van_index.resolve(comp)
+        vp = vp_idx if (ambig is None and vp_idx is not None and vp_idx.is_file()) else find_vanilla_file(
+            van_base, van_gd, comp, van_index=van_index
+        )
         if vp is not None:
-            vanilla_files.setdefault(comp, _digest_file(vp, comp))
+            canon_key = van_canon or comp
+            vanilla_files.setdefault(canon_key, _digest_file(vp, canon_key))
 
     handled: set[str] = set()
     slot_remaps: dict[str, dict[str, int]] = {}
@@ -2272,6 +3180,7 @@ def analyze_merge(
             handled.add(r_rel)
 
     # All remaining files in sorted canonical order
+    terrain_preview_introduced: list[tuple[str, str, str]] = []
     for rel_posix in sorted(union_rels):
         if rel_posix in handled:
             continue
@@ -2297,6 +3206,41 @@ def analyze_merge(
                 a_path,
                 b_path,
                 vanilla_files,
+                seen_cids,
+                seq_box,
+            )
+        elif mmt.is_terrain_rel_path(rel_posix):
+            fp, is_unch, intro_tids = _analyze_terrain_file(
+                rel_posix,
+                van_path,
+                a_path,
+                b_path,
+                vanilla_files,
+                resolver,
+                seen_cids,
+                seq_box,
+            )
+            for loc_str, tid in intro_tids:
+                terrain_preview_introduced.append((rel_posix, loc_str, tid))
+        elif mmf.is_face_arc_rel_path(rel_posix):
+            base_rec = resolve_face_baseline_pack(
+                rel_posix,
+                van_base,
+                van_gd,
+                romfs_path,
+                vanilla_raw=van_raw,
+                mod_a_root=mod_a_root,
+                mod_b_root=mod_b_root,
+                mod_a_disk_path=a_path,
+                mod_b_disk_path=b_path,
+            )
+            face_baseline_records[rel_posix] = base_rec
+            fp, is_unch = _analyze_face_file(
+                rel_posix,
+                base_rec,
+                a_path,
+                b_path,
+                resolver,
                 seen_cids,
                 seq_box,
             )
@@ -2329,11 +3273,66 @@ def analyze_merge(
     baseline_notices = [
         "源 Mod A 与 Mod B 未提供游戏版本清单，工具未验证二者与原版基线的版本一致性；请确认二者均基于当前选定的原版基线。"
     ]
+    if face_baseline_records:
+        src_parts = [
+            f"{mmf.face_pack_stem(rel)}={rec.source_label}"
+            for rel, rec in sorted(face_baseline_records.items())
+        ]
+        baseline_notices.append("头像包原版来源：" + "；".join(src_parts))
     warnings: list[str] = []
+    warning_details: list[str] = []
     if msb.same_fs_entry(mod_a_root, mod_b_root):
         warnings.append("Mod A 与 Mod B 指向同一目录，所有差异项将按两侧一致处理。")
     if not a_files and not b_files:
         warnings.append("Mod A 与 Mod B 均未包含可合并的有效文件。")
+
+    if terrain_preview_introduced:
+        known_tids: set[str] | None = None
+        a_tbin_key = next((k for k in a_files if k.lower() == "gamedata/terrain.bin"), None)
+        b_tbin_key = next((k for k in b_files if k.lower() == "gamedata/terrain.bin"), None)
+        for cand_p in (
+            find_vanilla_file(van_base, van_gd, "GameData/Terrain.bin", van_index=van_index),
+            _mod_disk_path(mod_a_root, a_files, a_tbin_key) if a_tbin_key is not None else None,
+            _mod_disk_path(mod_b_root, b_files, b_tbin_key) if b_tbin_key is not None else None,
+        ):
+            if cand_p is None or not cand_p.is_file():
+                continue
+            try:
+                t_tbl = gb.read_bin(cand_p).table("地形属性")
+            except Exception:
+                continue
+            if t_tbl is not None:
+                if known_tids is None:
+                    known_tids = set()
+                known_tids.update(r.key for r in t_tbl.rows if r.key)
+        if known_tids is not None:
+            unk_entries = [
+                (rel_p, loc_s, tid)
+                for rel_p, loc_s, tid in terrain_preview_introduced
+                if tid not in known_tids
+            ]
+            agg_warns, det_warns, by_file = _aggregate_unknown_tid_warnings(unk_entries, verb="引入了")
+            warnings.extend(agg_warns)
+            warning_details.extend(det_warns)
+            for rel_p, f_warns in by_file.items():
+                if rel_p in sorted_files:
+                    sorted_files[rel_p].notes.extend(f_warns)
+
+    # Track all vanilla terrain files in input digests when Terrain.bin is modified in this batch
+    track_vanilla_terrains = any(k.lower() == "gamedata/terrain.bin" for k in sorted_files)
+    vanilla_terrain_rels: list[str] = []
+    vanilla_terrain_scan_errors: list[str] = []
+    if track_vanilla_terrains:
+        vanilla_terrain_scan_errors = van_index.terrain_scan_issues()
+        for t_rel, t_path in van_index.iter_matching(mmt.is_terrain_rel_path):
+            vanilla_terrain_rels.append(t_rel)
+            if t_rel not in vanilla_files:
+                try:
+                    vanilla_files[t_rel] = _digest_file(t_path, t_rel)
+                except OSError:
+                    vanilla_files[t_rel] = FileDigest(
+                        rel_path=t_rel, size=-1, sha256="__READ_ERROR__", disk_rel=t_rel
+                    )
 
     return MergePlan(
         vanilla_root=van_base,
@@ -2342,7 +3341,7 @@ def analyze_merge(
         mod_a_root=mod_a_root,
         mod_b_raw=mod_b_raw,
         mod_b_root=mod_b_root,
-        romfs_root=Path(romfs_root) if romfs_root is not None else None,
+        romfs_root=romfs_path,
         mod_a_files=a_files,
         mod_b_files=b_files,
         vanilla_files=vanilla_files,
@@ -2354,7 +3353,13 @@ def analyze_merge(
         baseline_notices=baseline_notices,
         baseline_version_verified=False,
         warnings=warnings,
+        warning_details=warning_details,
         person_slot_remaps=slot_remaps,
+        track_vanilla_terrains=track_vanilla_terrains,
+        vanilla_terrain_rels=tuple(vanilla_terrain_rels),
+        vanilla_terrain_scan_errors=tuple(vanilla_terrain_scan_errors),
+        face_baseline_records=face_baseline_records,
+        vanilla_raw=van_raw,
     )
 
 
@@ -2371,6 +3376,9 @@ def _collect_protected_inodes_merge(
     van_base: Path,
     van_gd: Path,
     romfs_root: Path | None,
+    *,
+    vanilla_raw: Path | None = None,
+    face_baseline_records: dict[str, FaceBaselineRecord] | None = None,
 ) -> set[tuple[int, int]]:
     roots = list(
         msb.protected_roots(
@@ -2381,10 +3389,17 @@ def _collect_protected_inodes_merge(
             include_romfs_root=True,
         )
     )
-    for sub in ("CNzh", "JPja", "Msg", "Layout", "UI"):
-        cand = van_base / sub
-        if cand.is_dir():
-            roots.append(cand)
+    for base_dir in _vanilla_face_candidate_roots(van_base, van_gd, vanilla_raw):
+        for sub in ("CNzh", "JPja", "Msg", "Layout", "UI"):
+            cand = base_dir / sub
+            if cand.is_dir():
+                roots.append(cand)
+    if face_baseline_records:
+        for rec in face_baseline_records.values():
+            if rec.exists and rec.resolved_path is not None:
+                fdir = rec.resolved_path.parent
+                if fdir.is_dir():
+                    roots.append(fdir)
     return msb.collect_file_inodes(roots)
 
 
@@ -2420,10 +3435,25 @@ def validate_merge_export_target(
             )
         except ValueError as exc:
             raise MergePathError(str(exc)) from exc
-        for sub in ("CNzh", "JPja", "Msg", "Layout", "UI"):
-            bdir = plan.vanilla_root / sub
-            if bdir.is_dir() and _paths_overlap(cand, bdir):
-                raise MergePathError(f"导出目录不能与原版基线子目录重叠：{cand} <-> {bdir}")
+        for base_dir in _vanilla_face_candidate_roots(
+            plan.vanilla_root, plan.vanilla_gamedata, plan.vanilla_raw
+        ):
+            for sub in ("CNzh", "JPja", "Msg", "Layout", "UI"):
+                bdir = base_dir / sub
+                if bdir.is_dir() and _paths_overlap(cand, bdir):
+                    raise MergePathError(f"导出目录不能与原版基线子目录重叠：{cand} <-> {bdir}")
+        for rec in plan.face_baseline_records.values():
+            if rec.exists and rec.resolved_path is not None:
+                face_dir = rec.resolved_path.parent
+                if _paths_overlap(cand, face_dir):
+                    raise MergePathError(
+                        f"导出目录不能与已解析的原版头像资源目录重叠：{cand} <-> {face_dir}"
+                    )
+                if face_dir.name.lower() == "textures" and face_dir.parent.name.lower() == "layout":
+                    if _paths_overlap(cand, face_dir.parent):
+                        raise MergePathError(
+                            f"导出目录不能与已解析的原版头像资源目录重叠：{cand} <-> {face_dir.parent}"
+                        )
 
     # Reject overlap with Mod A and Mod B (including raw path, resolved root, and parent of romfs/)
     forbidden_sources: list[tuple[str, Path]] = []
@@ -2461,28 +3491,58 @@ class _MergedLayeredView:
         van_base: Path,
         van_gd: Path,
         final_bins: dict[str, gb.BinFile],
+        *,
+        van_index: _VanillaPathIndex | None = None,
+        preloaded_vanilla_bins: dict[str, gb.BinFile] | None = None,
     ) -> None:
         self.van_base = van_base
         self.van_gd = van_gd
         self.final_bins = final_bins
+        self._final_by_low: dict[str, gb.BinFile] = {k.lower(): v for k, v in final_bins.items()}
+        self._van_index = van_index if van_index is not None else _VanillaPathIndex(van_base, van_gd)
         self._van_cache: dict[str, gb.BinFile | None] = {}
+        if preloaded_vanilla_bins:
+            for k, bf in preloaded_vanilla_bins.items():
+                low = k.lower()
+                if low.startswith("gamedata/"):
+                    self._van_cache[low[len("gamedata/"):]] = bf
+                else:
+                    self._van_cache[low] = bf
 
     def resolve_vanilla_bin(self, gd_rel: str) -> gb.BinFile | None:
-        if gd_rel not in self._van_cache:
-            vp = self.van_gd / gd_rel
-            if vp.is_file():
+        key = gd_rel.lower()
+        if key not in self._van_cache:
+            vp = find_vanilla_file(self.van_base, self.van_gd, f"GameData/{gd_rel}", van_index=self._van_index)
+            if vp is not None and vp.is_file():
                 try:
-                    self._van_cache[gd_rel] = gb.read_bin(vp)
+                    self._van_cache[key] = gb.read_bin(vp)
                 except Exception:
-                    self._van_cache[gd_rel] = None
+                    self._van_cache[key] = None
             else:
-                self._van_cache[gd_rel] = None
-        return self._van_cache[gd_rel]
+                self._van_cache[key] = None
+        return self._van_cache[key]
+
+    def resolve_vanilla_bin_strict(self, gd_rel: str) -> gb.BinFile | None:
+        """Strictly load vanilla `GameData/<gd_rel>`: returns None only if absent, raises on read/parse error."""
+        key = gd_rel.lower()
+        if key in self._van_cache and self._van_cache[key] is not None:
+            return self._van_cache[key]
+        vp = find_vanilla_file(self.van_base, self.van_gd, f"GameData/{gd_rel}", van_index=self._van_index)
+        if vp is None:
+            return None
+        try:
+            bf = gb.read_bin(vp)
+        except Exception as exc:
+            raise MergeValidationError(
+                f"校验阶段读取或解析原版 GameData/{gd_rel} 失败，无法确认定义是否被删除：{exc}"
+            ) from exc
+        self._van_cache[key] = bf
+        return bf
 
     def resolve_final_bin(self, gd_rel: str) -> gb.BinFile | None:
-        rel = f"GameData/{gd_rel}"
-        if rel in self.final_bins:
-            return self.final_bins[rel]
+        rel_low = f"gamedata/{gd_rel}".lower()
+        if rel_low in self._final_by_low:
+            return self._final_by_low[rel_low]
         return self.resolve_vanilla_bin(gd_rel)
 
     def resolve_table_ids(
@@ -2747,6 +3807,10 @@ def _validate_job_bin_standalone(
 def validate_merged_outputs_standalone(
     plan: MergePlan,
     final_bins: dict[str, tuple[bytes, gb.BinFile]],
+    *,
+    staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] | None = None,
+    warning_details_out: list[str] | None = None,
+    vanilla_bins: dict[str, gb.BinFile] | None = None,
 ) -> list[str]:
     """Validate final merged `.bin` files and cross-file references with zero open editor sessions."""
     errors: list[str] = []
@@ -2776,7 +3840,12 @@ def validate_merged_outputs_standalone(
             )
 
     # 3. Person.bin + Reliance.bin coordinated post-merge integrity (with all conflicts resolved)
-    view = _MergedLayeredView(plan.vanilla_root, plan.vanilla_gamedata, parsed_map)
+    view = _MergedLayeredView(
+        plan.vanilla_root,
+        plan.vanilla_gamedata,
+        parsed_map,
+        preloaded_vanilla_bins=vanilla_bins,
+    )
     if "GameData/Person.bin" in parsed_map or "GameData/Reliance.bin" in parsed_map:
         van_p_bf = view.resolve_vanilla_bin("Person.bin")
         van_r_bf = view.resolve_vanilla_bin("Reliance.bin")
@@ -3028,6 +4097,125 @@ def validate_merged_outputs_standalone(
                                 if lid in deleted_lids:
                                     errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了已删除的军团兵 LID：{lid}")
 
+    # 10. Terrain TID reference validation against final effective Terrain.bin
+    parsed_lower_all = {k.lower() for k in parsed_map}
+    tbin_modified = "gamedata/terrain.bin" in parsed_lower_all
+    if staged_terrains or tbin_modified:
+        final_tids = view.resolve_table_ids(("Terrain.bin",), "地形属性")
+        van_tids: set[str] | None = None
+        if tbin_modified:
+            tbin_plan = next((fp for k, fp in plan.files.items() if k.lower() == "gamedata/terrain.bin"), None)
+            try:
+                van_tbin_bf = view.resolve_vanilla_bin_strict("Terrain.bin")
+            except MergeValidationError as exc:
+                errors.append(str(exc))
+                van_tbin_bf = None
+            else:
+                if van_tbin_bf is not None:
+                    vtbl = van_tbin_bf.table("地形属性")
+                    van_tids = {r.key for r in vtbl.rows if r.key} if vtbl is not None else None
+                    if vtbl is None:
+                        errors.append("原版 Terrain.bin 缺少「地形属性」定义表，无法确认地形定义是否被删除")
+                elif tbin_plan is not None and tbin_plan.in_vanilla:
+                    errors.append("原版 Terrain.bin 已缺失或无法访问，无法确认地形定义是否被删除")
+            if final_tids is None and (tbin_plan is not None and tbin_plan.in_vanilla):
+                errors.append("合并后的 Terrain.bin 缺少「地形属性」定义表，无法完成地形引用完整性校验")
+        else:
+            van_tids = view.resolve_table_ids(("Terrain.bin",), "地形属性", vanilla_only=True)
+        deleted_tids = (van_tids - final_tids) if (van_tids is not None and final_tids is not None) else set()
+
+        def _record_deleted_tid_refs(rel_path: str, refs: list[tuple[str, str]]) -> None:
+            per_tid_first: dict[str, str] = {}
+            per_tid_cnt: dict[str, int] = {}
+            for loc_str, tid in refs:
+                if tid in deleted_tids:
+                    per_tid_first.setdefault(tid, loc_str)
+                    per_tid_cnt[tid] = per_tid_cnt.get(tid, 0) + 1
+            for tid in sorted(per_tid_first):
+                cnt = per_tid_cnt[tid]
+                first_loc = per_tid_first[tid]
+                if cnt == 1:
+                    errors.append(
+                        f"{rel_path} [{first_loc}] 引用了已在 Terrain.bin「地形属性」表中删除的地形 ID：{tid}"
+                    )
+                else:
+                    errors.append(
+                        f"{rel_path} [{first_loc}] 等共 {cnt} 处引用了已在 Terrain.bin「地形属性」表中删除的地形 ID：{tid}"
+                    )
+
+        unk_export_entries: list[tuple[str, str, str]] = []
+        staged_terr_map = staged_terrains or {}
+        for rel_path, (build_res, _vp) in sorted(staged_terr_map.items()):
+            if deleted_tids:
+                refs = mmt.collect_terrain_tid_references(
+                    build_res.expected_doc,
+                    modified_out_of_view_slots=build_res.modified_out_of_view_slots,
+                    include_all_out_of_view=build_res.is_new_file,
+                )
+                _record_deleted_tid_refs(rel_path, refs)
+            if final_tids is not None:
+                for loc_str, tid in build_res.introduced_tids:
+                    if not tid or tid in final_tids or tid in deleted_tids:
+                        continue
+                    unk_export_entries.append((rel_path, loc_str, tid))
+
+        if unk_export_entries:
+            agg_w, det_w, _by_f = _aggregate_unknown_tid_warnings(unk_export_entries, verb="使用了")
+            warnings.extend(agg_w)
+            if warning_details_out is not None:
+                warning_details_out.extend(det_w)
+
+        # 10b. When vanilla TIDs were deleted from Terrain.bin, strictly verify all unchanged & inherited vanilla terrains
+        if deleted_tids:
+            staged_lower = {k.lower() for k in staged_terr_map}
+            del_preview = ", ".join(sorted(deleted_tids)[:3])
+
+            # Fail closed on any vanilla Terrains/ directory scan or symlink issue (analysis or export stage)
+            seen_scan_err: set[str] = set()
+            for scan_err in list(plan.vanilla_terrain_scan_errors) + view._van_index.terrain_scan_issues():
+                if scan_err not in seen_scan_err:
+                    seen_scan_err.add(scan_err)
+                    errors.append(
+                        f"核验已删除地形定义（{del_preview}）的反向引用失败：{scan_err}"
+                    )
+
+            live_vanilla_terrains = dict(view._van_index.iter_matching(mmt.is_terrain_rel_path))
+            all_check_rels = sorted(set(live_vanilla_terrains) | set(plan.vanilla_terrain_rels))
+            for rel_path in all_check_rels:
+                if rel_path.lower() in staged_lower:
+                    continue
+                tp = live_vanilla_terrains.get(rel_path)
+                if tp is None:
+                    tp = find_vanilla_file(
+                        plan.vanilla_root, plan.vanilla_gamedata, rel_path, van_index=view._van_index
+                    )
+                if tp is None or not tp.is_file():
+                    errors.append(
+                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时缺失或无法访问"
+                    )
+                    continue
+                try:
+                    raw_bytes = tp.read_bytes()
+                except OSError as exc:
+                    errors.append(
+                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时读取失败：{exc}"
+                    )
+                    continue
+                try:
+                    vdoc = mmt.parse_terrain_strict(raw_bytes, rel_path=rel_path, side_label="原版地形")
+                except mmt.TerrainBlockError as exc:
+                    errors.append(
+                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时解析失败：{exc.reason}"
+                    )
+                    continue
+                except Exception as exc:
+                    errors.append(
+                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时校验失败：{exc}"
+                    )
+                    continue
+                vrefs = mmt.collect_terrain_tid_references(mmt._parsed_to_expected(vdoc))
+                _record_deleted_tid_refs(rel_path, vrefs)
+
     if errors:
         preview = "\n".join(f"• {e}" for e in errors[:12])
         tail = f"\n…等共 {len(errors)} 处校验错误" if len(errors) > 12 else ""
@@ -3208,7 +4396,11 @@ def export_merge(
             f"尚有 {len(unresolved)} 项冲突未解决，无法导出：" + "；".join(unresolved[:5])
         )
 
-    # 2. Verify inputs on disk have not changed since analysis
+    # 2. Guard against silent baseline RomFS swap & verify inputs on disk have not changed since analysis
+    if romfs_root is not None and not _same_optional_root(Path(romfs_root), plan.romfs_root):
+        raise MergeStaleInputError(
+            "导出参数指定的只读 RomFS 目录与分析阶段不一致，禁止静默切换来源，请重新点击「分析」后再导出。"
+        )
     drifts = verify_inputs_unchanged(plan)
     if drifts:
         preview = "\n".join(f"• {d}" for d in drifts[:8])
@@ -3217,7 +4409,7 @@ def export_merge(
         )
 
     # 3. Target directory validation (protection, overlap, G0, emptiness, no double romfs)
-    eff_romfs = Path(romfs_root) if romfs_root is not None else plan.romfs_root
+    eff_romfs = plan.romfs_root
     raw_dir, out_romfs, deliver_into_selected = validate_merge_export_target(
         plan,
         Path(target),
@@ -3225,7 +4417,13 @@ def export_merge(
     )
     raw_dir_existed = raw_dir.exists()
     orig_raw_fs_id = msb.dir_fs_id(raw_dir) if raw_dir_existed else None
-    van_inodes = _collect_protected_inodes_merge(plan.vanilla_root, plan.vanilla_gamedata, eff_romfs)
+    van_inodes = _collect_protected_inodes_merge(
+        plan.vanilla_root,
+        plan.vanilla_gamedata,
+        eff_romfs,
+        vanilla_raw=plan.vanilla_raw,
+        face_baseline_records=plan.face_baseline_records,
+    )
     van_index = _VanillaPathIndex(plan.vanilla_root, plan.vanilla_gamedata)
 
     def _make_resolver(rel_path: str) -> Callable[[dict[str, Any]], str | None]:
@@ -3244,7 +4442,10 @@ def export_merge(
     # 4. Recompute every output file cleanly from original disk inputs using typed values
     staged_bytes: dict[str, bytes] = {}
     staged_bins: dict[str, tuple[bytes, gb.BinFile]] = {}
+    staged_vanilla_bins: dict[str, gb.BinFile] = {}
     staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]] = {}
+    staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] = {}
+    staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]] = {}
     reverted_paths: list[str] = []
 
     p_rel = "GameData/Person.bin"
@@ -3357,6 +4558,65 @@ def export_merge(
                 staged_bytes[rel_posix] = build_res.zst_bytes
             continue
 
+        if fp.category == "terrain":
+            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel_posix, van_index=van_index)
+            van_bytes = vp.read_bytes() if vp is not None else None
+            a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else None
+            b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else None
+            try:
+                t_res = mmt.build_merged_terrain(
+                    rel_posix,
+                    van_bytes,
+                    a_bytes,
+                    b_bytes,
+                    choices,
+                )
+            except mmt.TerrainUnresolvedConflictError as exc:
+                raise MergeConflictUnresolvedError(str(exc)) from exc
+            except mmt.TerrainBlockError as exc:
+                raise MergeBlockedError(str(exc)) from exc
+            except Exception as exc:
+                raise MergeValidationError(f"构建合并地形失败 ({rel_posix})：{exc}") from exc
+            staged_terrains[rel_posix] = (t_res, vp)
+            if t_res.omitted:
+                reverted_paths.append(rel_posix)
+            else:
+                assert t_res.json_bytes is not None
+                staged_bytes[rel_posix] = t_res.json_bytes
+            continue
+
+        if fp.category == "face":
+            base_rec = plan.face_baseline_records.get(rel_posix)
+            if base_rec is None:
+                raise MergeStaleInputError(f"缺少头像包 {rel_posix} 的分析基线记录，请重新点击「分析」后再导出")
+            if base_rec.tier == "error":
+                raise MergeBlockedError(base_rec.error or f"头像包 {rel_posix} 基线来源异常")
+            vp = base_rec.resolved_path if base_rec.exists else None
+            van_bytes = vp.read_bytes() if vp is not None else None
+            a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else None
+            b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else None
+            try:
+                f_res = mmf.build_merged_face_arc(
+                    rel_posix,
+                    van_bytes,
+                    a_bytes,
+                    b_bytes,
+                    choices,
+                )
+            except mmf.FaceUnresolvedConflictError as exc:
+                raise MergeConflictUnresolvedError(str(exc)) from exc
+            except mmf.FaceBlockError as exc:
+                raise MergeBlockedError(str(exc)) from exc
+            except Exception as exc:
+                raise MergeValidationError(f"构建合并头像包失败 ({rel_posix})：{exc}") from exc
+            staged_faces[rel_posix] = (f_res, vp)
+            if f_res.omitted:
+                reverted_paths.append(rel_posix)
+            else:
+                assert f_res.zst_bytes is not None
+                staged_bytes[rel_posix] = f_res.zst_bytes
+            continue
+
         if fp.category == "resource":
             if fp.strategy in ("copy_a", "copy_same"):
                 blob = a_disk_p.read_bytes()
@@ -3390,6 +4650,7 @@ def export_merge(
             raise MergeStaleInputError(f"原版基线文件已缺失：{rel_posix}")
         van_bytes = vp.read_bytes()
         van_bf = gb.read_bin(van_bytes)
+        staged_vanilla_bins[rel_posix] = van_bf
 
         if fp.strategy == "copy_a" and fp.conflict_count == 0:
             blob = a_disk_p.read_bytes()
@@ -3438,7 +4699,14 @@ def export_merge(
 
     # 5. Standalone post-merge validation (works with zero editor sessions open)
     _check_cancelled()
-    val_warnings = validate_merged_outputs_standalone(plan, staged_bins)
+    val_warning_details: list[str] = []
+    val_warnings = validate_merged_outputs_standalone(
+        plan,
+        staged_bins,
+        staged_terrains=staged_terrains,
+        warning_details_out=val_warning_details,
+        vanilla_bins=staged_vanilla_bins,
+    )
 
     # 6. Build in sibling temp dir, readback-verify EVERY choice, then deliver atomically
     tmp_parent = raw_dir.parent
@@ -3487,14 +4755,28 @@ def export_merge(
                 readback_bins[rel_posix] = gb.read_bin(disk_bytes)
 
         for rel_posix, (build_res, vp) in sorted(staged_msbt.items()):
-            staged_p = None if build_res.omitted else (stage_romfs / rel_posix)
+            staged_p = stage_romfs / rel_posix
             try:
                 mmm.verify_msbt_readback(rel_posix, staged_p, build_res, van_path=vp)
             except Exception as exc:
                 raise MergeValidationError(str(exc)) from exc
 
+        for rel_posix, (t_res, vp) in sorted(staged_terrains.items()):
+            staged_p = stage_romfs / rel_posix
+            try:
+                mmt.verify_terrain_readback(rel_posix, staged_p, t_res, van_path=vp)
+            except Exception as exc:
+                raise MergeValidationError(str(exc)) from exc
+
+        for rel_posix, (f_res, vp) in sorted(staged_faces.items()):
+            staged_p = stage_romfs / rel_posix
+            try:
+                mmf.verify_face_arc_readback(rel_posix, staged_p, f_res, van_path=vp)
+            except Exception as exc:
+                raise MergeValidationError(str(exc)) from exc
+
         for cid, citem in plan.conflicts.items():
-            if citem.table == "MSBT":
+            if citem.table in ("MSBT", "地形", "头像"):
                 continue
             ch = choices[cid]
             expected_val = (
@@ -3545,6 +4827,15 @@ def export_merge(
                 raise MergePathError(f"导出目标路径已存在：{out_romfs}")
             os.rename(stage_romfs, out_romfs)
 
+        fmt_parts = ["二进制"]
+        if staged_msbt:
+            fmt_parts.append("MSBT")
+        if staged_terrains:
+            fmt_parts.append("地形")
+        if staged_faces:
+            fmt_parts.append("头像")
+        fmt_label = "/".join(fmt_parts) + "格式"
+
         return {
             "target": out_romfs,
             "files": [str(out_romfs / rel) for rel in written_rels],
@@ -3554,9 +4845,10 @@ def export_merge(
             "resolved_conflicts": len(plan.conflicts),
             "auto_merged": plan.auto_count,
             "validation_summary": (
-                f"{'二进制/MSBT 格式' if staged_msbt else '二进制格式'}、引用完整性及 {len(plan.conflicts)} 项冲突回读核对全部通过"
+                f"{fmt_label}、引用完整性及 {len(plan.conflicts)} 项冲突回读核对全部通过"
             ),
             "warnings": val_warnings,
+            "warning_details": val_warning_details,
         }
     except BaseException:
         if created_raw_dir and not raw_dir_existed:

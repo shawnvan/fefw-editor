@@ -1218,19 +1218,21 @@ class MsbtMergeGuiSmokeTests(unittest.TestCase):
             raise AssertionError(f"Unexpected modal dialog {name} called with args={args!r}")
         return _boom
 
-    def _pump_tk(self, app: tk.Misc, steps: int = 8) -> None:
-        for _ in range(steps):
-            app.update()
-            time.sleep(0.01)
+    def _pump_tk(self, app: tk.Misc) -> None:
+        # Use non-blocking Tcl dooneevent(DONT_WAIT) so consecutive Tk roots on macOS never block in AppKit.
+        flags = tk._tkinter.ALL_EVENTS | tk._tkinter.DONT_WAIT
+        for _ in range(64):
+            if not app.tk.dooneevent(flags):
+                break
 
     def _wait_idle(self, app: tk.Misc, frame, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            app.update()
-            if not frame._is_busy():
-                return
+        while frame._is_busy():
+            if time.monotonic() > deadline:
+                raise AssertionError("Timed out waiting for background analysis/export worker")
+            self._pump_tk(app)
             time.sleep(0.02)
-        raise AssertionError("Timed out waiting for background analysis/export worker")
+        self._pump_tk(app)
 
     def test_gui_mixed_bin_msbt_workflow_details_filters_batch_undo_and_stale_guard(self) -> None:
         """GUI smoke: mixed BIN+MSBT conflicts, multiline detail/dialog, filter, selection-only batch, undo, stale re-analyze."""

@@ -226,6 +226,7 @@ class ModViewerApp(tk.Tk):
         self._sidebar_visible = True
         self._nav_buttons: dict[str, ttk.Button] = {}
 
+        self._vanilla_raw_dir: Path = Path(vanilla_dir) if vanilla_dir else (HERE / "GameData")
         self.vanilla_dir = mp._find_vanilla_gamedata(vanilla_dir) if vanilla_dir else (HERE / "GameData")
         default_mod_root = ic.default_mod_dir()
         if mod_dir is not None:
@@ -1090,16 +1091,18 @@ class ModViewerApp(tk.Tk):
         )
         if editors and not self._confirm_discard_unsaved("切换基线目录", editors=editors):
             return False
-        new_van_gd = mp._find_vanilla_gamedata(path)
+        raw_van = Path(path)
+        new_van_gd = mp._find_vanilla_gamedata(raw_van)
         staged = self._stage_editor_sessions(new_van_gd, self.mod_dir)
         self._commit_editor_sessions(staged)
+        self._vanilla_raw_dir = raw_van
         self.vanilla_dir = new_van_gd
         self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir, 26)}")
         self._bin_cache.clear()
         self._diff_cache.clear()
         self._sync_global_action_buttons()
         if self._merge_frame is not None:
-            self._merge_frame.set_vanilla_dir(self.vanilla_dir)
+            self._merge_frame.set_vanilla_dir(self._vanilla_raw_dir)
         if self._mode.get() == "diff":
             self._reload()
         if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
@@ -1144,7 +1147,23 @@ class ModViewerApp(tk.Tk):
             self._reload()
         return True
 
-    def set_romfs_dir(self, path: Path | None) -> None:
+    def set_romfs_dir(self, path: Path | None) -> bool:
+        if self._merge_frame is not None and self._merge_frame.is_exporting():
+            messagebox.showinfo(
+                "提示",
+                "Mod 合并正在导出，请等待完成后再切换游戏素材目录 (RomFS)。",
+                parent=self,
+            )
+            # Roll back any sub-editor that updated its own resolver prior to calling on_romfs_change
+            for ed in (
+                self._person_editor,
+                self._item_editor,
+                self._skill_editor,
+                self._job_editor,
+            ):
+                if ed is not None:
+                    ed.set_romfs_dir(self._romfs_dir, notify_parent=False)
+            return False
         self._romfs_dir = path if (path and path.is_dir()) else None
         save_ui_settings(
             self._theme_key.get(),
@@ -1161,6 +1180,7 @@ class ModViewerApp(tk.Tk):
             self._job_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
         if self._merge_frame is not None:
             self._merge_frame.set_romfs_dir(self._romfs_dir)
+        return True
 
     def _pick_vanilla(self) -> None:
         picked = filedialog.askdirectory(title="选择原版目录（或 GameData 目录）", initialdir=str(HERE))
@@ -1206,7 +1226,7 @@ class ModViewerApp(tk.Tk):
                     self._body,
                     self.palette,
                     self.status_var.set,
-                    vanilla_dir=self.vanilla_dir,
+                    vanilla_dir=self._vanilla_raw_dir,
                     active_mod_dir=self.mod_dir,
                     romfs_dir=self._romfs_dir,
                     get_unsaved_parts=self._unsaved_editor_parts,

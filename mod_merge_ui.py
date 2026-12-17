@@ -1,6 +1,8 @@
 """mod_merge_ui.py - Tkinter UI frame for the Mod Workbench 'Mod 合并' page."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import io
 from pathlib import Path
 import queue
 import threading
@@ -9,7 +11,9 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 import mod_merge as mm
+import mod_merge_face as mmf
 import mod_merge_msbt as mmm
+import mod_merge_terrain as mmt
 import mod_project as mp
 from mod_ui_theme import ScrolledTreeview, style_text_widget
 
@@ -80,6 +84,37 @@ class ModMergeFrame(ttk.Frame):
         self._poll_after_id: str | None = None
         self._export_poll_after_id: str | None = None
         self._last_export_result: dict[str, Any] | None = None
+        self._has_pending_romfs_dir = False
+        self._pending_romfs_dir: Path | None = None
+
+        # Face texture preview state (bounded LRU cache, single bounded worker thread, coalesced latest request)
+        self._face_preview_cache_max = 48
+        self._face_preview_cache: OrderedDict[tuple[Any, ...], mmf.DecodedFacePreview] = OrderedDict()
+        self._face_preview_queue: queue.Queue[
+            tuple[int, int, str, dict[str, tuple[tuple[Any, ...] | None, mmf.DecodedFacePreview | None]]]
+        ] = queue.Queue()
+        self._face_preview_cond = threading.Condition()
+        self._face_preview_pending_job: tuple[
+            int, int, str, str, str, str, dict[str, tuple[tuple[Any, ...], Path, str, str]]
+        ] | None = None
+        self._face_preview_worker_thread: threading.Thread | None = None
+        self._face_preview_worker_starts = 0
+        self._face_preview_stop = False
+        self._face_preview_req_seq = 0
+        self._face_preview_loading = False
+        self._face_preview_poll_after_id: str | None = None
+        self._face_preview_item_iid: str | None = None
+        self._face_preview_results: dict[str, mmf.DecodedFacePreview | None] = {
+            "base": None,
+            "a": None,
+            "b": None,
+        }
+        self._face_preview_photos: dict[str, tk.PhotoImage | None] = {
+            "base": None,
+            "a": None,
+            "b": None,
+        }
+        self._face_zoom_windows: list[tk.Toplevel] = []
 
         # Filter variables
         self._only_conflicts_var = tk.BooleanVar(value=False)
@@ -148,12 +183,20 @@ class ModMergeFrame(ttk.Frame):
             wraplength=1120,
             justify="left",
         )
+        self._notice_bar = ttk.Frame(src_card, style="Card.TFrame")
         self._baseline_notice_lbl = ttk.Label(
-            src_card,
+            self._notice_bar,
             text="",
             style="Muted.TLabel",
-            wraplength=1120,
+            wraplength=980,
             justify="left",
+        )
+        self._baseline_notice_lbl.pack(side="left", fill="x", expand=True, anchor="w")
+        self._btn_view_warnings = ttk.Button(
+            self._notice_bar,
+            text="查看全部警告…",
+            style="Small.TButton",
+            command=self._open_warnings_dialog,
         )
 
         # 2. Summary bar (always computed across ALL files)
@@ -275,8 +318,77 @@ class ModMergeFrame(ttk.Frame):
         self.item_tree.bind("<<TreeviewSelect>>", self._on_item_select)
         self.item_tree.bind("<Double-1>", lambda _e: self._open_full_value_dialog())
 
+        # Face portrait three-way visual comparison panel (shown only when a face texture item is selected)
+        self._face_preview_frame = ttk.Frame(right, style="Section.TFrame", padding=(8, 6))
+        fp_hdr = ttk.Frame(self._face_preview_frame, style="Card.TFrame")
+        fp_hdr.pack(fill="x", pady=(0, 4))
+        ttk.Label(fp_hdr, text="头像贴图三图对比（点击缩略图可放大）", style="SectionTitle.TLabel").pack(side="left")
+        self._face_zoom_all_btn = ttk.Button(
+            fp_hdr,
+            text="放大对比查看…",
+            style="Small.TButton",
+            command=lambda: self.open_face_zoom_dialog(None),
+        )
+        self._face_zoom_all_btn.pack(side="right")
+
+        self._face_result_lbl = ttk.Label(
+            self._face_preview_frame,
+            text="",
+            style="Card.TLabel",
+            wraplength=920,
+            justify="left",
+        )
+        self._face_result_lbl.pack(fill="x", anchor="w", pady=(0, 4))
+
+        fp_cards = ttk.Frame(self._face_preview_frame, style="Card.TFrame")
+        fp_cards.pack(fill="x")
+        for col_i in range(3):
+            fp_cards.columnconfigure(col_i, weight=1, uniform="face_col")
+
+        self._face_slots: dict[str, dict[str, Any]] = {}
+        for col_i, (skey, stitle) in enumerate((("base", "原版"), ("a", "Mod A"), ("b", "Mod B"))):
+            card = ttk.Frame(fp_cards, style="Card.TFrame", padding=(6, 4))
+            card.grid(row=0, column=col_i, sticky="nsew", padx=(0 if col_i == 0 else 6, 0))
+            hdr_r = ttk.Frame(card, style="Card.TFrame")
+            hdr_r.pack(fill="x")
+            title_lbl = ttk.Label(hdr_r, text=stitle, style="SectionTitle.TLabel")
+            title_lbl.pack(side="left")
+            zoom_btn = ttk.Button(
+                hdr_r,
+                text="放大",
+                style="Small.TButton",
+                command=lambda k=skey: self.open_face_zoom_dialog(k),
+            )
+            zoom_btn.pack(side="right")
+            src_lbl = ttk.Label(card, text="", style="Muted.TLabel", wraplength=260, justify="left")
+            src_lbl.pack(anchor="w", pady=(2, 2))
+            img_lbl = tk.Label(
+                card,
+                text="",
+                width=22,
+                height=7,
+                wraplength=150,
+                justify="center",
+                relief="solid",
+                borderwidth=1,
+                cursor="hand2",
+            )
+            img_lbl.pack(pady=(2, 2))
+            img_lbl.bind("<Button-1>", lambda _e, k=skey: self.open_face_zoom_dialog(k))
+            meta_lbl = ttk.Label(card, text="", style="Muted.TLabel", wraplength=260, justify="left")
+            meta_lbl.pack(anchor="w")
+            self._face_slots[skey] = {
+                "card": card,
+                "title": title_lbl,
+                "source": src_lbl,
+                "image": img_lbl,
+                "meta": meta_lbl,
+                "zoom_btn": zoom_btn,
+            }
+
         # Full-value / blocker detail panel at bottom
         det_hdr = ttk.Frame(right, style="Card.TFrame")
+        self._det_hdr_frame = det_hdr
         det_hdr.pack(fill="x", pady=(6, 2))
         ttk.Label(det_hdr, text="完整内容 / 阻断原因", style="SectionTitle.TLabel").pack(side="left")
         self._full_val_btn = ttk.Button(
@@ -309,6 +421,97 @@ class ModMergeFrame(ttk.Frame):
         self._sum_blocker_lbl.configure(foreground=self.palette["danger"])
         self._sum_auto_lbl.configure(foreground=self.palette["added"])
         style_text_widget(self.detail_text, self.palette, ("TkFixedFont", 11))
+        img_bg = self.palette.get("panel_bg", self.palette.get("bg", "#1e1e1e"))
+        img_fg = self.palette.get("muted", self.palette.get("fg", "#cccccc"))
+        for slot in self._face_slots.values():
+            slot["image"].configure(bg=img_bg, fg=img_fg)
+
+    def _cancel_face_preview_poll(self) -> None:
+        if self._face_preview_poll_after_id is not None:
+            try:
+                self.after_cancel(self._face_preview_poll_after_id)
+            except tk.TclError:
+                pass
+            self._face_preview_poll_after_id = None
+
+    def _clear_face_preview_state(
+        self,
+        *,
+        clear_cache: bool = True,
+        close_zooms: bool = False,
+        stop_worker: bool = False,
+    ) -> None:
+        self._face_preview_req_seq += 1
+        self._face_preview_loading = False
+        self._face_preview_item_iid = None
+        self._cancel_face_preview_poll()
+        with self._face_preview_cond:
+            self._face_preview_pending_job = None
+            if stop_worker:
+                self._face_preview_stop = True
+            self._face_preview_cond.notify_all()
+        while True:
+            try:
+                self._face_preview_queue.get_nowait()
+            except queue.Empty:
+                break
+        for k in ("base", "a", "b"):
+            self._face_preview_results[k] = None
+            self._face_preview_photos[k] = None
+        if clear_cache:
+            self._face_preview_cache.clear()
+        if close_zooms:
+            for win in list(self._face_zoom_windows):
+                try:
+                    if win.winfo_exists():
+                        win.destroy()
+                except tk.TclError:
+                    pass
+            self._face_zoom_windows.clear()
+
+    def _ensure_face_preview_worker(self) -> None:
+        with self._face_preview_cond:
+            if self._face_preview_stop:
+                return
+            if self._face_preview_worker_thread is not None and self._face_preview_worker_thread.is_alive():
+                return
+            t = threading.Thread(target=self._face_preview_worker_loop, daemon=True)
+            self._face_preview_worker_thread = t
+            self._face_preview_worker_starts += 1
+            t.start()
+
+    def _face_preview_worker_loop(self) -> None:
+        while True:
+            with self._face_preview_cond:
+                while not self._face_preview_stop and self._face_preview_pending_job is None:
+                    self._face_preview_cond.wait()
+                if self._face_preview_stop:
+                    return
+                job = self._face_preview_pending_job
+                self._face_preview_pending_job = None
+            if job is None:
+                continue
+            gen, req_seq, iid, rel_path, sarc_entry, tex_name, side_jobs = job
+            out: dict[str, tuple[tuple[Any, ...] | None, mmf.DecodedFacePreview | None]] = {}
+            aborted = False
+            for side, (ckey, arc_p, slbl, exp_sha) in side_jobs.items():
+                if self._face_preview_stop or gen != self._analysis_gen or req_seq != self._face_preview_req_seq:
+                    aborted = True
+                    break
+                res = mmf.decode_face_texture_from_disk(
+                    arc_p,
+                    sarc_entry,
+                    tex_name,
+                    rel_path=rel_path,
+                    side_label=slbl,
+                    expected_file_sha256=exp_sha or None,
+                )
+                out[side] = (ckey, res)
+            if not aborted and not self._face_preview_stop and gen == self._analysis_gen and req_seq == self._face_preview_req_seq:
+                self._face_preview_queue.put((gen, req_seq, iid, out))
+
+    def is_face_preview_loading(self) -> bool:
+        return self._face_preview_loading
 
     def _cancel_poll(self) -> None:
         if self._poll_after_id is not None:
@@ -333,6 +536,7 @@ class ModMergeFrame(ttk.Frame):
         self._analysis_gen += 1
         self._analyzing = False
         self._cancel_poll()
+        self._clear_face_preview_state(clear_cache=True, close_zooms=cancel_export)
         if cancel_export:
             if self._export_cancel_event is not None:
                 self._export_cancel_event.set()
@@ -348,17 +552,21 @@ class ModMergeFrame(ttk.Frame):
         if self._exporting:
             return
         self._invalidate_in_flight(cancel_export=False)
+        self._clear_face_preview_state(clear_cache=True, close_zooms=True)
         self._plan = None
         self._choices.clear()
         self._selected_file_filter = None
         self._last_export_result = None
         self._pending_export_notice = None
+        self._hide_face_preview_panel()
         self._refresh_summary_and_views()
 
     def on_shown(self) -> None:
         self._is_visible = True
         self.refresh_unsaved_notice()
         self._sync_busy_controls()
+        if self._plan is not None and not self._analyzing:
+            self._on_item_select()
         if self._pending_export_notice is not None:
             kind, title, body = self._pending_export_notice
             self._pending_export_notice = None
@@ -369,6 +577,7 @@ class ModMergeFrame(ttk.Frame):
 
     def on_hidden(self) -> None:
         self._is_visible = False
+        self._clear_face_preview_state(clear_cache=False, close_zooms=False)
         # Analysis is read-only and may safely drop stale results when leaving the page;
         # disk-writing export keeps running and polling so state and results are never lost.
         if self._analyzing:
@@ -380,6 +589,7 @@ class ModMergeFrame(ttk.Frame):
     def destroy(self) -> None:
         self._is_visible = False
         self._invalidate_in_flight(cancel_export=True)
+        self._clear_face_preview_state(clear_cache=True, close_zooms=True, stop_worker=True)
         super().destroy()
 
     # ------------------------------------------------------------------ External sync from ModViewerApp
@@ -405,7 +615,28 @@ class ModMergeFrame(ttk.Frame):
         self.refresh_unsaved_notice()
 
     def set_romfs_dir(self, romfs_dir: Path | None) -> None:
-        self._romfs_dir = Path(romfs_dir) if romfs_dir is not None else None
+        new_romfs = Path(romfs_dir) if romfs_dir is not None else None
+        if self._exporting:
+            self._has_pending_romfs_dir = True
+            self._pending_romfs_dir = new_romfs
+            return
+        self._has_pending_romfs_dir = False
+        self._pending_romfs_dir = None
+        if new_romfs != self._romfs_dir:
+            self._romfs_dir = new_romfs
+            self.clear_plan()
+            self._refresh_source_labels()
+
+    def _apply_pending_romfs_dir_if_any(self) -> None:
+        if not self._has_pending_romfs_dir or self._exporting:
+            return
+        pending = self._pending_romfs_dir
+        self._has_pending_romfs_dir = False
+        self._pending_romfs_dir = None
+        if pending != self._romfs_dir:
+            self._romfs_dir = pending
+            self.clear_plan()
+            self._refresh_source_labels()
 
     def set_mod_a(self, path: Path | None, *, user_selected: bool = True) -> None:
         if self._exporting:
@@ -426,7 +657,10 @@ class ModMergeFrame(ttk.Frame):
 
     # ------------------------------------------------------------------ Source pickers & notices
     def _refresh_source_labels(self) -> None:
-        self._van_lbl.configure(text=f"原版基线：{_short_dir(self._vanilla_dir, 42)}")
+        van_txt = f"原版基线：{_short_dir(self._vanilla_dir, 36)}"
+        if self._romfs_dir is not None:
+            van_txt += f"  |  只读 RomFS：{_short_dir(self._romfs_dir, 32)}"
+        self._van_lbl.configure(text=van_txt)
         self._mod_a_lbl.configure(text=_short_dir(self._mod_a_dir, 64))
         self._mod_b_lbl.configure(text=_short_dir(self._mod_b_dir, 64))
         self._sync_busy_controls()
@@ -676,19 +910,23 @@ class ModMergeFrame(ttk.Frame):
         if err is not None:
             if isinstance(err, mm.MergeCancelledError):
                 self._set_status(str(err))
+                self._apply_pending_romfs_dir_if_any()
                 return
             self._set_status(f"导出合并 RomFS 失败：{err}")
             if self._is_visible:
                 messagebox.showerror("导出合并 RomFS 失败", str(err), parent=self)
             else:
                 self._pending_export_notice = ("error", "导出合并 RomFS 失败", str(err))
+            self._apply_pending_romfs_dir_if_any()
             return
 
         assert res is not None
         self._handle_export_success(res)
+        self._apply_pending_romfs_dir_if_any()
 
     def _handle_export_success(self, res: dict[str, Any]) -> None:
         self._last_export_result = res
+        self._refresh_notice_bar()
         n_written = int(res.get("written_count", 0))
         reverted = res.get("reverted_paths") or []
         val_sum = str(res.get("validation_summary", "校验通过"))
@@ -703,8 +941,10 @@ class ModMergeFrame(ttk.Frame):
             lines.append(f"恢复为原版未输出：{len(reverted)} 个（{', '.join(reverted[:5])}）")
         warns = res.get("warnings") or []
         if warns:
-            lines.append("\n注意事项：")
+            lines.append(f"\n注意事项（共 {len(warns)} 条）：")
             lines.extend(f"• {w}" for w in warns[:6])
+            if len(warns) > 6:
+                lines.append(f"…其余 {len(warns) - 6} 条警告已省略，可在合并页点击「查看全部警告」查看完整明细。")
         body = "\n".join(lines)
         if self._is_visible:
             messagebox.showinfo("导出合并 RomFS 完成", body, parent=self)
@@ -723,10 +963,14 @@ class ModMergeFrame(ttk.Frame):
         self.refresh_unsaved_notice()
         self._analysis_gen += 1
         gen = self._analysis_gen
+        self._clear_face_preview_state(clear_cache=True, close_zooms=True)
+        self._hide_face_preview_panel()
         self._analyzing = True
         self._plan = None
         self._choices.clear()
         self._selected_file_filter = None
+        self._last_export_result = None
+        self._pending_export_notice = None
         self._refresh_summary_and_views()
         self._sync_busy_controls()
         self._set_status("正在后台分析两个 Mod 与原版基线的差异与冲突…")
@@ -811,8 +1055,76 @@ class ModMergeFrame(ttk.Frame):
         if choice == mm.CHOICE_BASE:
             if item.table == "MSBT" and item.base_absent:
                 return mmm.MSBT_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
+            if item.table == "地形" and item.base_absent:
+                return mmt.TERRAIN_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
+            if item.table == "头像" and item.base_absent:
+                return mmf.FACE_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
             return mm.format_value_short(item.base_val), "已恢复原版", "resolved"
         return "（待选择）", "待解决冲突", "conflict"
+
+    def _refresh_notice_bar(self) -> None:
+        plan = self._plan
+        if plan is None:
+            if self._notice_bar.winfo_manager():
+                self._notice_bar.pack_forget()
+            return
+
+        base_parts = list(plan.baseline_notices)
+        plan_warns = list(plan.warnings)
+        plan_details = list(getattr(plan, "warning_details", []) or [])
+        has_exported = self._last_export_result is not None
+        last_res = self._last_export_result or {}
+        exp_warns = list(last_res.get("warnings") or [])
+        exp_details = list(last_res.get("warning_details") or [])
+
+        banner_parts: list[str] = []
+        if base_parts:
+            banner_parts.append("基线提示：" + " ".join(base_parts))
+
+        max_preview = 3
+        if has_exported:
+            if exp_warns:
+                preview_items = [mm.format_value_short(w, 120) for w in exp_warns[:max_preview]]
+                cnt_desc = f"共 {len(exp_warns)} 项"
+                if len(exp_details) > len(exp_warns):
+                    cnt_desc += f" / {len(exp_details)} 处明细"
+                if plan_warns:
+                    cnt_desc += f"；分析阶段 {len(plan_warns)} 项"
+                warn_line = f"最近导出警告（{cnt_desc}）：" + "；".join(preview_items)
+                if len(exp_warns) > max_preview:
+                    warn_line += f"；…其余 {len(exp_warns) - max_preview} 项请点击「查看全部警告」"
+                banner_parts.append(warn_line)
+                self._btn_view_warnings.configure(text=f"查看全部警告 ({len(exp_warns)})")
+                if not self._btn_view_warnings.winfo_manager():
+                    self._btn_view_warnings.pack(side="right", padx=(8, 0), anchor="n")
+            elif plan_warns:
+                banner_parts.append(f"最近导出 0 项警告（分析阶段提示 {len(plan_warns)} 项，可点击右侧查看）")
+                self._btn_view_warnings.configure(text=f"查看全部警告 ({len(plan_warns)})")
+                if not self._btn_view_warnings.winfo_manager():
+                    self._btn_view_warnings.pack(side="right", padx=(8, 0), anchor="n")
+            elif self._btn_view_warnings.winfo_manager():
+                self._btn_view_warnings.pack_forget()
+        elif plan_warns:
+            preview_items = [mm.format_value_short(w, 120) for w in plan_warns[:max_preview]]
+            cnt_desc = f"共 {len(plan_warns)} 项"
+            if len(plan_details) > len(plan_warns):
+                cnt_desc += f" / {len(plan_details)} 处明细"
+            warn_line = f"分析警告（{cnt_desc}）：" + "；".join(preview_items)
+            if len(plan_warns) > max_preview:
+                warn_line += f"；…其余 {len(plan_warns) - max_preview} 项请点击「查看全部警告」"
+            banner_parts.append(warn_line)
+            self._btn_view_warnings.configure(text=f"查看全部警告 ({len(plan_warns)})")
+            if not self._btn_view_warnings.winfo_manager():
+                self._btn_view_warnings.pack(side="right", padx=(8, 0), anchor="n")
+        elif self._btn_view_warnings.winfo_manager():
+            self._btn_view_warnings.pack_forget()
+
+        if banner_parts:
+            self._baseline_notice_lbl.configure(text="\n".join(banner_parts))
+            if not self._notice_bar.winfo_manager():
+                self._notice_bar.pack(fill="x", anchor="w", pady=(3, 0))
+        elif self._notice_bar.winfo_manager():
+            self._notice_bar.pack_forget()
 
     def _refresh_summary_and_views(self) -> None:
         plan = self._plan
@@ -821,8 +1133,6 @@ class ModMergeFrame(ttk.Frame):
             self._sum_auto_lbl.configure(text="自动合并项：0")
             self._sum_conflict_lbl.configure(text="待解决冲突：0")
             self._sum_blocker_lbl.configure(text="阻断项：0")
-            if self._baseline_notice_lbl.winfo_manager():
-                self._baseline_notice_lbl.pack_forget()
         else:
             unresolved = plan.unresolved_count(self._choices)
             self._sum_files_lbl.configure(text=f"涉及文件：{plan.total_files_count}")
@@ -831,14 +1141,8 @@ class ModMergeFrame(ttk.Frame):
                 text=f"待解决冲突：{unresolved} / {plan.conflict_count}"
             )
             self._sum_blocker_lbl.configure(text=f"阻断项：{plan.blocker_count}")
-            notices = list(plan.baseline_notices) + list(plan.warnings)
-            if notices:
-                self._baseline_notice_lbl.configure(text="基线提示：" + " ".join(notices))
-                if not self._baseline_notice_lbl.winfo_manager():
-                    self._baseline_notice_lbl.pack(anchor="w", pady=(3, 0))
-            elif self._baseline_notice_lbl.winfo_manager():
-                self._baseline_notice_lbl.pack_forget()
 
+        self._refresh_notice_bar()
         self._refresh_file_tree()
         self._refresh_item_tree()
         self._sync_busy_controls()
@@ -970,6 +1274,10 @@ class ModMergeFrame(ttk.Frame):
             elif ch == mm.CHOICE_BASE:
                 if item.table == "MSBT" and item.base_absent:
                     res_full = mmm.MSBT_DROP_ADDED_DISPLAY
+                elif item.table == "地形" and item.base_absent:
+                    res_full = mmt.TERRAIN_DROP_ADDED_DISPLAY
+                elif item.table == "头像" and item.base_absent:
+                    res_full = mmf.FACE_DROP_ADDED_DISPLAY
                 else:
                     res_full = mm.format_value_full(item.base_val)
             else:
@@ -982,18 +1290,395 @@ class ModMergeFrame(ttk.Frame):
         lines = [
             f"文件：{item.rel_path}    状态：{status_txt}",
             f"定位：表={item.table or '—'}  |  分组={item.group or '—'}  |  对象={item.row_display or item.row_key or '—'}  |  字段={item.field_display or item.field or '—'}",
-            f"原版：{mm.format_value_full(item.base_val)}",
-            f"Mod A：{mm.format_value_full(item.a_val)}",
-            f"Mod B：{mm.format_value_full(item.b_val)}",
-            f"结果：{res_full}",
         ]
+        fmeta = item.face_meta if item.table == "头像" else None
+        if fmeta and (fmeta.get("base_summary") or fmeta.get("a_summary") or fmeta.get("b_summary")):
+            b_src_lbl = str(fmeta.get("baseline_source_label") or "无原版头像包")
+            lines.append(f"基线来源：{b_src_lbl}  |  内部条目：{fmeta.get('sarc_entry') or mmf.TARGET_BNTX_ENTRY}")
+            diff_attrs = fmeta.get("diff_attrs") or ()
+            if diff_attrs:
+                lines.append(f"差异属性：{'、'.join(diff_attrs)}")
+            for lbl, key in (("原版", "base_summary"), ("Mod A", "a_summary"), ("Mod B", "b_summary")):
+                sm = fmeta.get(key)
+                if isinstance(sm, mmf.FaceTextureSummary):
+                    lines.append(f"【{lbl}】{sm.full_display()}")
+                else:
+                    raw_v = item.base_val if key == "base_summary" else (item.a_val if key == "a_summary" else item.b_val)
+                    lines.append(f"【{lbl}】{mm.format_value_full(raw_v)}")
+            lines.append(f"结果：{res_full}")
+            if mmf.FACE_DELETED_DISPLAY in res_full or item.status in ("face_del_a", "face_del_b", "face_del_same"):
+                lines.append("删除提示：删除仅从此指定头像包移除该贴图，不承诺游戏中的显示或回退结果。")
+        else:
+            lines.extend([
+                f"原版：{mm.format_value_full(item.base_val)}",
+                f"Mod A：{mm.format_value_full(item.a_val)}",
+                f"Mod B：{mm.format_value_full(item.b_val)}",
+                f"结果：{res_full}",
+            ])
         if item.reason:
             lines.append(f"说明/原因：{item.reason}")
         return "\n".join(lines)
 
+    # ------------------------------------------------------------------ Face portrait visual preview & zoom
+    def _hide_face_preview_panel(self) -> None:
+        if self._face_preview_frame.winfo_manager():
+            self._face_preview_frame.pack_forget()
+
+    def _show_face_preview_panel(self) -> None:
+        if not self._face_preview_frame.winfo_manager():
+            self._face_preview_frame.pack(fill="x", pady=(6, 0), before=self._det_hdr_frame)
+
+    def _pil_to_tk_photo_main(self, pil_img: Any, max_w: int, max_h: int) -> tk.PhotoImage:
+        from PIL import Image as _PILImage
+
+        img = pil_img
+        if img.mode != "RGBA":
+            img = img.convert("RGBA")
+        w, h = img.size
+        if max_w > 0 and max_h > 0:
+            scale = min(max_w / max(1, w), max_h / max(1, h), 1.0)
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            if (nw, nh) != (w, h):
+                img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", compress_level=1)
+        return tk.PhotoImage(data=buf.getvalue())
+
+    def _put_face_cache(self, key: tuple[Any, ...], val: mmf.DecodedFacePreview) -> None:
+        self._face_preview_cache[key] = val
+        self._face_preview_cache.move_to_end(key)
+        while len(self._face_preview_cache) > self._face_preview_cache_max:
+            self._face_preview_cache.popitem(last=False)
+
+    def _resolve_face_side_spec(
+        self,
+        item: mm.MergeItem,
+        side: str,
+    ) -> tuple[str, mmf.FaceTextureSummary | None, Path | None, str]:
+        """Return `(source_badge, summary, arc_disk_path_to_decode, file_sha256)` for one side."""
+        plan = self._plan
+        fmeta = item.face_meta or {}
+        if side == "base":
+            sm = fmeta.get("base_summary")
+            tier = str(fmeta.get("baseline_tier") or "none")
+            bp = fmeta.get("baseline_path")
+            bsha = str(fmeta.get("baseline_sha256") or "")
+            if tier == "romfs":
+                badge = "来源：外置只读 RomFS"
+            elif tier == "vanilla":
+                badge = "来源：原版基线"
+            else:
+                badge = "来源：无原版包"
+            return badge, sm, (Path(bp) if bp is not None else None), bsha
+
+        assert plan is not None
+        is_a = side == "a"
+        sm = fmeta.get("a_summary" if is_a else "b_summary")
+        fmap = plan.mod_a_files if is_a else plan.mod_b_files
+        mroot = plan.mod_a_root if is_a else plan.mod_b_root
+        mlbl = "Mod A" if is_a else "Mod B"
+        if isinstance(sm, mmf.FaceTextureSummary) and sm.state == "inherited_vanilla":
+            bp = fmeta.get("baseline_path")
+            bsha = str(fmeta.get("baseline_sha256") or "")
+            return f"来源：{mlbl}（未提供包，沿用原版）", sm, (Path(bp) if bp is not None else None), bsha
+        dig = fmap.get(item.rel_path)
+        if dig is None:
+            return f"来源：{mlbl}（未提供包）", sm, None, ""
+        return f"来源：{mlbl}（{dig.source_rel}）", sm, (mroot / dig.source_rel), dig.sha256
+
+    def _render_face_slot(
+        self,
+        side: str,
+        badge: str,
+        summary: mmf.FaceTextureSummary | None,
+        decoded: mmf.DecodedFacePreview | None,
+        *,
+        loading: bool = False,
+    ) -> None:
+        slot = self._face_slots[side]
+        slot["source"].configure(text=badge)
+        img_lbl: tk.Label = slot["image"]
+        meta_lbl: ttk.Label = slot["meta"]
+        zoom_btn: ttk.Button = slot["zoom_btn"]
+
+        if summary is None:
+            self._face_preview_photos[side] = None
+            img_lbl.configure(image="", text="无贴图预览", width=22, height=7)
+            meta_lbl.configure(text="")
+            zoom_btn.configure(state="disabled")
+            return
+
+        if not summary.has_texture:
+            self._face_preview_photos[side] = None
+            if summary.state == "absent_vanilla":
+                ph = mmf.FACE_ABSENT_VANILLA_DISPLAY
+            elif summary.state == "deleted":
+                ph = f"{mmf.FACE_DELETED_DISPLAY}\n（仅从此包移除）"
+            else:
+                ph = mmf.FACE_ABSENT_SIDE_DISPLAY
+            img_lbl.configure(image="", text=ph, width=22, height=7)
+            meta_lbl.configure(text=summary.short_display())
+            zoom_btn.configure(state="disabled")
+            return
+
+        short_meta = (
+            f"{summary.width}×{summary.height} · {summary.fmt_name} · mip={summary.mip_cnt}\n"
+            f"数据:{summary.data_sha256[:10]}  属性:{summary.attr_sha256[:8]}"
+        )
+        meta_lbl.configure(text=short_meta)
+
+        if loading:
+            self._face_preview_photos[side] = None
+            img_lbl.configure(image="", text="正在解码缩略图…", width=22, height=7)
+            zoom_btn.configure(state="disabled")
+            return
+
+        if decoded is None:
+            self._face_preview_photos[side] = None
+            img_lbl.configure(image="", text=mmf.FACE_UNDECODABLE_DISPLAY, width=22, height=7)
+            zoom_btn.configure(state="disabled")
+            return
+
+        if decoded.ok and decoded.pil_image is not None:
+            try:
+                photo = self._pil_to_tk_photo_main(decoded.pil_image, 112, 112)
+                self._face_preview_photos[side] = photo
+                img_lbl.configure(image=photo, text="", width=116, height=116)
+                zoom_btn.configure(state="normal")
+                return
+            except Exception as exc:
+                self._face_preview_photos[side] = None
+                img_lbl.configure(
+                    image="",
+                    text=f"{mmf.FACE_UNDECODABLE_DISPLAY}\n{exc}",
+                    width=22,
+                    height=7,
+                )
+                zoom_btn.configure(state="disabled")
+                return
+
+        self._face_preview_photos[side] = None
+        err_msg = decoded.error_reason or "解码失败"
+        if decoded.stale:
+            disp_msg = err_msg
+        else:
+            disp_msg = f"{mmf.FACE_UNDECODABLE_DISPLAY}\n{err_msg}"
+        img_lbl.configure(
+            image="",
+            text=disp_msg,
+            width=22,
+            height=7,
+        )
+        zoom_btn.configure(state="disabled")
+
+    def _update_face_result_banner(self, item: mm.MergeItem) -> None:
+        res_txt, status_txt, _tag = self._effective_item_result_and_status(item)
+        fmeta = item.face_meta or {}
+        diffs = fmeta.get("diff_attrs") or ()
+        diff_note = f"  |  差异属性：{'、'.join(diffs)}" if diffs else ""
+        extra_note = ""
+        if item.kind == "conflict" and item.conflict_id:
+            ch = self._choices.get(item.conflict_id)
+            if ch == mm.CHOICE_A:
+                adopt = "当前结果：采用 Mod A"
+            elif ch == mm.CHOICE_B:
+                adopt = "当前结果：采用 Mod B"
+            elif ch == mm.CHOICE_BASE:
+                adopt = (
+                    f"当前结果：恢复原版（{mmf.FACE_DROP_ADDED_DISPLAY}）"
+                    if item.base_absent
+                    else "当前结果：恢复原版"
+                )
+            else:
+                adopt = "当前结果：待选择（请在上方选择 采用 A / 采用 B / 恢复原版）"
+        else:
+            adopt = f"当前结果：{status_txt}（{res_txt}）"
+        if mmf.FACE_DELETED_DISPLAY in res_txt or item.status in ("face_del_a", "face_del_b", "face_del_same"):
+            extra_note = "  |  提示：删除仅从本包移除，不承诺游戏内回退效果"
+        self._face_result_lbl.configure(text=f"{adopt}{diff_note}{extra_note}")
+
+    def _update_face_preview_for_item(self, iid: str, item: mm.MergeItem) -> None:
+        fmeta = item.face_meta
+        if (
+            self._plan is None
+            or item.table != "头像"
+            or not fmeta
+            or fmeta.get("sarc_entry") != mmf.TARGET_BNTX_ENTRY
+            or not fmeta.get("texture_name")
+            or (fmeta.get("base_summary") is None and fmeta.get("a_summary") is None and fmeta.get("b_summary") is None)
+        ):
+            self._clear_face_preview_state(clear_cache=False, close_zooms=False)
+            self._hide_face_preview_panel()
+            return
+
+        self._show_face_preview_panel()
+        self._update_face_result_banner(item)
+
+        self._face_preview_req_seq += 1
+        req_seq = self._face_preview_req_seq
+        gen = self._analysis_gen
+        self._face_preview_item_iid = iid
+        self._cancel_face_preview_poll()
+
+        sarc_entry = str(fmeta.get("sarc_entry") or mmf.TARGET_BNTX_ENTRY)
+        tex_name = str(fmeta.get("texture_name") or "")
+        rel_path = item.rel_path
+
+        jobs: dict[str, tuple[tuple[Any, ...], Path, str, str]] = {}
+        side_specs: dict[str, tuple[str, mmf.FaceTextureSummary | None, Path | None, str]] = {}
+        for side in ("base", "a", "b"):
+            badge, sm, arc_p, fsha = self._resolve_face_side_spec(item, side)
+            side_specs[side] = (badge, sm, arc_p, fsha)
+            if sm is None or not sm.has_texture or arc_p is None:
+                self._face_preview_results[side] = None
+                self._render_face_slot(side, badge, sm, None, loading=False)
+                continue
+            cache_key = (gen, side, str(arc_p), fsha, sarc_entry, tex_name)
+            cached = self._face_preview_cache.get(cache_key)
+            if cached is not None:
+                self._face_preview_cache.move_to_end(cache_key)
+                self._face_preview_results[side] = cached
+                self._render_face_slot(side, badge, sm, cached, loading=False)
+            else:
+                self._face_preview_results[side] = None
+                self._render_face_slot(side, badge, sm, None, loading=True)
+                jobs[side] = (cache_key, arc_p, f"{side}:{rel_path}", fsha)
+
+        has_any_ok = any(
+            res is not None and res.ok and res.pil_image is not None
+            for res in self._face_preview_results.values()
+        )
+        self._face_zoom_all_btn.configure(state="normal" if has_any_ok else "disabled")
+
+        if not jobs:
+            self._face_preview_loading = False
+            with self._face_preview_cond:
+                self._face_preview_pending_job = None
+            return
+
+        self._face_preview_loading = True
+        self._ensure_face_preview_worker()
+        with self._face_preview_cond:
+            self._face_preview_pending_job = (gen, req_seq, iid, rel_path, sarc_entry, tex_name, jobs)
+            self._face_preview_cond.notify()
+        self._face_preview_poll_after_id = self.after(25, self._poll_face_preview_worker)
+
+    def _poll_face_preview_worker(self) -> None:
+        self._face_preview_poll_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        drained: list[
+            tuple[int, int, str, dict[str, tuple[tuple[Any, ...] | None, mmf.DecodedFacePreview | None]]]
+        ] = []
+        while True:
+            try:
+                drained.append(self._face_preview_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        matched = None
+        for entry in drained:
+            if entry[0] == self._analysis_gen and entry[1] == self._face_preview_req_seq:
+                matched = entry
+
+        if matched is None:
+            if self._face_preview_loading:
+                self._face_preview_poll_after_id = self.after(25, self._poll_face_preview_worker)
+            return
+
+        self._face_preview_loading = False
+        _gen, _req_seq, iid, out = matched
+        if iid != self._face_preview_item_iid:
+            return
+        item = self._item_by_iid.get(iid)
+        if item is None or self._plan is None:
+            return
+
+        for side, (ckey, res) in out.items():
+            if ckey is not None and res is not None and not res.stale:
+                self._put_face_cache(ckey, res)
+            self._face_preview_results[side] = res
+            badge, sm, _arc_p, _fsha = self._resolve_face_side_spec(item, side)
+            self._render_face_slot(side, badge, sm, res, loading=False)
+
+        has_any_ok = any(
+            res is not None and res.ok and res.pil_image is not None
+            for res in self._face_preview_results.values()
+        )
+        self._face_zoom_all_btn.configure(state="normal" if has_any_ok else "disabled")
+
+    def open_face_zoom_dialog(self, side: str | None = None) -> tk.Toplevel | None:
+        """Open a large-size portrait comparison/inspection window for one side or all available sides."""
+        iid = self._face_preview_item_iid
+        item = self._item_by_iid.get(iid) if iid is not None else None
+        if item is None or self._plan is None or item.table != "头像":
+            return None
+
+        sides = [side] if side in ("base", "a", "b") else ["base", "a", "b"]
+        valid_sides = [
+            s for s in sides
+            if self._face_preview_results.get(s) is not None
+            and self._face_preview_results[s].ok  # type: ignore[union-attr]
+            and self._face_preview_results[s].pil_image is not None  # type: ignore[union-attr]
+        ]
+        if not valid_sides:
+            return None
+
+        win = tk.Toplevel(self)
+        win.title(f"头像放大预览 · {item.group} / {item.row_display or item.row_key}")
+        win.transient(self.winfo_toplevel())
+        self._face_zoom_windows.append(win)
+
+        def _on_close() -> None:
+            if win in self._face_zoom_windows:
+                self._face_zoom_windows.remove(win)
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+        body = ttk.Frame(win, style="Card.TFrame", padding=10)
+        body.pack(fill="both", expand=True)
+
+        photos: list[tk.PhotoImage] = []
+        win._zoom_photos = photos  # type: ignore[attr-defined]
+        titles = {"base": "原版", "a": "Mod A", "b": "Mod B"}
+        max_dim = 350 if len(valid_sides) == 1 else 280
+        for col_i, s in enumerate(valid_sides):
+            res = self._face_preview_results[s]
+            assert res is not None and res.pil_image is not None
+            badge, sm, _arc_p, _fsha = self._resolve_face_side_spec(item, s)
+            col_f = ttk.Frame(body, style="Card.TFrame", padding=6)
+            col_f.grid(row=0, column=col_i, sticky="n", padx=(0 if col_i == 0 else 8, 0))
+            ttk.Label(col_f, text=f"{titles[s]} · {badge}", style="SectionTitle.TLabel").pack(anchor="w")
+            photo = self._pil_to_tk_photo_main(res.pil_image, max_dim, max_dim)
+            photos.append(photo)
+            tk.Label(col_f, image=photo, relief="solid", borderwidth=1).pack(pady=6)
+            if sm is not None:
+                ttk.Label(
+                    col_f,
+                    text=sm.full_display(),
+                    style="Muted.TLabel",
+                    wraplength=max_dim + 40,
+                    justify="left",
+                ).pack(anchor="w")
+
+        ttk.Button(body, text="关闭", style="Small.TButton", command=_on_close).grid(
+            row=1, column=0, columnspan=len(valid_sides), sticky="e", pady=(8, 0)
+        )
+        return win
+
     def _on_item_select(self, _event=None) -> None:
         sel = self.item_tree.selection()
         if not sel:
+            self._clear_face_preview_state(clear_cache=False, close_zooms=False)
+            self._hide_face_preview_panel()
             if self._plan is None:
                 self._set_detail_text("请选择 Mod A 和 Mod B 后点击「分析」。")
             elif self._plan.blocker_count:
@@ -1009,6 +1694,7 @@ class ModMergeFrame(ttk.Frame):
         item = self._item_by_iid.get(sel[0])
         if item is not None:
             self._set_detail_text(self._format_item_detail(item))
+            self._update_face_preview_for_item(sel[0], item)
         self._sync_busy_controls()
 
     def _open_full_value_dialog(self) -> None:
@@ -1029,4 +1715,46 @@ class ModMergeFrame(ttk.Frame):
         txt.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
         ysb.pack(side="left", fill="y", pady=8, padx=(0, 8))
         txt.insert("1.0", self._format_item_detail(item))
+        txt.configure(state="disabled")
+
+    def _open_warnings_dialog(self) -> None:
+        plan = self._plan
+        if plan is None:
+            return
+        warn_list = list(plan.warnings)
+        detail_list = list(getattr(plan, "warning_details", []) or [])
+        last_res = self._last_export_result or {}
+        exp_warns = list(last_res.get("warnings") or [])
+        exp_details = list(last_res.get("warning_details") or [])
+
+        lines: list[str] = []
+        if warn_list:
+            lines.append(f"=== 分析阶段警告汇总（共 {len(warn_list)} 项）===")
+            lines.extend(f"{i}. {w}" for i, w in enumerate(warn_list, 1))
+        if detail_list:
+            lines.append("")
+            lines.append(f"=== 分析阶段完整坐标明细（共 {len(detail_list)} 条）===")
+            lines.extend(f"• {d}" for d in detail_list)
+        if exp_warns:
+            lines.append("")
+            lines.append(f"=== 最近一次导出警告汇总（共 {len(exp_warns)} 项）===")
+            lines.extend(f"{i}. {w}" for i, w in enumerate(exp_warns, 1))
+        if exp_details:
+            lines.append("")
+            lines.append(f"=== 最近一次导出完整坐标明细（共 {len(exp_details)} 条）===")
+            lines.extend(f"• {d}" for d in exp_details)
+        if not lines:
+            lines.append("当前无警告。")
+
+        win = tk.Toplevel(self)
+        win.title("全部警告与坐标明细")
+        win.geometry("820x520")
+        win.transient(self.winfo_toplevel())
+        txt = tk.Text(win, wrap="word")
+        style_text_widget(txt, self.palette, ("TkFixedFont", 12))
+        ysb = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=ysb.set)
+        txt.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        ysb.pack(side="left", fill="y", pady=8, padx=(0, 8))
+        txt.insert("1.0", "\n".join(lines))
         txt.configure(state="disabled")
