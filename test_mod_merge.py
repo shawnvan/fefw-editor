@@ -418,12 +418,12 @@ class ModMergeHeadlessTests(unittest.TestCase):
                 _write_bin_to(mod_b, "Costume.bin", cb)
 
             # Resource: A matches vanilla, B changed -> auto-adopts B; plus another resource clashing -> blocked
-            van_msbt = ROOT / "CNzh" / "Item.msbt.zst"
-            if van_msbt.is_file():
-                (mod_a / "Msg" / "CNzh").mkdir(parents=True, exist_ok=True)
-                (mod_b / "Msg" / "CNzh").mkdir(parents=True, exist_ok=True)
-                (mod_a / "Msg" / "CNzh" / "Item.msbt.zst").write_bytes(van_msbt.read_bytes())
-                (mod_b / "Msg" / "CNzh" / "Item.msbt.zst").write_bytes(b"MODIFIED_BY_B_ONLY")
+            van_res = ROOT / "Layout" / "Battle.arc.zst"
+            if van_res.is_file():
+                (mod_a / "Layout").mkdir(parents=True, exist_ok=True)
+                (mod_b / "Layout").mkdir(parents=True, exist_ok=True)
+                (mod_a / "Layout" / "Battle.arc.zst").write_bytes(van_res.read_bytes())
+                (mod_b / "Layout" / "Battle.arc.zst").write_bytes(b"MODIFIED_BY_B_ONLY")
 
             (mod_a / "UI" / "Face").mkdir(parents=True, exist_ok=True)
             (mod_b / "UI" / "Face").mkdir(parents=True, exist_ok=True)
@@ -457,8 +457,8 @@ class ModMergeHeadlessTests(unittest.TestCase):
             self.assertTrue(any("大小写冲突" in b.reason for b in plan.blockers))
             if anon_idx is not None:
                 self.assertEqual(plan.files["GameData/Costume.bin"].strategy, "blocked")
-            if van_msbt.is_file():
-                self.assertEqual(plan.files["Msg/CNzh/Item.msbt.zst"].strategy, "copy_b")
+            if van_res.is_file():
+                self.assertEqual(plan.files["Layout/Battle.arc.zst"].strategy, "copy_b")
 
             # B. Standalone missing-reference validation (NO editor sessions open!)
             ref_a = t / "ref_a" / "romfs"

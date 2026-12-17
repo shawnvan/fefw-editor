@@ -21,6 +21,7 @@ import job_config as jc
 import map_config as mc
 import merge_adapters as ma
 import mod_global_save as mgs
+import mod_merge_msbt as mmm
 import mod_project as mp
 import mod_session_base as msb
 import mod_tool as mt
@@ -99,6 +100,12 @@ _STATUS_LABELS: dict[str, str] = {
     "row_del_a": "删除(A)",
     "row_del_b": "删除(B)",
     "row_del_same": "两侧同删除",
+    "msbt_add_a": "新增标签(A)",
+    "msbt_add_b": "新增标签(B)",
+    "msbt_add_same": "两侧同新增",
+    "msbt_del_a": "删除标签(A)",
+    "msbt_del_b": "删除标签(B)",
+    "msbt_del_same": "两侧同删除",
     "conflict": "待解决冲突",
     "blocker": "阻断",
 }
@@ -179,7 +186,7 @@ def format_value_full(val: Any) -> str:
 
 def format_value_short(val: Any, max_len: int = 44) -> str:
     """Format a value for compact table display, abbreviating long strings/arrays."""
-    full = format_value_full(val)
+    full = format_value_full(val).replace("\r\n", "\n").replace("\n", " ↵ ")
     if len(full) <= max_len:
         return full
     return full[: max_len - 1] + "…"
@@ -221,6 +228,7 @@ class MergeItem:
     status_label: str
     reason: str = ""
     conflict_id: str | None = None
+    base_absent: bool = False
 
 
 @dataclass
@@ -704,7 +712,14 @@ def _normalize_new_romfs_rel(rel_posix: str) -> str:
         if p1_low in sub_map:
             parts[1] = sub_map[p1_low]
     elif len(parts) >= 2 and parts[0] == "Msg":
-        lang_map = {"cnzh": "CNzh", "jpja": "JPja"}
+        lang_map = {
+            "cnzh": "CNzh",
+            "jpja": "JPja",
+            "twzh": "TWzh",
+            "euen": "EUen",
+            "usen": "USen",
+            "krko": "KRko",
+        }
         p1_low = parts[1].lower()
         if p1_low in lang_map:
             parts[1] = lang_map[p1_low]
@@ -1809,6 +1824,150 @@ def _analyze_regular_bin(
     )
 
 
+def _analyze_msbt_file(
+    rel_posix: str,
+    van_path: Path | None,
+    a_path: Path | None,
+    b_path: Path | None,
+    vanilla_files: dict[str, FileDigest],
+    seen_cids: set[str],
+    seq_box: list[int],
+) -> tuple[FilePlan | None, bool]:
+    """Analyze a `Msg/<lang>/*.msbt.zst` file at message-label granularity."""
+    def _next_seq() -> int:
+        seq_box[0] += 1
+        return seq_box[0]
+
+    van_bytes = van_path.read_bytes() if van_path is not None else None
+    if van_path is not None:
+        vanilla_files.setdefault(rel_posix, _digest_file(van_path, rel_posix))
+    a_bytes = a_path.read_bytes() if a_path is not None else None
+    b_bytes = b_path.read_bytes() if b_path is not None else None
+
+    ana = mmm.analyze_msbt_merge(rel_posix, van_bytes, a_bytes, b_bytes)
+    if ana.unchanged:
+        return None, True
+
+    items: list[MergeItem] = []
+    for rec in ana.records:
+        row_key = rec.label
+        row_disp = rec.label or Path(rel_posix).name
+        if rec.kind == "blocker":
+            items.append(
+                _make_blocker_item(
+                    rel_posix,
+                    rec.reason,
+                    table="MSBT",
+                    group=ana.lang,
+                    row_key=row_key,
+                    row_display=row_disp,
+                    field_name=rec.field,
+                    field_display=rec.field_display,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    seq=_next_seq(),
+                )
+            )
+            continue
+
+        if rec.kind == "conflict":
+            cid = rec.conflict_id or make_conflict_id(rel_posix, "MSBT", "", row_key, "text")
+            if cid in seen_cids:
+                items.append(
+                    _make_blocker_item(
+                        rel_posix,
+                        f"检测到无法唯一定位的重复 MSBT 冲突标识：{rel_posix}::{row_key}",
+                        table="MSBT",
+                        group=ana.lang,
+                        row_key=row_key,
+                        row_display=row_disp,
+                        field_name=rec.field,
+                        field_display=rec.field_display,
+                        base_val=rec.base_display,
+                        a_val=rec.a_display,
+                        b_val=rec.b_display,
+                        seq=_next_seq(),
+                    )
+                )
+                continue
+            seen_cids.add(cid)
+            items.append(
+                MergeItem(
+                    item_id=cid,
+                    kind="conflict",
+                    rel_path=rel_posix,
+                    table="MSBT",
+                    group=ana.lang,
+                    row_id=row_key,
+                    row_key=row_key,
+                    row_display=row_disp,
+                    field=rec.field,
+                    field_display=rec.field_display,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    auto_result=None,
+                    status="conflict",
+                    status_label=_STATUS_LABELS["conflict"],
+                    reason=rec.reason,
+                    conflict_id=cid,
+                    base_absent=(rec.base_blob is None),
+                )
+            )
+            continue
+
+        iid = json.dumps(
+            ["msbt_auto", rel_posix, ana.lang, row_key, rec.field, _next_seq()],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        items.append(
+            MergeItem(
+                item_id=iid,
+                kind="auto",
+                rel_path=rel_posix,
+                table="MSBT",
+                group=ana.lang,
+                row_id=row_key,
+                row_key=row_key,
+                row_display=row_disp,
+                field=rec.field,
+                field_display=rec.field_display,
+                base_val=rec.base_display,
+                a_val=rec.a_display,
+                b_val=rec.b_display,
+                auto_result=rec.auto_result_display,
+                status=rec.status,
+                status_label=_STATUS_LABELS.get(rec.status, rec.status),
+                reason=rec.reason,
+                conflict_id=None,
+                base_absent=(rec.base_blob is None),
+            )
+        )
+
+    auto_cnt = sum(1 for it in items if it.kind == "auto")
+    conf_cnt = sum(1 for it in items if it.kind == "conflict")
+    blk_cnt = sum(1 for it in items if it.kind == "blocker")
+    strat = "blocked" if blk_cnt else ana.strategy
+    return (
+        FilePlan(
+            rel_path=rel_posix,
+            category="msbt",
+            in_vanilla=ana.in_vanilla,
+            in_a=ana.in_a,
+            in_b=ana.in_b,
+            strategy=strat,
+            auto_count=auto_cnt,
+            conflict_count=conf_cnt,
+            blocker_count=blk_cnt,
+            items=items,
+            notes=list(ana.notes),
+        ),
+        False,
+    )
+
+
 def _analyze_resource_file(
     rel_posix: str,
     van_path: Path | None,
@@ -2128,6 +2287,16 @@ def analyze_merge(
                 b_path,
                 vanilla_files,
                 resolver,
+                seen_cids,
+                seq_box,
+            )
+        elif mmm.is_msbt_rel_path(rel_posix):
+            fp, is_unch = _analyze_msbt_file(
+                rel_posix,
+                van_path,
+                a_path,
+                b_path,
+                vanilla_files,
                 seen_cids,
                 seq_box,
             )
@@ -3075,6 +3244,7 @@ def export_merge(
     # 4. Recompute every output file cleanly from original disk inputs using typed values
     staged_bytes: dict[str, bytes] = {}
     staged_bins: dict[str, tuple[bytes, gb.BinFile]] = {}
+    staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]] = {}
     reverted_paths: list[str] = []
 
     p_rel = "GameData/Person.bin"
@@ -3160,6 +3330,33 @@ def export_merge(
         _check_cancelled()
         a_disk_p = _mod_disk_path(plan.mod_a_root, plan.mod_a_files, rel_posix)
         b_disk_p = _mod_disk_path(plan.mod_b_root, plan.mod_b_files, rel_posix)
+        if fp.category == "msbt":
+            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel_posix, van_index=van_index)
+            van_bytes = vp.read_bytes() if vp is not None else None
+            a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else None
+            b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else None
+            try:
+                build_res = mmm.build_merged_msbt(
+                    rel_posix,
+                    van_bytes,
+                    a_bytes,
+                    b_bytes,
+                    choices,
+                )
+            except mmm.MsbtUnresolvedConflictError as exc:
+                raise MergeConflictUnresolvedError(str(exc)) from exc
+            except mmm.MsbtBlockError as exc:
+                raise MergeBlockedError(str(exc)) from exc
+            except Exception as exc:
+                raise MergeValidationError(f"构建合并 MSBT 失败 ({rel_posix})：{exc}") from exc
+            staged_msbt[rel_posix] = (build_res, vp)
+            if build_res.omitted:
+                reverted_paths.append(rel_posix)
+            else:
+                assert build_res.zst_bytes is not None
+                staged_bytes[rel_posix] = build_res.zst_bytes
+            continue
+
         if fp.category == "resource":
             if fp.strategy in ("copy_a", "copy_same"):
                 blob = a_disk_p.read_bytes()
@@ -3289,7 +3486,16 @@ def export_merge(
                 mt.verify_raw_bin_bytes(disk_bytes)
                 readback_bins[rel_posix] = gb.read_bin(disk_bytes)
 
+        for rel_posix, (build_res, vp) in sorted(staged_msbt.items()):
+            staged_p = None if build_res.omitted else (stage_romfs / rel_posix)
+            try:
+                mmm.verify_msbt_readback(rel_posix, staged_p, build_res, van_path=vp)
+            except Exception as exc:
+                raise MergeValidationError(str(exc)) from exc
+
         for cid, citem in plan.conflicts.items():
+            if citem.table == "MSBT":
+                continue
             ch = choices[cid]
             expected_val = (
                 citem.a_val if ch == CHOICE_A else (citem.b_val if ch == CHOICE_B else citem.base_val)
@@ -3348,7 +3554,7 @@ def export_merge(
             "resolved_conflicts": len(plan.conflicts),
             "auto_merged": plan.auto_count,
             "validation_summary": (
-                f"二进制格式、引用完整性及 {len(plan.conflicts)} 项冲突回读核对全部通过"
+                f"{'二进制/MSBT 格式' if staged_msbt else '二进制格式'}、引用完整性及 {len(plan.conflicts)} 项冲突回读核对全部通过"
             ),
             "warnings": val_warnings,
         }

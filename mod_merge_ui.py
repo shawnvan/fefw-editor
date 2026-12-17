@@ -9,6 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 import mod_merge as mm
+import mod_merge_msbt as mmm
 import mod_project as mp
 from mod_ui_theme import ScrolledTreeview, style_text_widget
 
@@ -808,6 +809,8 @@ class ModMergeFrame(ttk.Frame):
         if choice == mm.CHOICE_B:
             return mm.format_value_short(item.b_val), "已选 B", "resolved"
         if choice == mm.CHOICE_BASE:
+            if item.table == "MSBT" and item.base_absent:
+                return mmm.MSBT_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
             return mm.format_value_short(item.base_val), "已恢复原版", "resolved"
         return "（待选择）", "待解决冲突", "conflict"
 
@@ -965,7 +968,10 @@ class ModMergeFrame(ttk.Frame):
             elif ch == mm.CHOICE_B:
                 res_full = mm.format_value_full(item.b_val)
             elif ch == mm.CHOICE_BASE:
-                res_full = mm.format_value_full(item.base_val)
+                if item.table == "MSBT" and item.base_absent:
+                    res_full = mmm.MSBT_DROP_ADDED_DISPLAY
+                else:
+                    res_full = mm.format_value_full(item.base_val)
             else:
                 res_full = "（待选择）"
         elif item.kind == "auto":
