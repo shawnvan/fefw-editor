@@ -23,6 +23,7 @@ import struct
 from typing import Any, Callable
 
 import gamedata_bin as gb
+import mod_merge_bin_structure as mmbs
 
 try:
     import zstandard as _zstd
@@ -899,6 +900,13 @@ def _merge_tables_three_way(
     events: list[dict[str, Any]] | None = None,
     strict_identity: bool = False,
     reject_new_tables: bool = False,
+    enable_structural_conflicts: bool = False,
+    rel_path: str = "",
+    format_field_fn: Callable[[str], str] | None = None,
+    a_file_present: bool = True,
+    b_file_present: bool = True,
+    pre_blocked_row_keys: dict[str, dict[str, str]] | None = None,
+    struct_summary_out: dict[str, Any] | None = None,
 ) -> int:
     """Shared three-way table schema validator and merger for regular `.bin` and `Reliance.bin` sub-tables."""
     base_map = {t.name: t for t in base_bf.tables}
@@ -994,19 +1002,69 @@ def _merge_tables_three_way(
 
         if tbl.kind == 1:
             before_n = len(it.rows)
-            tbl.rows = _merge_row_list_three_way(
-                tbl.name,
-                "",
-                bt.rows,
-                it.rows,
-                ot.rows,
-                conflicts,
-                conflict_resolver=conflict_resolver,
-                events=events,
-                strict_identity=strict_identity,
-            )
+            if enable_structural_conflicts and rel_path and mmbs.is_struct_row_scope(rel_path, tbl.name):
+                abs_keys: set[str] = set()
+                tbl.rows = mmbs.merge_structural_flat_table(
+                    rel_path,
+                    bt,
+                    it,
+                    ot,
+                    conflicts,
+                    conflict_resolver=conflict_resolver,
+                    events=events,
+                    format_field_fn=format_field_fn,
+                    a_file_present=a_file_present,
+                    b_file_present=b_file_present,
+                    pre_blocked_keys=(pre_blocked_row_keys or {}).get(tbl.name),
+                    absent_keys_out=abs_keys,
+                )
+                if struct_summary_out is not None:
+                    struct_summary_out.setdefault("structural_tables", set()).add(tbl.name)
+                    if abs_keys:
+                        struct_summary_out.setdefault("absent_row_keys", {})[tbl.name] = abs_keys
+            else:
+                tbl.rows = _merge_row_list_three_way(
+                    tbl.name,
+                    "",
+                    bt.rows,
+                    it.rows,
+                    ot.rows,
+                    conflicts,
+                    conflict_resolver=conflict_resolver,
+                    events=events,
+                    strict_identity=strict_identity,
+                )
             added_rows += max(0, len(tbl.rows) - before_n)
         else:
+            if enable_structural_conflicts and rel_path and mmbs.is_struct_group_scope(rel_path, tbl.name):
+                before_n = sum(len(g.rows) for g in it.groups)
+                abs_groups: set[str] = set()
+                tbl.groups = mmbs.merge_structural_support_table(
+                    rel_path,
+                    bt,
+                    it,
+                    ot,
+                    conflicts,
+                    conflict_resolver=conflict_resolver,
+                    events=events,
+                    format_field_fn=format_field_fn,
+                    a_file_present=a_file_present,
+                    b_file_present=b_file_present,
+                    absent_groups_out=abs_groups,
+                )
+                flat: list[gb.Row] = []
+                for gi, g in enumerate(tbl.groups):
+                    g.idx = gi
+                    for ri, r in enumerate(g.rows):
+                        r.idx = ri
+                        flat.append(r)
+                tbl.rows = flat
+                added_rows += max(0, len(flat) - before_n)
+                if struct_summary_out is not None:
+                    struct_summary_out.setdefault("structural_tables", set()).add(tbl.name)
+                    if abs_groups:
+                        struct_summary_out.setdefault("absent_group_names", {})[tbl.name] = abs_groups
+                continue
             bg_map = {g.name: g for g in bt.groups}
             ig_map = {g.name: g for g in it.groups}
             og_map = {g.name: g for g in ot.groups}
@@ -1231,6 +1289,86 @@ def _merge_tables_three_way(
     return added_rows
 
 
+def _resolve_bin_header_extra_three_way(
+    base_bf: gb.BinFile,
+    inc_bf: gb.BinFile,
+    ours_bf: gb.BinFile,
+    out_bf: gb.BinFile,
+    conflicts: list[dict[str, Any]],
+    *,
+    events: list[dict[str, Any]] | None = None,
+    rel_path: str = "",
+) -> None:
+    """Shared three-way `header_extra` check for both regular BINs and Reliance.bin.
+
+    - Same A/B: keep; emit `auto_same` when changed vs base.
+    - Single-side change (other side equals base exactly): preserve changed side symmetrically and emit `auto_a`/`auto_b`.
+    - Cross-source divergence: emit non-resolvable blocker instead of silently inheriting A.
+    """
+    b_hdr = tuple(base_bf.header_extra)
+    i_hdr = tuple(inc_bf.header_extra)
+    o_hdr = tuple(ours_bf.header_extra)
+    lbl = rel_path or "BIN"
+    if i_hdr == o_hdr:
+        out_bf.header_extra = i_hdr
+        if i_hdr != b_hdr and events is not None:
+            events.append({
+                "table": "",
+                "group": "",
+                "row": lbl,
+                "row_id": "header_extra",
+                "field": "header_extra",
+                "base": b_hdr,
+                "incoming": i_hdr,
+                "ours": o_hdr,
+                "result": i_hdr,
+                "status": "auto_same",
+            })
+        return
+    if i_hdr == b_hdr and mmbs.bins_structurally_equal_exact(base_bf, inc_bf):
+        out_bf.header_extra = o_hdr
+        if events is not None:
+            events.append({
+                "table": "",
+                "group": "",
+                "row": lbl,
+                "row_id": "header_extra",
+                "field": "header_extra",
+                "base": b_hdr,
+                "incoming": i_hdr,
+                "ours": o_hdr,
+                "result": o_hdr,
+                "status": "auto_b",
+            })
+        return
+    if o_hdr == b_hdr and mmbs.bins_structurally_equal_exact(base_bf, ours_bf):
+        out_bf.header_extra = i_hdr
+        if events is not None:
+            events.append({
+                "table": "",
+                "group": "",
+                "row": lbl,
+                "row_id": "header_extra",
+                "field": "header_extra",
+                "base": b_hdr,
+                "incoming": i_hdr,
+                "ours": o_hdr,
+                "result": i_hdr,
+                "status": "auto_a",
+            })
+        return
+    conflicts.append({
+        "table": "",
+        "group": "",
+        "row": lbl,
+        "resolvable": False,
+        "reason": (
+            f"BIN 文件头附加字段 header_extra 不兼容（原版={b_hdr}，Mod A={i_hdr}，Mod B={o_hdr}），"
+            "无法安全跨来源重建，已阻断"
+        ),
+    })
+
+
 def merge_bin_three_way(
     base_data: bytes | Path | gb.BinFile,
     incoming_data: bytes | Path | gb.BinFile,
@@ -1239,6 +1377,13 @@ def merge_bin_three_way(
     conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
     events: list[dict[str, Any]] | None = None,
     strict_identity: bool = False,
+    enable_structural_conflicts: bool = False,
+    rel_path: str = "",
+    format_field_fn: Callable[[str], str] | None = None,
+    a_file_present: bool = True,
+    b_file_present: bool = True,
+    pre_blocked_row_keys: dict[str, dict[str, str]] | None = None,
+    return_bin_file: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Three-way merge two modded `.bin` files against vanilla using structural alignment.
 
@@ -1246,6 +1391,7 @@ def merge_bin_three_way(
     - Middle insertions & reordered rows (AssetTable, Recall, Variable)
     - Anonymous / duplicate-key rows (Costume, Ending, Situation, Reliance sub-tables)
     - Group additions & per-group 3-way row merges for `kind == 2` tables
+    - Optional Phase 3D structural conflict resolution (opt-in via `enable_structural_conflicts=True`)
     """
     base_bf = base_data if isinstance(base_data, gb.BinFile) else gb.read_bin(base_data)
     inc_bf = incoming_data if isinstance(incoming_data, gb.BinFile) else gb.read_bin(incoming_data)
@@ -1253,6 +1399,21 @@ def merge_bin_three_way(
 
     out_bf = copy.deepcopy(inc_bf)
     conflicts: list[dict[str, Any]] = []
+    if enable_structural_conflicts and strict_identity:
+        _resolve_bin_header_extra_three_way(
+            base_bf,
+            inc_bf,
+            ours_bf,
+            out_bf,
+            conflicts,
+            events=events,
+            rel_path=rel_path,
+        )
+    struct_summary: dict[str, Any] = {
+        "structural_tables": set(),
+        "absent_row_keys": {},
+        "absent_group_names": {},
+    }
     added_rows = _merge_tables_three_way(
         base_bf,
         inc_bf,
@@ -1262,6 +1423,13 @@ def merge_bin_three_way(
         conflict_resolver=conflict_resolver,
         events=events,
         strict_identity=strict_identity,
+        enable_structural_conflicts=enable_structural_conflicts,
+        rel_path=rel_path,
+        format_field_fn=format_field_fn,
+        a_file_present=a_file_present,
+        b_file_present=b_file_present,
+        pre_blocked_row_keys=pre_blocked_row_keys,
+        struct_summary_out=struct_summary if enable_structural_conflicts else None,
     )
 
     seen_conflict_keys = {
@@ -1275,8 +1443,26 @@ def merge_bin_three_way(
             d.setdefault("resolvable", False)
             conflicts.append(d)
 
-    out_bytes = gb.write_bin(out_bf)
-    return out_bytes, {"added": added_rows, "conflicts": conflicts}
+    info: dict[str, Any] = {"added": added_rows, "conflicts": conflicts}
+    if enable_structural_conflicts:
+        info["structural"] = struct_summary
+    if return_bin_file:
+        info["bin_file"] = out_bf
+
+    has_struct_conflicts = any(c.get("conflict_kind") == "bin_struct" for c in conflicts)
+    has_blockers = any(not c.get("resolvable", True) for c in conflicts)
+    try:
+        out_bytes = gb.write_bin(out_bf)
+    except ValueError as exc:
+        if enable_structural_conflicts:
+            if conflict_resolver is None and (has_struct_conflicts or has_blockers):
+                info["preview_write_skipped"] = True
+                return b"", info
+            if return_bin_file and "Unresolvable ref target" in str(exc):
+                info["write_error"] = str(exc)
+                return b"", info
+        raise
+    return out_bytes, info
 
 
 def _reconcile_row_list_baseline(
@@ -1469,6 +1655,13 @@ def merge_person_and_reliance(
     person_events: list[dict[str, Any]] | None = None,
     reliance_events: list[dict[str, Any]] | None = None,
     strict_identity: bool = False,
+    enable_structural_conflicts: bool = False,
+    format_field_fn: Callable[[str], str] | None = None,
+    a_person_present: bool = True,
+    b_person_present: bool = True,
+    return_bin_files: bool = False,
+    person_rel_path: str = "GameData/Person.bin",
+    reliance_rel_path: str = "GameData/Reliance.bin",
 ) -> tuple[bytes, bytes | None, dict[str, Any]]:
     """Coordinated 3-way merge for Person.bin and Reliance.bin (`支援一覧` N x N matrix).
 
@@ -1476,6 +1669,8 @@ def merge_person_and_reliance(
     - Automatically resolves `通し番号` collisions between incoming-added and ours-added characters.
     - Expands & aligns `Reliance.bin::支援一覧` matrix (`N x N` -> `(N+A+B) x (N+A+B)`),
       and merges `特殊支援`, `支援会話`, `スカウト`, `支援援護`, `連携掛合`, `トビヤススカウト`.
+    - When `enable_structural_conflicts=True` (opt-in for Mod Merge page), resolves Person.bin
+      structural choices FIRST so abandoned PIDs never occupy serial slots or trigger remaps.
     """
     bp = gb.read_bin(base_person_bytes)
     ip = gb.read_bin(incoming_person_bytes)
@@ -1486,6 +1681,27 @@ def merge_person_and_reliance(
     op_tbl = op.table("個人")
     if bp_tbl is None or ip_tbl is None or op_tbl is None:
         raise ValueError("Person.bin 缺少 '個人' 表，无法合并")
+
+    if enable_structural_conflicts:
+        return _merge_person_and_reliance_structural(
+            bp,
+            ip,
+            op,
+            base_reliance_bytes,
+            incoming_reliance_bytes,
+            ours_reliance_bytes,
+            person_conflict_resolver=person_conflict_resolver,
+            reliance_conflict_resolver=reliance_conflict_resolver,
+            person_events=person_events,
+            reliance_events=reliance_events,
+            strict_identity=strict_identity,
+            format_field_fn=format_field_fn,
+            a_person_present=a_person_present,
+            b_person_present=b_person_present,
+            return_bin_files=return_bin_files,
+            person_rel_path=person_rel_path,
+            reliance_rel_path=reliance_rel_path,
+        )
 
     bp_rows = bp_tbl.rows
     ip_rows = ip_tbl.rows
@@ -1565,6 +1781,213 @@ def merge_person_and_reliance(
     }
 
 
+def _merge_person_and_reliance_structural(
+    bp: gb.BinFile,
+    ip: gb.BinFile,
+    op: gb.BinFile,
+    base_reliance_bytes: bytes | Path | None,
+    incoming_reliance_bytes: bytes | Path | None,
+    ours_reliance_bytes: bytes | Path | None,
+    *,
+    person_conflict_resolver: Callable[[dict[str, Any]], str | None] | None,
+    reliance_conflict_resolver: Callable[[dict[str, Any]], str | None] | None,
+    person_events: list[dict[str, Any]] | None,
+    reliance_events: list[dict[str, Any]] | None,
+    strict_identity: bool,
+    format_field_fn: Callable[[str], str] | None,
+    a_person_present: bool,
+    b_person_present: bool,
+    return_bin_files: bool,
+    person_rel_path: str = "GameData/Person.bin",
+    reliance_rel_path: str = "GameData/Reliance.bin",
+) -> tuple[bytes, bytes | None, dict[str, Any]]:
+    """Phase 3D Person+Reliance merge: decide surviving PIDs first, then allocate serials & verify hashes."""
+    bp_tbl = bp.table("個人")
+    ip_tbl = ip.table("個人")
+    op_tbl = op.table("個人")
+    assert bp_tbl is not None and ip_tbl is not None and op_tbl is not None
+
+    # 1. Inspect Reliance.bin matrix changes (if provided) to block ONLY PIDs coupled to added/deleted matrix RIDs
+    br: gb.BinFile | None = None
+    ir: gb.BinFile | None = None
+    or_: gb.BinFile | None = None
+    mutated_matrix_rids: set[str] = set()
+    if base_reliance_bytes is not None and incoming_reliance_bytes is not None and ours_reliance_bytes is not None:
+        br = gb.read_bin(base_reliance_bytes)
+        ir = gb.read_bin(incoming_reliance_bytes)
+        or_ = gb.read_bin(ours_reliance_bytes)
+        b_sup = br.table("支援一覧")
+        i_sup = ir.table("支援一覧")
+        o_sup = or_.table("支援一覧")
+        if b_sup is not None and i_sup is not None and o_sup is not None:
+            van_rids = {r.key for r in b_sup.rows if r.key}
+            inc_rids = {r.key for r in i_sup.rows if r.key}
+            ours_rids = {r.key for r in o_sup.rows if r.key}
+            mutated_matrix_rids = (inc_rids ^ van_rids) | (ours_rids ^ van_rids)
+
+    pre_blocked_pids: dict[str, str] = {}
+    if mutated_matrix_rids:
+        b_cnt = collections.Counter(r.key for r in bp_tbl.rows if r.key)
+        i_cnt = collections.Counter(r.key for r in ip_tbl.rows if r.key)
+        o_cnt = collections.Counter(r.key for r in op_tbl.rows if r.key)
+        b_by_k = {r.key: r for r in bp_tbl.rows if r.key and b_cnt[r.key] == 1}
+        i_by_k = {r.key: r for r in ip_tbl.rows if r.key and i_cnt[r.key] == 1}
+        o_by_k = {r.key: r for r in op_tbl.rows if r.key and o_cnt[r.key] == 1}
+        for k in sorted(set(b_by_k) | set(i_by_k) | set(o_by_k)):
+            br_r, ir_r, or_r = b_by_k.get(k), i_by_k.get(k), o_by_k.get(k)
+            is_struct_cand = False
+            if br_r is None and ir_r is not None and or_r is not None:
+                is_struct_cand = not mmbs.row_equal_exact(ir_r, or_r, bp_tbl.fields, is_grouped=False)
+            elif br_r is not None and ir_r is None and or_r is not None:
+                is_struct_cand = not mmbs.row_equal_exact(br_r, or_r, bp_tbl.fields, is_grouped=False)
+            elif br_r is not None and ir_r is not None and or_r is None:
+                is_struct_cand = not mmbs.row_equal_exact(br_r, ir_r, bp_tbl.fields, is_grouped=False)
+            if not is_struct_cand:
+                continue
+            rids_k = sorted({
+                str(r.values.get("支援関係", "") or "")
+                for r in (br_r, ir_r, or_r)
+                if r is not None
+            } - {"", "RID_無し"})
+            coupled = [rid for rid in rids_k if rid in mutated_matrix_rids]
+            if coupled:
+                pre_blocked_pids[k] = (
+                    f"角色 {k} 的结构选择涉及支援矩阵（Reliance.bin::支援一覧）中新增或删除的 RID"
+                    f"（{', '.join(coupled)}，字段「支援関係」），无法自动推断或增删矩阵行列，已阻断"
+                )
+
+    # Track structural choices made for Person.bin so serial allocation knows each surviving new PID's source
+    struct_choices_used: dict[str, str] = {}
+
+    def _tracking_person_resolver(cdict: dict[str, Any]) -> str | None:
+        if person_conflict_resolver is None:
+            return None
+        ch = person_conflict_resolver(cdict)
+        if cdict.get("conflict_kind") == "bin_struct" and cdict.get("object_kind") == "row" and ch in mmbs.VALID_CHOICES:
+            struct_choices_used[str(cdict.get("row", ""))] = ch
+        return ch
+
+    # 2. Merge Person.bin FIRST (deciding surviving PIDs & full contents before serial allocation)
+    merged_person_bytes, p_info = merge_bin_three_way(
+        bp,
+        ip,
+        op,
+        conflict_resolver=_tracking_person_resolver if person_conflict_resolver is not None else None,
+        events=person_events,
+        strict_identity=strict_identity,
+        enable_structural_conflicts=True,
+        rel_path=person_rel_path,
+        format_field_fn=format_field_fn,
+        a_file_present=a_person_present,
+        b_file_present=b_person_present,
+        pre_blocked_row_keys={"個人": pre_blocked_pids} if pre_blocked_pids else None,
+        return_bin_file=True,
+    )
+
+    merged_p_bf: gb.BinFile = p_info["bin_file"]
+    mp_tbl = merged_p_bf.table("個人")
+    has_p_blocker = any(not c.get("resolvable", True) for c in p_info.get("conflicts", []))
+
+    slot_remaps: dict[str, dict[str, int]] = {}
+    if mp_tbl is not None and not has_p_blocker:
+        base_pids = {r.key for r in bp_tbl.rows if r.key}
+        inc_pids = {r.key for r in ip_tbl.rows if r.key}
+        ours_pids = {r.key for r in op_tbl.rows if r.key}
+
+        vanilla_used_serials: set[int] = set()
+        new_entries: list[tuple[str, int, str, bool]] = []
+        row_by_pid: dict[str, gb.Row] = {}
+        for r in mp_tbl.rows:
+            if not r.key:
+                continue
+            row_by_pid[r.key] = r
+            ser = int(r.values.get("通し番号", 0) or 0)
+            if r.key in base_pids:
+                if ser > 0:
+                    vanilla_used_serials.add(ser)
+                continue
+            ch = struct_choices_used.get(r.key)
+            if ch == mmbs.CHOICE_A:
+                origin = "A"
+                is_chosen = True
+            elif ch == mmbs.CHOICE_B:
+                origin = "B"
+                is_chosen = True
+            else:
+                is_chosen = False
+                if r.key in inc_pids and r.key in ours_pids:
+                    origin = "BOTH"
+                elif r.key in inc_pids:
+                    origin = "A"
+                else:
+                    origin = "B"
+            new_entries.append((r.key, ser, origin, is_chosen))
+
+        slot_remaps = mmbs.allocate_person_serial_slots(
+            new_entries,
+            vanilla_used_serials,
+            PREFERRED_SERIAL_SLOTS,
+        )
+        remapped_any = False
+        for pid, rm in slot_remaps.items():
+            row_by_pid[pid].values["通し番号"] = rm["to"]
+            remapped_any = True
+
+        # Check FNV-1 64-bit / low-32-bit PID hash collisions across surviving rows
+        seen64: dict[int, str] = {}
+        seen32: dict[int, str] = {}
+        hash_errors: list[str] = []
+        for r in mp_tbl.rows:
+            if not r.key:
+                continue
+            h64 = fnv1_64(r.key)
+            h32 = h64 & 0xFFFFFFFF
+            if h64 in seen64 and seen64[h64] != r.key:
+                if r.key not in base_pids or seen64[h64] not in base_pids:
+                    hash_errors.append(f"PID 64位哈希与已有角色冲突: {r.key} vs {seen64[h64]}")
+            elif h32 in seen32 and seen32[h32] != r.key:
+                if r.key not in base_pids or seen32[h32] not in base_pids:
+                    hash_errors.append(f"PID 低32位哈希与已有角色冲突 (0x{h32:08X}): {r.key} vs {seen32[h32]}")
+            seen64.setdefault(h64, r.key)
+            seen32.setdefault(h32, r.key)
+        if hash_errors:
+            raise ValueError("; ".join(hash_errors))
+
+        if remapped_any:
+            merged_person_bytes = gb.write_bin(merged_p_bf)
+
+    # 3. Merge Reliance.bin if provided
+    merged_reliance_bytes: bytes | None = None
+    reliance_info: dict[str, Any] = {}
+    merged_r_bf: gb.BinFile | None = None
+    if br is not None and ir is not None and or_ is not None:
+        merged_r_bf, r_conflicts, matrix_dim = _merge_reliance_matrix_and_tables(
+            br,
+            ir,
+            or_,
+            conflict_resolver=reliance_conflict_resolver,
+            events=reliance_events,
+            strict_identity=strict_identity,
+            rel_path=reliance_rel_path,
+        )
+        merged_reliance_bytes = gb.write_bin(merged_r_bf)
+        reliance_info = {
+            "matrix_dim": matrix_dim,
+            "conflicts": r_conflicts,
+        }
+        if return_bin_files:
+            reliance_info["bin_file"] = merged_r_bf
+
+    if not return_bin_files:
+        p_info.pop("bin_file", None)
+
+    return merged_person_bytes, merged_reliance_bytes, {
+        "person": p_info,
+        "slot_remaps": slot_remaps,
+        "reliance": reliance_info,
+    }
+
+
 def _merge_reliance_matrix_and_tables(
     br: gb.BinFile,
     ir: gb.BinFile,
@@ -1573,9 +1996,20 @@ def _merge_reliance_matrix_and_tables(
     conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
     events: list[dict[str, Any]] | None = None,
     strict_identity: bool = False,
+    rel_path: str = "GameData/Reliance.bin",
 ) -> tuple[gb.BinFile, list[dict[str, Any]], int]:
     out_r = copy.deepcopy(ir)
     conflicts: list[dict[str, Any]] = []
+    if strict_identity:
+        _resolve_bin_header_extra_three_way(
+            br,
+            ir,
+            or_,
+            out_r,
+            conflicts,
+            events=events,
+            rel_path=rel_path,
+        )
 
     b_sup = br.table("支援一覧")
     i_sup = ir.table("支援一覧")

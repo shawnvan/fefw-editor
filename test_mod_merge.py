@@ -384,7 +384,8 @@ class ModMergeHeadlessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
 
-            # A. Structural blockers: same-key diff-add, delete-vs-mod, anonymous-row ambiguity, Data.bin, resource clash
+            # A. Phase 3D resolvable whole-row conflict (JID_CLASH_NEW) + real blockers:
+            #    anonymous-row ambiguity, Data.bin, resource clash, case collision, Growth dup, missing table
             mod_a = t / "sa" / "romfs"
             mod_b = t / "sb" / "romfs"
             van_job = gb.read_bin(VAN_GD / "Job.bin")
@@ -400,6 +401,10 @@ class ModMergeHeadlessTests(unittest.TestCase):
             jb.table("兵種").rows.append(add_b)
             _write_bin_to(mod_a, "Job.bin", ja)
             _write_bin_to(mod_b, "Job.bin", jb)
+
+            # Legacy adapter default behavior (enable_structural_conflicts=False) MUST remain non-resolvable
+            _, legacy_j_info = ma.merge_bin_three_way(van_job, ja, jb, strict_identity=True)
+            self.assertTrue(any(not c.get("resolvable", True) for c in legacy_j_info["conflicts"]))
 
             # Ambiguous anonymous row edit on both sides in Costume.bin
             van_cos = gb.read_bin(VAN_GD / "Costume.bin")
@@ -449,7 +454,14 @@ class ModMergeHeadlessTests(unittest.TestCase):
             _write_bin_to(mod_a, "Item.bin", ia)
 
             plan = mm.analyze_merge(ROOT, mod_a, mod_b)
-            self.assertEqual(plan.files["GameData/Job.bin"].strategy, "blocked")
+            job_fp = plan.files["GameData/Job.bin"]
+            self.assertEqual(job_fp.strategy, "merge_bin")
+            self.assertEqual(job_fp.conflict_count, 1)
+            self.assertEqual(job_fp.blocker_count, 0)
+            job_conf = next(it for it in job_fp.items if it.kind == "conflict")
+            self.assertEqual(job_conf.row_key, "JID_CLASH_NEW")
+            self.assertEqual(job_conf.field_display, "整条记录")
+
             self.assertEqual(plan.files["GameData/Data.bin"].strategy, "blocked")
             self.assertEqual(plan.files["GameData/Growth.bin"].strategy, "blocked")
             self.assertEqual(plan.files["GameData/Item.bin"].strategy, "blocked")
@@ -459,6 +471,35 @@ class ModMergeHeadlessTests(unittest.TestCase):
                 self.assertEqual(plan.files["GameData/Costume.bin"].strategy, "blocked")
             if van_res.is_file():
                 self.assertEqual(plan.files["Layout/Battle.arc.zst"].strategy, "copy_b")
+            self.assertFalse(plan.can_export({job_conf.conflict_id: mm.CHOICE_A}))
+            with self.assertRaises(mm.MergeBlockedError):
+                mm.export_merge(plan, {job_conf.conflict_id: mm.CHOICE_A}, t / "out_still_blocked")
+
+            # Duplicate JID in Job.bin MUST still be blocked (cannot upgrade to structural choice),
+            # and on-disk duplicate key in Item.bin MUST also be blocked by analyze_merge.
+            ja_dup = copy.deepcopy(van_job)
+            ja_dup.table("兵種").rows.append(copy.deepcopy(ja_dup.table("兵種").rows[1]))
+            _, dup_j_info = ma.merge_bin_three_way(
+                van_job,
+                ja_dup,
+                van_job,
+                strict_identity=True,
+                enable_structural_conflicts=True,
+                rel_path="GameData/Job.bin",
+            )
+            self.assertTrue(any(not c.get("resolvable", True) for c in dup_j_info["conflicts"]))
+            self.assertFalse(any(c.get("resolvable", False) for c in dup_j_info["conflicts"]))
+
+            dup_a = t / "dup_ia" / "romfs"
+            dup_b = t / "dup_ib" / "romfs"
+            ia_dup = copy.deepcopy(van_item)
+            ia_dup.table("アイテム").rows.append(copy.deepcopy(ia_dup.table("アイテム").rows[1]))
+            _write_bin_to(dup_a, "Item.bin", ia_dup)
+            (dup_b / "UI").mkdir(parents=True, exist_ok=True)
+            (dup_b / "UI" / "ok.txt").write_bytes(b"ok")
+            plan_dup_i = mm.analyze_merge(ROOT, dup_a, dup_b)
+            self.assertEqual(plan_dup_i.files["GameData/Item.bin"].strategy, "blocked")
+            self.assertGreater(plan_dup_i.blocker_count, 0)
 
             # B. Standalone missing-reference validation (NO editor sessions open!)
             ref_a = t / "ref_a" / "romfs"

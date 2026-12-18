@@ -6,6 +6,7 @@ auto-merged items, uniquely-identified resolvable field conflicts, and blockers.
 """
 from __future__ import annotations
 
+import collections
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -21,6 +22,7 @@ import job_config as jc
 import map_config as mc
 import merge_adapters as ma
 import mod_global_save as mgs
+import mod_merge_bin_structure as mmbs
 import mod_merge_face as mmf
 import mod_merge_msbt as mmm
 import mod_merge_terrain as mmt
@@ -52,6 +54,7 @@ _FIELD_ZH_LABELS: dict[str, str] = {
     "名前": "名称键",
     "ヘルプ": "说明键",
     "通し番号": "通行编号",
+    "header_extra": "文件头附加字段",
     "兵種": "兵种",
     "乗り物": "坐骑",
     "支援効果": "支援效果",
@@ -247,6 +250,7 @@ class MergeItem:
     conflict_id: str | None = None
     base_absent: bool = False
     face_meta: dict[str, Any] | None = None
+    struct_meta: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -304,9 +308,14 @@ class MergePlan:
     warnings: list[str] = field(default_factory=list)
     warning_details: list[str] = field(default_factory=list)
     person_slot_remaps: dict[str, dict[str, int]] = field(default_factory=dict)
+    person_serial_context: dict[str, Any] | None = None
     track_vanilla_terrains: bool = False
     vanilla_terrain_rels: tuple[str, ...] = ()
     vanilla_terrain_scan_errors: tuple[str, ...] = ()
+    track_vanilla_dispos: bool = False
+    vanilla_dispos_rels: tuple[str, ...] = ()
+    vanilla_dispos_scan_errors: tuple[str, ...] = ()
+    tracked_absent_companions: tuple[str, ...] = ()
     face_baseline_records: dict[str, FaceBaselineRecord] = field(default_factory=dict)
     vanilla_raw: Path | None = None
 
@@ -879,6 +888,16 @@ class _VanillaPathIndex:
                     issues.append(msg)
         return issues
 
+    def dispos_scan_issues(self) -> list[str]:
+        """Return directory-walk or symlink errors affecting `GameData` or `GameData/Dispos`."""
+        issues: list[str] = []
+        for rel, msg in self._walk_errors + self._symlink_dirs + self._symlink_files:
+            low = rel.lower().rstrip("/")
+            if low == "gamedata" or low == "gamedata/dispos" or low.startswith("gamedata/dispos/"):
+                if msg not in issues:
+                    issues.append(msg)
+        return issues
+
 
 def _normalize_new_romfs_rel(rel_posix: str) -> str:
     """Normalize standard top-level RomFS folder casing for brand-new (non-vanilla) files."""
@@ -1323,6 +1342,26 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
             if scan_err not in prev_scan_errs:
                 drifts.append(scan_err)
 
+    if plan.track_vanilla_dispos:
+        cur_disp_rels = {canon for canon, _vp in van_index.iter_matching(_is_dispos_bin)}
+        prev_disp_rels = set(plan.vanilla_dispos_rels)
+        for added_rel in sorted(cur_disp_rels - prev_disp_rels):
+            drifts.append(f"原版基线新增了出击配置文件：{added_rel}")
+        for removed_rel in sorted(prev_disp_rels - cur_disp_rels):
+            if removed_rel not in checked_van:
+                drifts.append(f"原版基线出击配置文件已缺失：{removed_rel}")
+        prev_disp_errs = set(plan.vanilla_dispos_scan_errors)
+        for scan_err in van_index.dispos_scan_issues():
+            if scan_err not in prev_disp_errs:
+                drifts.append(scan_err)
+
+    for abs_comp in plan.tracked_absent_companions:
+        if abs_comp in checked_van:
+            continue
+        vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, abs_comp, van_index=van_index)
+        if vp is not None and vp.is_file():
+            drifts.append(f"原版基线新增了引用校验依赖文件：{abs_comp}")
+
     for rel in sorted((set(plan.mod_a_files) | set(plan.mod_b_files)) - checked_van):
         if mmf.is_face_arc_rel_path(rel):
             continue
@@ -1374,24 +1413,24 @@ def _is_gamedata_bin(rel_posix: str) -> bool:
     return len(parts) >= 2 and parts[0].lower() == "gamedata" and rel_posix.lower().endswith(".bin")
 
 
+def _is_dispos_bin(rel_posix: str) -> bool:
+    parts = Path(rel_posix).parts
+    return (
+        len(parts) >= 3
+        and parts[0].lower() == "gamedata"
+        and parts[1].lower() == "dispos"
+        and rel_posix.lower().endswith(".bin")
+    )
+
+
 def _is_special_data_bin(rel_posix: str) -> bool:
     parts = Path(rel_posix).parts
     return len(parts) >= 2 and parts[0].lower() == "gamedata" and parts[-1].lower() == "data.bin"
 
 
 def _bins_structurally_equal(van_bf: gb.BinFile, mod_bf: gb.BinFile) -> bool:
-    """Return True iff table set, schemas (kind & field names/types), and contents match vanilla."""
-    v_map = {t.name: t for t in van_bf.tables}
-    m_map = {t.name: t for t in mod_bf.tables}
-    if set(v_map) != set(m_map):
-        return False
-    for name, vt in v_map.items():
-        mt = m_map[name]
-        if vt.kind != mt.kind:
-            return False
-        if [(f.unique_name, f.ftype) for f in vt.fields] != [(f.unique_name, f.ftype) for f in mt.fields]:
-            return False
-    return not bool(gb.diff_bins(van_bf, mod_bf).get("tables"))
+    """Return True iff header, table schemas, row/group order, effective metadata, and typed values match."""
+    return mmbs.bins_structurally_equal_exact(van_bf, mod_bf)
 
 
 def _make_blocker_item(
@@ -1463,7 +1502,7 @@ def _event_to_merge_item(
         row_key=row_key,
         row_display=resolver.format_object(row_key) if row_key else "",
         field=fname,
-        field_display=resolver.format_field(fname) if fname else "",
+        field_display=str(ev.get("field_display") or (resolver.format_field(fname) if fname else "")),
         base_val=ev.get("base"),
         a_val=ev.get("incoming"),
         b_val=ev.get("ours"),
@@ -1472,6 +1511,7 @@ def _event_to_merge_item(
         status_label=_STATUS_LABELS.get(status, status),
         reason=str(ev.get("reason", "")),
         conflict_id=None,
+        base_absent=bool(ev.get("base_absent", False)),
     )
 
 
@@ -1488,6 +1528,73 @@ def _conflict_dict_to_merge_item(
     row_id = str(c.get("row_id", ""))
     fname = str(c.get("field", ""))
     reason = str(c.get("reason", "结构冲突"))
+
+    # Explicit Phase 3D structural conflict branch (typed, never matched by reason string or fake field)
+    if c.get("conflict_kind") == "bin_struct":
+        obj_kind = str(c.get("object_kind") or "row")
+        raw_key = row_key or group
+        cid = str(c.get("conflict_id") or mmbs.make_struct_conflict_id(rel_path, table, group, obj_kind, raw_key))
+        row_disp = resolver.format_object(raw_key) if obj_kind == "row" else (group or raw_key)
+        field_disp = str(
+            c.get("field_display")
+            or (mmbs.BIN_FIELD_GROUP_DISPLAY if obj_kind == "group" else mmbs.BIN_FIELD_ROW_DISPLAY)
+        )
+        smeta = c.get("struct_meta")
+        if not bool(c.get("resolvable")) or not raw_key or not isinstance(smeta, dict):
+            return _make_blocker_item(
+                rel_path,
+                reason,
+                table=table,
+                group=group,
+                row_key=raw_key,
+                row_display=row_disp,
+                field_name="",
+                field_display=field_disp,
+                base_val=c.get("base"),
+                a_val=c.get("incoming"),
+                b_val=c.get("ours"),
+                seq=seq,
+            )
+        if cid in seen_cids:
+            return _make_blocker_item(
+                rel_path,
+                f"检测到无法唯一定位的重复结构冲突标识：{table}/{group or raw_key}",
+                table=table,
+                group=group,
+                row_key=raw_key,
+                row_display=row_disp,
+                field_name="",
+                field_display=field_disp,
+                base_val=c.get("base"),
+                a_val=c.get("incoming"),
+                b_val=c.get("ours"),
+                seq=seq,
+            )
+        seen_cids.add(cid)
+        type_lbl = str(smeta.get("conflict_type_label") or "结构冲突")
+        return MergeItem(
+            item_id=cid,
+            kind="conflict",
+            rel_path=rel_path,
+            table=table,
+            group=group,
+            row_id=row_id or (f"struct_group:{raw_key}" if obj_kind == "group" else f"struct_row:{raw_key}"),
+            row_key=raw_key,
+            row_display=row_disp,
+            field="",
+            field_display=field_disp,
+            base_val=c.get("base"),
+            a_val=c.get("incoming"),
+            b_val=c.get("ours"),
+            auto_result=None,
+            status="conflict",
+            status_label=f"待解决：{type_lbl}",
+            reason=reason,
+            conflict_id=cid,
+            base_absent=bool(c.get("base_absent", False)),
+            struct_meta=smeta,
+        )
+
     resolvable = bool(c.get("resolvable")) and bool(fname) and bool(row_id)
 
     row_disp = resolver.format_object(row_key) if row_key else (group or table)
@@ -1701,6 +1808,139 @@ def _check_person_reliance_post_integrity(
     return p_blockers, r_blockers
 
 
+def _find_rel_by_lower(container: Any, target_lower: str) -> str | None:
+    """Return the canonical relative path in `container` matching `target_lower` case-insensitively."""
+    for k in container:
+        if str(k).lower() == target_lower:
+            return str(k)
+    return None
+
+
+def compute_effective_person_slot_remaps(
+    plan: MergePlan,
+    choices: dict[str, str],
+) -> dict[str, dict[str, int]]:
+    """Predict deterministic `Person.通し番号` remaps under the user's current conflict `choices`."""
+    ctx = plan.person_serial_context
+    if not isinstance(ctx, dict):
+        return dict(plan.person_slot_remaps)
+
+    vanilla_used: set[int] = {int(s) for s in (ctx.get("base_fixed_serials") or ()) if int(s) > 0}
+    for ex in ctx.get("existing_conflict_rows") or ():
+        scid = ex.get("struct_cid")
+        fcid = ex.get("field_cid")
+        ser: int | None = ex.get("base_serial")
+        if scid:
+            ch = choices.get(scid)
+            if ch == CHOICE_A:
+                ser = ex.get("a_serial")
+            elif ch == CHOICE_B:
+                ser = ex.get("b_serial")
+            else:
+                ser = ex.get("base_serial")
+        elif fcid:
+            ch = choices.get(fcid)
+            if ch == CHOICE_A:
+                ser = ex.get("a_serial")
+            elif ch == CHOICE_B:
+                ser = ex.get("b_serial")
+            else:
+                ser = ex.get("base_serial")
+        if ser is not None and int(ser) > 0:
+            vanilla_used.add(int(ser))
+
+    new_entries: list[tuple[str, int, str, bool]] = []
+    for ne in ctx.get("new_entries") or ():
+        pid = str(ne.get("pid", ""))
+        cid = ne.get("cid")
+        if cid is None:
+            new_entries.append((pid, int(ne.get("serial", 0) or 0), str(ne.get("origin", "BOTH")), False))
+        else:
+            ch = choices.get(cid)
+            if ch == CHOICE_A:
+                new_entries.append((pid, int(ne.get("a_serial", 0) or 0), "A", True))
+            elif ch == CHOICE_B:
+                new_entries.append((pid, int(ne.get("b_serial", 0) or 0), "B", True))
+
+    try:
+        return mmbs.allocate_person_serial_slots(new_entries, vanilla_used, ma.PREFERRED_SERIAL_SLOTS)
+    except ValueError:
+        return {}
+
+
+def _make_person_remap_item(
+    p_rel: str,
+    pid: str,
+    remap: dict[str, int],
+    *,
+    row_display: str,
+    field_display: str,
+) -> MergeItem:
+    """Create a deterministic `auto_remap` MergeItem from a computed `Person.通し番号` remap."""
+    return MergeItem(
+        item_id=json.dumps(["remap", p_rel, pid], ensure_ascii=False, separators=(",", ":")),
+        kind="auto",
+        rel_path=p_rel,
+        table="個人",
+        group="",
+        row_id=f"key:{pid}",
+        row_key=pid,
+        row_display=row_display,
+        field="通し番号",
+        field_display=field_display,
+        base_val="（新增）",
+        a_val=f"槽位 {remap['from']} 存在冲突",
+        b_val=remap["from"],
+        auto_result=remap["to"],
+        status="auto_remap",
+        status_label=_STATUS_LABELS["auto_remap"],
+        reason=f"新增角色 {pid} 的通行编号 ({remap['from']}) 存在槽位冲突，自动重排为 {remap['to']}",
+    )
+
+
+def build_effective_items_for_choices(
+    plan: MergePlan,
+    choices: dict[str, str],
+) -> tuple[list[MergeItem], dict[str, list[MergeItem]], dict[str, dict[str, int]]]:
+    """Return `(effective_all_items, effective_file_items, effective_person_remaps)` for current `choices`.
+
+    Keeps the main table, detail view, auto-merge count, file tree, notice bar, and export result
+    100% consistent whenever structural/field choices change `Person.通し番号` remaps.
+    """
+    eff_remaps = compute_effective_person_slot_remaps(plan, choices)
+    ctx = plan.person_serial_context
+    if not isinstance(ctx, dict):
+        return list(plan.items), {rel: list(fp.items) for rel, fp in plan.files.items()}, eff_remaps
+
+    p_rel = str(ctx.get("p_rel") or "GameData/Person.bin")
+    pid_displays = ctx.get("pid_displays") or {}
+    fld_disp = str(ctx.get("field_display") or "通行编号 (通し番号)")
+
+    eff_file_items: dict[str, list[MergeItem]] = {}
+    eff_all_items: list[MergeItem] = []
+    for rel, fp in plan.files.items():
+        if rel == p_rel:
+            base_items = [it for it in fp.items if it.status != "auto_remap"]
+            live_remap_items = [
+                _make_person_remap_item(
+                    p_rel,
+                    pid,
+                    rm,
+                    row_display=str(pid_displays.get(pid) or pid),
+                    field_display=fld_disp,
+                )
+                for pid, rm in sorted(eff_remaps.items())
+            ]
+            combined = live_remap_items + base_items
+            eff_file_items[rel] = combined
+            eff_all_items.extend(combined)
+        else:
+            copied = list(fp.items)
+            eff_file_items[rel] = copied
+            eff_all_items.extend(copied)
+    return eff_all_items, eff_file_items, eff_remaps
+
+
 def _analyze_person_and_reliance(
     van_base: Path,
     van_gd: Path,
@@ -1712,17 +1952,19 @@ def _analyze_person_and_reliance(
     resolver: MergeNameResolver,
     seen_cids: set[str],
     seq_box: list[int],
-) -> tuple[dict[str, FilePlan], list[str], dict[str, dict[str, int]]]:
+    *,
+    p_rel: str = "GameData/Person.bin",
+    r_rel: str = "GameData/Reliance.bin",
+    van_index: _VanillaPathIndex | None = None,
+) -> tuple[dict[str, FilePlan], list[str], dict[str, dict[str, int]], dict[str, Any] | None]:
     """Analyze coordinated `GameData/Person.bin` + `GameData/Reliance.bin` merge."""
-    p_rel = "GameData/Person.bin"
-    r_rel = "GameData/Reliance.bin"
     in_a_p = p_rel in a_files
     in_b_p = p_rel in b_files
     in_a_r = r_rel in a_files
     in_b_r = r_rel in b_files
 
-    vp_path = find_vanilla_file(van_base, van_gd, p_rel)
-    vr_path = find_vanilla_file(van_base, van_gd, r_rel)
+    vp_path = find_vanilla_file(van_base, van_gd, p_rel, van_index=van_index)
+    vr_path = find_vanilla_file(van_base, van_gd, r_rel, van_index=van_index)
     if vp_path is not None:
         vanilla_files.setdefault(p_rel, _digest_file(vp_path, p_rel))
     if vr_path is not None:
@@ -1731,24 +1973,25 @@ def _analyze_person_and_reliance(
     file_plans: dict[str, FilePlan] = {}
     unchanged: list[str] = []
     slot_remaps: dict[str, dict[str, int]] = {}
+    person_serial_ctx: dict[str, Any] | None = None
 
     def _next_seq() -> int:
         seq_box[0] += 1
         return seq_box[0]
 
     # Missing vanilla Person.bin or Reliance.bin when needed
-    if (in_a_p or in_b_p) and vp_path is None:
-        fp = FilePlan(
-            rel_path=p_rel,
-            category="person_reliance",
-            in_vanilla=False,
-            in_a=in_a_p,
-            in_b=in_b_p,
-            strategy="blocked",
-            blocker_count=1,
-            items=[_make_blocker_item(p_rel, "原版基线缺少 GameData/Person.bin，无法执行角色合并", seq=_next_seq())],
-        )
-        file_plans[p_rel] = fp
+    if (in_a_p or in_b_p or in_a_r or in_b_r) and vp_path is None:
+        if in_a_p or in_b_p:
+            file_plans[p_rel] = FilePlan(
+                rel_path=p_rel,
+                category="person_reliance",
+                in_vanilla=False,
+                in_a=in_a_p,
+                in_b=in_b_p,
+                strategy="blocked",
+                blocker_count=1,
+                items=[_make_blocker_item(p_rel, "原版基线缺少 GameData/Person.bin，无法执行角色合并", seq=_next_seq())],
+            )
         if in_a_r or in_b_r:
             file_plans[r_rel] = FilePlan(
                 rel_path=r_rel,
@@ -1760,7 +2003,7 @@ def _analyze_person_and_reliance(
                 blocker_count=1,
                 items=[_make_blocker_item(r_rel, "因缺少原版 Person.bin，无法验证角色与支援矩阵联动关系", seq=_next_seq())],
             )
-        return file_plans, unchanged, slot_remaps
+        return file_plans, unchanged, slot_remaps, person_serial_ctx
 
     if (in_a_r or in_b_r) and vr_path is None:
         fp = FilePlan(
@@ -1785,7 +2028,7 @@ def _analyze_person_and_reliance(
                 blocker_count=1,
                 items=[_make_blocker_item(p_rel, "因缺少原版 Reliance.bin，无法验证角色与支援矩阵联动关系", seq=_next_seq())],
             )
-        return file_plans, unchanged, slot_remaps
+        return file_plans, unchanged, slot_remaps, person_serial_ctx
 
     # Read and pre-verify raw bin bytes
     assert vp_path is not None
@@ -1846,7 +2089,7 @@ def _analyze_person_and_reliance(
                 blocker_count=len(items_r),
                 items=items_r,
             )
-        return file_plans, unchanged, slot_remaps
+        return file_plans, unchanged, slot_remaps, person_serial_ctx
 
     van_p_bf = gb.read_bin(van_p_bytes)
     a_p_bf = gb.read_bin(a_p_bytes)
@@ -1865,7 +2108,7 @@ def _analyze_person_and_reliance(
             unchanged.append(p_rel)
         if involve_reliance:
             unchanged.append(r_rel)
-        return file_plans, unchanged, slot_remaps
+        return file_plans, unchanged, slot_remaps, person_serial_ctx
 
     p_events: list[dict[str, Any]] = []
     r_events: list[dict[str, Any]] = []
@@ -1880,6 +2123,12 @@ def _analyze_person_and_reliance(
             person_events=p_events,
             reliance_events=r_events,
             strict_identity=True,
+            enable_structural_conflicts=True,
+            format_field_fn=resolver.format_field,
+            a_person_present=in_a_p,
+            b_person_present=in_b_p,
+            person_rel_path=p_rel,
+            reliance_rel_path=r_rel,
         )
     except Exception as exc:
         if p_changed_a or p_changed_b:
@@ -1904,7 +2153,7 @@ def _analyze_person_and_reliance(
                 blocker_count=1,
                 items=[_make_blocker_item(r_rel, f"角色与支援联合合并失败：{exc}", seq=_next_seq())],
             )
-        return file_plans, unchanged, slot_remaps
+        return file_plans, unchanged, slot_remaps, person_serial_ctx
 
     slot_remaps = dict(info.get("slot_remaps") or {})
     p_items: list[MergeItem] = []
@@ -1912,24 +2161,12 @@ def _analyze_person_and_reliance(
 
     for pid, remap in sorted(slot_remaps.items()):
         p_items.append(
-            MergeItem(
-                item_id=json.dumps(["remap", p_rel, pid, _next_seq()], ensure_ascii=False, separators=(",", ":")),
-                kind="auto",
-                rel_path=p_rel,
-                table="個人",
-                group="",
-                row_id=f"key:{pid}",
-                row_key=pid,
+            _make_person_remap_item(
+                p_rel,
+                pid,
+                remap,
                 row_display=resolver.format_object(pid),
-                field="通し番号",
                 field_display=resolver.format_field("通し番号"),
-                base_val="（新增）",
-                a_val=f"槽位 {remap['from']} 已被占用",
-                b_val=remap["from"],
-                auto_result=remap["to"],
-                status="auto_remap",
-                status_label=_STATUS_LABELS["auto_remap"],
-                reason=f"B 新增角色 {pid} 的通行编号与 A 冲突，自动重排为 {remap['to']}",
             )
         )
 
@@ -2043,7 +2280,89 @@ def _analyze_person_and_reliance(
     elif involve_reliance:
         unchanged.append(r_rel)
 
-    return file_plans, unchanged, slot_remaps
+    if not has_struct_blocker and merged_p_bytes and p_rel in file_plans and file_plans[p_rel].blocker_count == 0:
+        van_pt = van_p_bf.table("個人")
+        a_pt = a_p_bf.table("個人")
+        b_pt = b_p_bf.table("個人")
+        mp_bf = gb.read_bin(merged_p_bytes)
+        mp_tbl = mp_bf.table("個人")
+        if van_pt is not None and a_pt is not None and b_pt is not None and mp_tbl is not None:
+            base_pmap = {r.key: r for r in van_pt.rows if r.key}
+            a_pmap = {r.key: r for r in a_pt.rows if r.key}
+            b_pmap = {r.key: r for r in b_pt.rows if r.key}
+            mp_map = {r.key: r for r in mp_tbl.rows if r.key}
+            struct_cids = {
+                it.row_key: it.conflict_id
+                for it in p_items
+                if it.kind == "conflict" and it.table == "個人" and it.struct_meta is not None and it.conflict_id
+            }
+            serial_fcids = {
+                it.row_key: it.conflict_id
+                for it in p_items
+                if it.kind == "conflict" and it.table == "個人" and it.struct_meta is None and it.field == "通し番号" and it.conflict_id
+            }
+            base_fixed_serials: set[int] = set()
+            existing_conflict_rows: list[dict[str, Any]] = []
+            for pid, br in base_pmap.items():
+                scid = struct_cids.get(pid)
+                fcid = serial_fcids.get(pid)
+                if scid or fcid:
+                    existing_conflict_rows.append({
+                        "pid": pid,
+                        "struct_cid": scid,
+                        "field_cid": fcid,
+                        "base_serial": int(br.values.get("通し番号", 0) or 0),
+                        "a_serial": int(a_pmap[pid].values.get("通し番号", 0) or 0) if pid in a_pmap else None,
+                        "b_serial": int(b_pmap[pid].values.get("通し番号", 0) or 0) if pid in b_pmap else None,
+                    })
+                elif pid in mp_map:
+                    ser = int(mp_map[pid].values.get("通し番号", 0) or 0)
+                    if ser > 0:
+                        base_fixed_serials.add(ser)
+            new_entries_ctx: list[dict[str, Any]] = []
+            for pid in sorted((set(a_pmap) | set(b_pmap)) - set(base_pmap)):
+                scid = struct_cids.get(pid)
+                if scid:
+                    new_entries_ctx.append({
+                        "pid": pid,
+                        "cid": scid,
+                        "a_serial": int(a_pmap[pid].values.get("通し番号", 0) or 0) if pid in a_pmap else 0,
+                        "b_serial": int(b_pmap[pid].values.get("通し番号", 0) or 0) if pid in b_pmap else 0,
+                    })
+                elif pid in a_pmap and pid in b_pmap:
+                    new_entries_ctx.append({
+                        "pid": pid,
+                        "cid": None,
+                        "serial": int(a_pmap[pid].values.get("通し番号", 0) or 0),
+                        "origin": "BOTH",
+                    })
+                elif pid in a_pmap:
+                    new_entries_ctx.append({
+                        "pid": pid,
+                        "cid": None,
+                        "serial": int(a_pmap[pid].values.get("通し番号", 0) or 0),
+                        "origin": "A",
+                    })
+                elif pid in b_pmap:
+                    new_entries_ctx.append({
+                        "pid": pid,
+                        "cid": None,
+                        "serial": int(b_pmap[pid].values.get("通し番号", 0) or 0),
+                        "origin": "B",
+                    })
+            person_serial_ctx = {
+                "p_rel": p_rel,
+                "base_fixed_serials": sorted(base_fixed_serials),
+                "existing_conflict_rows": existing_conflict_rows,
+                "new_entries": new_entries_ctx,
+                "pid_displays": {
+                    pid: resolver.format_object(pid)
+                    for pid in (set(a_pmap) | set(b_pmap)) - set(base_pmap)
+                },
+                "field_display": resolver.format_field("通し番号"),
+            }
+
+    return file_plans, unchanged, slot_remaps, person_serial_ctx
 
 
 def _analyze_regular_bin(
@@ -2245,6 +2564,11 @@ def _analyze_regular_bin(
             b_bf if b_bf is not None else van_bf,
             events=events,
             strict_identity=True,
+            enable_structural_conflicts=True,
+            rel_path=rel_posix,
+            format_field_fn=resolver.format_field,
+            a_file_present=in_a,
+            b_file_present=in_b,
         )
     except Exception as exc:
         blk = _make_blocker_item(rel_posix, f"合并 {rel_posix} 失败（结构不兼容或解析异常）：{exc}", seq=_next_seq())
@@ -2269,7 +2593,7 @@ def _analyze_regular_bin(
         items.append(_conflict_dict_to_merge_item(rel_posix, c, resolver, seen_cids, _next_seq()))
 
     # Verify candidate container sanity when no structural blockers already exist
-    if not any(it.kind == "blocker" for it in items):
+    if not any(it.kind == "blocker" for it in items) and merged_bytes and not info.get("preview_write_skipped"):
         try:
             mt.verify_raw_bin_bytes(merged_bytes)
         except Exception as exc:
@@ -3128,7 +3452,7 @@ def analyze_merge(
             union_rels.append(canon_rel)
 
     # Record companion vanilla bin digests needed for standalone reference checks in Phase 2
-    for comp in (
+    _companion_bins = (
         "GameData/Skill.bin",
         "GameData/Skill_P0.bin",
         "GameData/Skill_P1.bin",
@@ -3142,25 +3466,36 @@ def analyze_merge(
         "GameData/Growth.bin",
         "GameData/Costume.bin",
         "GameData/Terrain.bin",
-    ):
+    )
+    absent_companion_candidates: set[str] = set()
+    for comp in _companion_bins:
         van_canon, vp_idx, ambig = van_index.resolve(comp)
         vp = vp_idx if (ambig is None and vp_idx is not None and vp_idx.is_file()) else find_vanilla_file(
             van_base, van_gd, comp, van_index=van_index
         )
         if vp is not None:
             canon_key = van_canon or comp
-            vanilla_files.setdefault(canon_key, _digest_file(vp, canon_key))
+            if canon_key not in vanilla_files:
+                try:
+                    vanilla_files[canon_key] = _digest_file(vp, canon_key)
+                except OSError:
+                    vanilla_files[canon_key] = FileDigest(
+                        rel_path=canon_key, size=-1, sha256="__READ_ERROR__", disk_rel=canon_key
+                    )
+        else:
+            absent_companion_candidates.add(comp)
 
     handled: set[str] = set()
     slot_remaps: dict[str, dict[str, int]] = {}
+    person_serial_ctx: dict[str, Any] | None = None
 
-    # Coordinated Person.bin + Reliance.bin analysis
-    p_rel = "GameData/Person.bin"
-    r_rel = "GameData/Reliance.bin"
+    # Coordinated Person.bin + Reliance.bin analysis (case-insensitive logical path match)
+    p_rel = _find_rel_by_lower(union_rels, "gamedata/person.bin") or "GameData/Person.bin"
+    r_rel = _find_rel_by_lower(union_rels, "gamedata/reliance.bin") or "GameData/Reliance.bin"
     if (p_rel in union_rels or r_rel in union_rels) and (
-        p_rel.lower() not in cross_case_blocked and r_rel.lower() not in cross_case_blocked
+        "gamedata/person.bin" not in cross_case_blocked and "gamedata/reliance.bin" not in cross_case_blocked
     ):
-        pr_plans, pr_unchanged, slot_remaps = _analyze_person_and_reliance(
+        pr_plans, pr_unchanged, slot_remaps, person_serial_ctx = _analyze_person_and_reliance(
             van_base,
             van_gd,
             mod_a_root,
@@ -3171,6 +3506,9 @@ def analyze_merge(
             resolver,
             seen_cids,
             seq_box,
+            p_rel=p_rel,
+            r_rel=r_rel,
+            van_index=van_index,
         )
         file_plans.update(pr_plans)
         unchanged_files.extend(pr_unchanged)
@@ -3334,6 +3672,54 @@ def analyze_merge(
                         rel_path=t_rel, size=-1, sha256="__READ_ERROR__", disk_rel=t_rel
                     )
 
+    # Track vanilla Dispos/*.bin when a definition file could delete vanilla entries (auto deletion or delete-vs-mod conflict)
+    _dispos_def_lows = frozenset({
+        "gamedata/item.bin",
+        "gamedata/item_p0.bin",
+        "gamedata/item_p1.bin",
+        "gamedata/job.bin",
+        "gamedata/skill.bin",
+        "gamedata/skill_p0.bin",
+        "gamedata/skill_p1.bin",
+        "gamedata/person.bin",
+        "gamedata/legion.bin",
+    })
+    track_vanilla_dispos = False
+    for rel_k, fp_k in sorted_files.items():
+        if rel_k.lower() not in _dispos_def_lows:
+            continue
+        for it in fp_k.items:
+            if it.status in ("row_del_a", "row_del_b", "row_del_same"):
+                track_vanilla_dispos = True
+                break
+            if isinstance(it.struct_meta, dict) and it.struct_meta.get("conflict_subtype") in ("del_a_mod_b", "mod_a_del_b"):
+                track_vanilla_dispos = True
+                break
+        if track_vanilla_dispos:
+            break
+
+    vanilla_dispos_rels: list[str] = []
+    vanilla_dispos_scan_errors: list[str] = []
+    if track_vanilla_dispos:
+        vanilla_dispos_scan_errors = van_index.dispos_scan_issues()
+        for d_rel, d_path in van_index.iter_matching(_is_dispos_bin):
+            vanilla_dispos_rels.append(d_rel)
+            if d_rel not in vanilla_files:
+                try:
+                    vanilla_files[d_rel] = _digest_file(d_path, d_rel)
+                except OSError:
+                    vanilla_files[d_rel] = FileDigest(
+                        rel_path=d_rel, size=-1, sha256="__READ_ERROR__", disk_rel=d_rel
+                    )
+
+    # Track absent companion bins ONLY when directly relevant to files in this batch (derived from unified ref registry)
+    _comp_dep_map = _build_companion_dep_map()
+    relevant_absent_companions: set[str] = set()
+    for rel_k in sorted_files:
+        for dep in _comp_dep_map.get(rel_k.lower(), ()):
+            if dep in absent_companion_candidates:
+                relevant_absent_companions.add(dep)
+
     return MergePlan(
         vanilla_root=van_base,
         vanilla_gamedata=van_gd,
@@ -3355,9 +3741,14 @@ def analyze_merge(
         warnings=warnings,
         warning_details=warning_details,
         person_slot_remaps=slot_remaps,
+        person_serial_context=person_serial_ctx,
         track_vanilla_terrains=track_vanilla_terrains,
         vanilla_terrain_rels=tuple(vanilla_terrain_rels),
         vanilla_terrain_scan_errors=tuple(vanilla_terrain_scan_errors),
+        track_vanilla_dispos=track_vanilla_dispos,
+        vanilla_dispos_rels=tuple(vanilla_dispos_rels),
+        vanilla_dispos_scan_errors=tuple(vanilla_dispos_scan_errors),
+        tracked_absent_companions=tuple(sorted(relevant_absent_companions)),
         face_baseline_records=face_baseline_records,
         vanilla_raw=van_raw,
     )
@@ -3578,7 +3969,8 @@ def _iter_skill_ref_tuples(bf: gb.BinFile, fname: str) -> list[tuple[str, str, s
             for elem in val:
                 _add(obj, fld, elem, self_key=self_key)
 
-    if fname == "Item.bin":
+    fname_low = fname.lower()
+    if fname_low in ("item.bin", "item_p0.bin", "item_p1.bin"):
         tbl = bf.table("アイテム")
         if tbl is not None:
             for idx, r in enumerate(tbl.rows):
@@ -3586,14 +3978,14 @@ def _iter_skill_ref_tuples(bf: gb.BinFile, fname: str) -> list[tuple[str, str, s
                 _add(obj, "使用スキル", r.values.get("使用スキル"))
                 for fld in ("装備スキル", "所持スキル", "付与スキル", "解除スキル", "必要スキル", "禁止スキル"):
                     _add(obj, fld, r.values.get(fld))
-    elif fname == "Legion.bin":
+    elif fname_low == "legion.bin":
         tbl = bf.table("軍団兵")
         if tbl is not None:
             for idx, r in enumerate(tbl.rows):
                 obj = f"軍団兵/{r.key or f'#{idx}'}"
                 _add(obj, "計略", r.values.get("計略"))
                 _add(obj, "追加スキル", r.values.get("追加スキル"))
-    elif fname == "Person.bin":
+    elif fname_low == "person.bin":
         tbl = bf.table("個人")
         if tbl is not None:
             for idx, r in enumerate(tbl.rows):
@@ -3606,7 +3998,7 @@ def _iter_skill_ref_tuples(bf: gb.BinFile, fname: str) -> list[tuple[str, str, s
                 obj = f"難易度差分/{r.key or f'#{idx}'}"
                 for fld in ("初期スキル", "潜在スキル", "初期スキル#2", "潜在スキル#2", "初期スキル#3", "潜在スキル#3"):
                     _add(obj, fld, r.values.get(fld))
-    elif fname == "Growth.bin":
+    elif fname_low == "growth.bin":
         ltbl = bf.table("技能習得")
         if ltbl is not None:
             if ltbl.kind == 2:
@@ -3616,12 +4008,12 @@ def _iter_skill_ref_tuples(bf: gb.BinFile, fname: str) -> list[tuple[str, str, s
             else:
                 for idx, r in enumerate(ltbl.rows):
                     _add(f"技能習得/{r.key or f'#{idx}'}", "スキル", r.values.get("スキル"))
-    elif fname == "Costume.bin":
+    elif fname_low == "costume.bin":
         ctbl = bf.table("衣装制限")
         if ctbl is not None:
             for idx, r in enumerate(ctbl.rows):
                 _add(f"衣装制限/{r.key or f'#{idx}'}", "禁止スキル", r.values.get("禁止スキル"))
-    elif fname == "Skill.bin":
+    elif fname_low in ("skill.bin", "skill_p0.bin", "skill_p1.bin"):
         stbl = bf.table("スキル")
         if stbl is not None:
             for idx, r in enumerate(stbl.rows):
@@ -3715,6 +4107,24 @@ def _validate_job_bin_standalone(
                     if isinstance(sv, bool) or not isinstance(sv, int) or sv < lo16 or sv > hi16:
                         errors.append(f"{rel} [支援効果/{g.name}[Lv{ri}]] 字段「{sk}」值 {sv!r} 超出 s16 范围")
 
+    van_field_allow: dict[tuple[str, str], collections.Counter[str]] = {}
+
+    def _get_van_field_counter(obj_lbl: str, van_row: gb.Row | None, field_name: str) -> collections.Counter[str]:
+        ck = (obj_lbl, field_name)
+        if ck not in van_field_allow:
+            cnt: collections.Counter[str] = collections.Counter()
+            if van_row is not None:
+                vv = van_row.values.get(field_name)
+                if isinstance(vv, (list, tuple)):
+                    for elem in vv:
+                        es = str(elem or "")
+                        if es:
+                            cnt[es] += 1
+                elif vv:
+                    cnt[str(vv)] += 1
+            van_field_allow[ck] = cnt
+        return van_field_allow[ck]
+
     def _check_ref(
         obj_lbl: str,
         van_row: gb.Row | None,
@@ -3729,17 +4139,13 @@ def _validate_job_bin_standalone(
             return
         if token in valid_set:
             return
-        was_in_van = False
-        if van_row is not None:
-            vv = van_row.values.get(field_name)
-            if isinstance(vv, list):
-                was_in_van = token in vv
-            else:
-                was_in_van = str(vv or "") == token
         was_valid_in_van = bool(van_valid_set is not None and token in van_valid_set)
-        if was_in_van and not was_valid_in_van:
-            warnings.append(f"[原版原有] {rel} [{obj_lbl}] 字段「{field_name}」缺少{kind_lbl} {token}")
-            return
+        if not was_valid_in_van:
+            vcnt = _get_van_field_counter(obj_lbl, van_row, field_name)
+            if vcnt[token] > 0:
+                vcnt[token] -= 1
+                warnings.append(f"[原版原有] {rel} [{obj_lbl}] 字段「{field_name}」缺少{kind_lbl} {token}")
+                return
         errors.append(f"{rel} [{obj_lbl}] 字段「{field_name}」引用了不存在的{kind_lbl}：{token}")
 
     for r in jt.rows:
@@ -3804,6 +4210,278 @@ def _validate_job_bin_standalone(
     return errors, warnings
 
 
+def _conflict_hint_for_id(
+    plan: MergePlan,
+    choices: dict[str, str] | None,
+    target_id: str,
+) -> str:
+    """Return an actionable hint naming re-selectable conflict(s) related to `target_id`."""
+    if not target_id or not plan.conflicts:
+        return ""
+    hits: list[str] = []
+    ch_map = choices or {}
+    for cid, citem in plan.conflicts.items():
+        matched = False
+        if citem.row_key == target_id or citem.group == target_id:
+            matched = True
+        elif isinstance(citem.struct_meta, dict) and citem.struct_meta.get("raw_key") == target_id:
+            matched = True
+        else:
+            for v in (citem.base_val, citem.a_val, citem.b_val):
+                if v == target_id or (isinstance(v, list) and target_id in v):
+                    matched = True
+                    break
+        if matched:
+            cur = ch_map.get(cid, "未选")
+            loc = f"{citem.rel_path} [{citem.table}/{citem.group or citem.row_key}]"
+            if citem.field_display:
+                loc += f"({citem.field_display})"
+            hits.append(f"{loc}, 当前选择={cur}")
+            if len(hits) >= 2:
+                break
+    if not hits:
+        return ""
+    return "（可改选冲突：" + "；".join(hits) + "）"
+
+
+# ---------------------------------------------------------------------------
+# Unified Confirmed Cross-File Reference & Companion Dependency Registry
+# ---------------------------------------------------------------------------
+
+_DEF_CATALOG_FILES: dict[str, tuple[str, ...]] = {
+    "SID": ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"),
+    "IID": ("Item.bin", "Item_P0.bin", "Item_P1.bin"),
+    "PID": ("Person.bin",),
+    "JID": ("Job.bin",),
+    "RID": ("Job.bin",),
+    "LID": ("Legion.bin",),
+    "REL_RID": ("Reliance.bin",),
+    "SUPPORT": ("Job.bin",),
+}
+
+# Tuple of (file_names, table_name, fields, target_kind, ignore_self_key)
+# Verified against real vanilla GameData/*.bin (zero false positives).
+_CONFIRMED_REF_SPECS: tuple[tuple[tuple[str, ...], str, tuple[str, ...], str, bool], ...] = (
+    # Item.bin / Item_P0.bin / Item_P1.bin
+    (("Item.bin", "Item_P0.bin", "Item_P1.bin"), "アイテム", ("修理素材", "錬成先", "錬成素材", "変換先"), "IID", False),
+    (
+        ("Item.bin", "Item_P0.bin", "Item_P1.bin"),
+        "アイテム",
+        ("使用スキル", "装備スキル", "所持スキル", "付与スキル", "解除スキル", "必要スキル", "禁止スキル"),
+        "SID",
+        False,
+    ),
+    (("Item.bin", "Item_P0.bin", "Item_P1.bin"), "店", ("アイテム", "交換対象"), "IID", False),
+    (("Item.bin", "Item_P0.bin", "Item_P1.bin"), "抽選", ("アイテム",), "IID", False),
+    # Job.bin (validated in _validate_job_bin_standalone; registered here so dependency & catalog maps stay in sync)
+    (("Job.bin",), "兵種", tuple(jc.REF_FIELDS), "JID", False),
+    (("Job.bin",), "兵種", ("CC必要アイテム", "CC表示武器", "専用装備"), "IID", False),
+    (("Job.bin",), "兵種", tuple(sf for sf, _ in jc.SKILL_ARRAY_FIELDS), "SID", False),
+    (("Job.bin",), "兵種", ("CC禁止キャラ",), "PID", False),
+    (("Job.bin",), "兵種", ("乗り物",), "RID", False),
+    (("Job.bin",), "兵種", ("支援効果",), "SUPPORT", False),
+    (("Job.bin",), "乗り物", tuple(sf for sf, _ in jc.RIDE_SKILL_ARRAY_FIELDS), "SID", False),
+    # Person.bin
+    (("Person.bin",), "個人", ("兵種", "前期デフォルト兵種", "後期デフォルト兵種"), "JID", False),
+    (("Person.bin",), "個人", ("初期アイテム", "落下アイテム", "落下アイテム3部", "固有アイテム", "強制魔法", "除外魔法"), "IID", False),
+    (("Person.bin",), "個人", ("アセット流用", "オリジナル"), "PID", False),
+    (("Person.bin",), "個人", ("強制スキル", "除外スキル", "強制戦技", "除外戦技"), "SID", False),
+    (("Person.bin",), "個人", ("自動騎乗",), "RID", False),
+    (("Person.bin",), "個人", ("支援関係",), "REL_RID", False),
+    (("Person.bin",), "難易度差分", ("障壁アイテム", "障壁アイテム#2", "障壁アイテム#3"), "IID", False),
+    (("Person.bin",), "難易度差分", ("初期スキル", "潜在スキル", "初期スキル#2", "潜在スキル#2", "初期スキル#3", "潜在スキル#3"), "SID", False),
+    (("Person.bin",), "おまかせ装備", ("個人",), "PID", False),
+    (("Person.bin",), "おまかせ装備", ("専用装備",), "IID", False),
+    # Reliance.bin (PIDs + confirmed scout/drink IIDs)
+    (("Reliance.bin",), "特殊支援", ("対象１", "対象２"), "PID", False),
+    (("Reliance.bin",), "支援会話", ("対象１", "対象２", "いずれか加入"), "PID", False),
+    (("Reliance.bin",), "連携掛合", ("話者", "対象"), "PID", False),
+    (("Reliance.bin",), "スカウト", ("必要アイテム",), "IID", False),
+    (("Reliance.bin",), "トビヤススカウト", ("渡す飲み物",), "IID", False),
+    # Skill.bin / Skill_P0.bin / Skill_P1.bin
+    (
+        ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"),
+        "スキル",
+        (
+            "同時習得スキル",
+            "付与効果スキル",
+            "必要スキル",
+            "無効スキル",
+            "必要スキル#2",
+            "無効スキル#2",
+            "強化スキル",
+            "バーストスキル",
+            "耐性スキル",
+            "増強無効化",
+            "継続行動条件",
+            "配置条件",
+        ),
+        "SID",
+        True,
+    ),
+    (("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル", ("強制装備", "強化素材", "伝授素材"), "IID", False),
+    (("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル", ("召喚対象",), "PID", False),
+    (("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "加護", ("レベル１", "レベル２", "レベル３"), "SID", False),
+    # Legion.bin
+    (("Legion.bin",), "軍団兵", ("計略", "追加スキル"), "SID", False),
+    (("Legion.bin",), "軍団兵", ("装備",), "IID", False),
+    # Costume.bin
+    (("Costume.bin",), "衣装制限", ("禁止スキル",), "SID", False),
+    (("Costume.bin",), "衣装制限", ("禁止キャラ",), "PID", False),
+    (("Costume.bin",), "衣装制限", ("禁止兵種",), "JID", False),
+    # Growth.bin
+    (("Growth.bin",), "技能習得", ("スキル",), "SID", False),
+    (("Growth.bin",), "自動成長兵種判定", ("兵種",), "JID", False),
+    (("Growth.bin",), "自動成長兵種判定", ("限定対象",), "PID", False),
+    (
+        ("Growth.bin",),
+        "自動成長付与アイテム",
+        ("技能レベルS", "技能レベルA", "技能レベルB", "技能レベルC", "技能レベルD", "技能レベルE"),
+        "IID",
+        False,
+    ),
+    (("Growth.bin",), "自動成長主人公付与アイテム", ("個人",), "PID", False),
+    (("Growth.bin",), "自動成長主人公付与アイテム", ("条件付き付与", "無条件付与"), "IID", False),
+    (("Growth.bin",), "2部支給アイテム", ("アイテム",), "IID", False),
+)
+
+# Confirmed Dispos/*.bin::配置 AI behavior -> argument ref specs:
+# (action_field, arg_field, behavior_name) -> (target_kind, comma_slot_index)
+# Verified against all vanilla GameData/Dispos/*.bin (100% match rate, 0 false positives).
+_DISPOS_AI_ARG_SPECS: dict[tuple[str, str, str], tuple[str, int]] = {
+    ("攻撃", "攻撃引数", "AI_AT_Clan"): ("PID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_ClanOnly"): ("PID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_ExcludePerson"): ("PID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_Leda_SC00_05"): ("PID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_Person"): ("PID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_PersonOnly"): ("PID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_ItemHolder"): ("IID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_ItemUseToAttack"): ("IID", 0),
+    ("攻撃", "攻撃引数", "AI_AT_LedaArtsAttack"): ("SID", 2),
+    ("移動", "移動引数", "AI_MV_AttackPersonOnly"): ("PID", 0),
+    ("移動", "移動引数", "AI_MV_Clan"): ("PID", 0),
+    ("移動", "移動引数", "AI_MV_Person"): ("PID", 0),
+    ("移動", "移動引数", "AI_MV_PersonOrAgitation"): ("PID", 0),
+    ("移動", "移動引数", "AI_MV_Person_SCXX_04"): ("PID", 0),
+    ("移動", "移動引数", "AI_MV_ItemHolder"): ("IID", 0),
+}
+
+
+def _iter_dispos_ai_arg_refs(row: gb.Row) -> list[tuple[str, str, str]]:
+    """Extract confirmed `(arg_field, target_kind, token)` refs from a `Dispos/*.bin::配置` row."""
+    out: list[tuple[str, str, str]] = []
+    for act_f, arg_f in (("攻撃", "攻撃引数"), ("移動", "移動引数")):
+        act = str(row.values.get(act_f, "") or "").strip()
+        arg = str(row.values.get(arg_f, "") or "").strip()
+        if not act or not arg:
+            continue
+        spec = _DISPOS_AI_ARG_SPECS.get((act_f, arg_f, act))
+        if spec is None:
+            continue
+        target_kind, slot_idx = spec
+        parts = [p.strip() for p in arg.split(",")]
+        if slot_idx < len(parts):
+            tok = parts[slot_idx]
+            if not tok:
+                continue
+            if target_kind == "PID" and tok in _PERSON_SENTINELS:
+                continue
+            if target_kind == "IID" and tok in mgs._ITEM_SENTINELS:
+                continue
+            if target_kind == "SID" and tok in mgs._SKILL_SENTINELS:
+                continue
+            out.append((arg_f, target_kind, tok))
+    return out
+
+
+def _build_companion_dep_map() -> dict[str, tuple[str, ...]]:
+    """Derive bidirectional companion BIN dependencies directly from `_DEF_CATALOG_FILES` & `_CONFIRMED_REF_SPECS`."""
+    deps: dict[str, set[str]] = {}
+    for catalog_files in _DEF_CATALOG_FILES.values():
+        for fn in catalog_files:
+            src_low = f"gamedata/{fn}".lower()
+            for peer in catalog_files:
+                if peer != fn:
+                    deps.setdefault(src_low, set()).add(f"GameData/{peer}")
+    for ref_files, _tbl, _flds, target_kind, _ign in _CONFIRMED_REF_SPECS:
+        def_files = _DEF_CATALOG_FILES.get(target_kind, ())
+        for rfn in ref_files:
+            r_low = f"gamedata/{rfn}".lower()
+            for dfn in def_files:
+                if dfn != rfn:
+                    deps.setdefault(r_low, set()).add(f"GameData/{dfn}")
+        for dfn in def_files:
+            d_low = f"gamedata/{dfn}".lower()
+            for rfn in ref_files:
+                if rfn != dfn:
+                    deps.setdefault(d_low, set()).add(f"GameData/{rfn}")
+    return {k: tuple(sorted(v)) for k, v in deps.items()}
+
+
+def _target_kind_touched_files(target_kind: str) -> set[str]:
+    """Return lowercase `gamedata/...` paths that define or reference `target_kind`."""
+    out = {f"gamedata/{fn}".lower() for fn in _DEF_CATALOG_FILES.get(target_kind, ())}
+    for ref_files, _tbl, _flds, tk, _ign in _CONFIRMED_REF_SPECS:
+        if tk == target_kind:
+            out.update(f"gamedata/{fn}".lower() for fn in ref_files)
+    return out
+
+
+def _iter_str_tokens(val: Any) -> list[str]:
+    """Recursively extract non-empty string tokens from scalar, 1D, or 2D list/tuple values."""
+    out: list[str] = []
+    if isinstance(val, str):
+        if val:
+            out.append(val)
+    elif isinstance(val, (list, tuple)):
+        for elem in val:
+            out.extend(_iter_str_tokens(elem))
+    return out
+
+
+def _iter_table_row_ref_entries(
+    tbl: gb.Table,
+    fields: tuple[str, ...],
+    sentinels: frozenset[str],
+    *,
+    ignore_self_key: bool = False,
+) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
+    """Return `[(obj_label, field, token, scope, allowance_key), ...]` for a flat or grouped table."""
+    out: list[tuple[str, str, str, str, tuple[str, ...]]] = []
+
+    def _rows_have_unique_keys(rows: list[gb.Row]) -> bool:
+        keys = [r.key for r in rows]
+        return bool(keys) and all(bool(k) for k in keys) and len(set(keys)) == len(keys)
+
+    def _rows_have_unique_erows(rows: list[gb.Row]) -> bool:
+        erows = [int(getattr(r, "excel_row", 0) or 0) for r in rows]
+        return bool(erows) and all(e > 0 for e in erows) and len(set(erows)) == len(erows)
+
+    def _emit_rows(scope: str, rows: list[gb.Row], is_grouped: bool) -> None:
+        use_key = (not is_grouped) and _rows_have_unique_keys(rows)
+        use_erow = (not use_key) and _rows_have_unique_erows(rows)
+        for idx, r in enumerate(rows):
+            obj = f"{scope}[#{idx}]" if is_grouped else f"{scope}/{r.key or f'#{idx}'}"
+            if use_key:
+                apfx: tuple[str, ...] = ("key", scope, r.key)
+            elif use_erow:
+                apfx = ("erow", scope, str(r.excel_row))
+            else:
+                apfx = ("scope", scope)
+            self_k = r.key if ignore_self_key else ""
+            for fld in fields:
+                for tok_s in _iter_str_tokens(r.values.get(fld)):
+                    if tok_s not in sentinels and (not self_k or tok_s != self_k):
+                        out.append((obj, fld, tok_s, scope, apfx + (fld, tok_s)))
+
+    if tbl.kind == 2:
+        for grp in tbl.groups:
+            _emit_rows(f"{tbl.name}/{grp.name}", grp.rows, True)
+    else:
+        _emit_rows(tbl.name, tbl.rows, False)
+    return out
+
+
 def validate_merged_outputs_standalone(
     plan: MergePlan,
     final_bins: dict[str, tuple[bytes, gb.BinFile]],
@@ -3811,10 +4489,18 @@ def validate_merged_outputs_standalone(
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] | None = None,
     warning_details_out: list[str] | None = None,
     vanilla_bins: dict[str, gb.BinFile] | None = None,
+    choices: dict[str, str] | None = None,
+    abandoned_ids: dict[str, set[str]] | None = None,
+    unserializable_bins: dict[str, tuple[gb.BinFile, str]] | None = None,
 ) -> list[str]:
     """Validate final merged `.bin` files and cross-file references with zero open editor sessions."""
     errors: list[str] = []
     warnings: list[str] = []
+    abandoned = abandoned_ids or {}
+    unser_map = unserializable_bins or {}
+
+    def _hint(tid: str) -> str:
+        return _conflict_hint_for_id(plan, choices, tid)
 
     # 1. Binary container & scalar range verification
     parsed_map: dict[str, gb.BinFile] = {}
@@ -3830,13 +4516,18 @@ def validate_merged_outputs_standalone(
         if r_viol:
             errors.append(r_viol)
 
-    # 2. Growth.bin duplicate category check
-    growth_bf = parsed_map.get("GameData/Growth.bin")
+    for rel_path, (cand_bf, _werr) in sorted(unser_map.items()):
+        if rel_path not in parsed_map:
+            parsed_map[rel_path] = cand_bf
+
+    # 2. Growth.bin duplicate category check (case-insensitive logical path match)
+    growth_rel_key = _find_rel_by_lower(parsed_map, "gamedata/growth.bin")
+    growth_bf = parsed_map.get(growth_rel_key) if growth_rel_key is not None else None
     if growth_bf is not None:
         g_dups = ma.validate_growth_list_categories(growth_bf)
         for d in g_dups:
             errors.append(
-                f"GameData/Growth.bin [成長リスト/{d['group']}] 字段「カテゴリ」存在重复类别：{d['row']} (x{d['count']})"
+                f"{growth_rel_key} [成長リスト/{d['group']}] 字段「カテゴリ」存在重复类别：{d['row']} (x{d['count']})"
             )
 
     # 3. Person.bin + Reliance.bin coordinated post-merge integrity (with all conflicts resolved)
@@ -3846,20 +4537,67 @@ def validate_merged_outputs_standalone(
         parsed_map,
         preloaded_vanilla_bins=vanilla_bins,
     )
-    if "GameData/Person.bin" in parsed_map or "GameData/Reliance.bin" in parsed_map:
-        van_p_bf = view.resolve_vanilla_bin("Person.bin")
-        van_r_bf = view.resolve_vanilla_bin("Reliance.bin")
-        if van_p_bf is not None:
-            p_blob = (
-                final_bins["GameData/Person.bin"][0]
-                if "GameData/Person.bin" in final_bins
-                else (plan.vanilla_gamedata / "Person.bin").read_bytes()
+
+    def _resolve_effective_strict(gd_rel: str, *, context: str) -> gb.BinFile | None:
+        rel_low = f"gamedata/{gd_rel}".lower()
+        if rel_low in view._final_by_low:
+            return view._final_by_low[rel_low]
+        try:
+            return view.resolve_vanilla_bin_strict(gd_rel)
+        except MergeValidationError as exc:
+            errors.append(f"{context}失败：{exc}")
+            return None
+
+    def _resolve_vanilla_strict(gd_rel: str, *, context: str) -> gb.BinFile | None:
+        try:
+            return view.resolve_vanilla_bin_strict(gd_rel)
+        except MergeValidationError as exc:
+            errors.append(f"{context}失败：{exc}")
+            return None
+
+    def _resolve_table_ids_strict(
+        filenames: tuple[str, ...],
+        table_name: str,
+        *,
+        vanilla_only: bool = False,
+        context: str = "",
+    ) -> set[str] | None:
+        ids: set[str] = set()
+        found = False
+        for fn in filenames:
+            bf = (
+                _resolve_vanilla_strict(fn, context=context)
+                if vanilla_only
+                else _resolve_effective_strict(fn, context=context)
             )
+            if bf is None:
+                continue
+            found = True
+            tbl = bf.table(table_name)
+            if tbl is not None:
+                ids.update(r.key for r in tbl.rows if r.key)
+        return ids if found else None
+
+    p_parsed_key = _find_rel_by_lower(parsed_map, "gamedata/person.bin")
+    r_parsed_key = _find_rel_by_lower(parsed_map, "gamedata/reliance.bin")
+    if p_parsed_key is not None or r_parsed_key is not None:
+        van_p_bf = _resolve_vanilla_strict("Person.bin", context="校验 Person.bin 原版基线")
+        van_r_bf = _resolve_vanilla_strict("Reliance.bin", context="校验 Reliance.bin 原版基线")
+        if van_p_bf is not None:
+            if p_parsed_key is not None and p_parsed_key in final_bins:
+                p_blob = final_bins[p_parsed_key][0]
+            else:
+                vp_disk = find_vanilla_file(
+                    plan.vanilla_root, plan.vanilla_gamedata, "GameData/Person.bin", van_index=view._van_index
+                )
+                p_blob = vp_disk.read_bytes() if (vp_disk is not None and vp_disk.is_file()) else gb.write_bin(van_p_bf)
             r_blob = (
-                final_bins["GameData/Reliance.bin"][0]
-                if "GameData/Reliance.bin" in final_bins
+                final_bins[r_parsed_key][0]
+                if (r_parsed_key is not None and r_parsed_key in final_bins)
                 else None
             )
+            p_err_rel = p_parsed_key or "GameData/Person.bin"
+            r_err_rel = r_parsed_key or "GameData/Reliance.bin"
             pb_list, rb_list = _check_person_reliance_post_integrity(
                 van_p_bf,
                 p_blob,
@@ -3868,19 +4606,49 @@ def validate_merged_outputs_standalone(
                 person_conflict_fields=set(),
             )
             for rkey, reason in pb_list:
-                errors.append(f"GameData/Person.bin [{rkey}] {reason}")
+                errors.append(f"{p_err_rel} [{rkey}] {reason}{_hint(rkey)}")
             for rkey, reason in rb_list:
-                errors.append(f"GameData/Reliance.bin [{rkey}] {reason}")
+                errors.append(f"{r_err_rel} [{rkey}] {reason}{_hint(rkey)}")
 
-    # 4. Layered final vs vanilla ID catalogs
-    final_sids = view.resolve_table_ids(("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル")
-    van_sids = view.resolve_table_ids(("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル", vanilla_only=True)
-    final_iids = view.resolve_table_ids(("Item.bin", "Item_P0.bin", "Item_P1.bin"), "アイテム")
-    van_iids = view.resolve_table_ids(("Item.bin", "Item_P0.bin", "Item_P1.bin"), "アイテム", vanilla_only=True)
-    final_pids = view.resolve_table_ids(("Person.bin",), "個人")
-    van_pids = view.resolve_table_ids(("Person.bin",), "個人", vanilla_only=True)
-    final_jids = view.resolve_table_ids(("Job.bin",), "兵種")
-    van_jids = view.resolve_table_ids(("Job.bin",), "兵種", vanilla_only=True)
+    # 4. Layered final vs vanilla ID catalogs (derived from unified ref registry; strict on corrupt present files)
+    plan_lower = {k.lower() for k in plan.files}
+    parsed_lower_init = {k.lower() for k in parsed_map}
+    touched_lower = plan_lower | parsed_lower_init
+    dispos_touched = any(k.startswith("gamedata/dispos/") for k in touched_lower)
+
+    need_sids = bool(touched_lower & _target_kind_touched_files("SID")) or dispos_touched or bool(abandoned.get("SID"))
+    need_iids = bool(touched_lower & _target_kind_touched_files("IID")) or dispos_touched or bool(abandoned.get("IID"))
+    need_pids = bool(touched_lower & _target_kind_touched_files("PID")) or dispos_touched or bool(abandoned.get("PID"))
+    need_jids = bool(touched_lower & _target_kind_touched_files("JID")) or bool(abandoned.get("JID")) or bool(abandoned.get("SUPPORT"))
+
+    final_sids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["SID"], "スキル", context="读取有效特技定义"
+    ) if need_sids else view.resolve_table_ids(_DEF_CATALOG_FILES["SID"], "スキル")
+    van_sids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["SID"], "スキル", vanilla_only=True, context="读取原版特技定义"
+    ) if need_sids else view.resolve_table_ids(_DEF_CATALOG_FILES["SID"], "スキル", vanilla_only=True)
+
+    final_iids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["IID"], "アイテム", context="读取有效道具定义"
+    ) if need_iids else view.resolve_table_ids(_DEF_CATALOG_FILES["IID"], "アイテム")
+    van_iids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["IID"], "アイテム", vanilla_only=True, context="读取原版道具定义"
+    ) if need_iids else view.resolve_table_ids(_DEF_CATALOG_FILES["IID"], "アイテム", vanilla_only=True)
+
+    final_pids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["PID"], "個人", context="读取有效角色定义"
+    ) if need_pids else view.resolve_table_ids(_DEF_CATALOG_FILES["PID"], "個人")
+    van_pids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["PID"], "個人", vanilla_only=True, context="读取原版角色定义"
+    ) if need_pids else view.resolve_table_ids(_DEF_CATALOG_FILES["PID"], "個人", vanilla_only=True)
+
+    final_jids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["JID"], "兵種", context="读取有效兵种定义"
+    ) if need_jids else view.resolve_table_ids(_DEF_CATALOG_FILES["JID"], "兵種")
+    van_jids = _resolve_table_ids_strict(
+        _DEF_CATALOG_FILES["JID"], "兵種", vanilla_only=True, context="读取原版兵种定义"
+    ) if need_jids else view.resolve_table_ids(_DEF_CATALOG_FILES["JID"], "兵種", vanilla_only=True)
+
     final_rids = view.resolve_table_ids(("Job.bin",), "乗り物")
     van_rids = view.resolve_table_ids(("Job.bin",), "乗り物", vanilla_only=True)
     final_legion_ids = view.resolve_table_ids(("Legion.bin",), "軍団兵")
@@ -3888,14 +4656,25 @@ def validate_merged_outputs_standalone(
     final_rel_rids = view.resolve_table_ids(("Reliance.bin",), "支援一覧")
     van_rel_rids = view.resolve_table_ids(("Reliance.bin",), "支援一覧", vanilla_only=True)
 
-    # 5. Standalone Job.bin validation (triggers when Job.bin or any referenced ID table changed)
-    job_related_changed = any(
-        k in parsed_map
-        for k in ("GameData/Job.bin", "GameData/Skill.bin", "GameData/Item.bin", "GameData/Person.bin")
+    deleted_pids = (van_pids - final_pids) if (van_pids is not None and final_pids is not None) else set()
+    deleted_iids = (van_iids - final_iids) if (van_iids is not None and final_iids is not None) else set()
+    deleted_jids = (van_jids - final_jids) if (van_jids is not None and final_jids is not None) else set()
+    deleted_sids = (van_sids - final_sids) if (van_sids is not None and final_sids is not None) else set()
+    deleted_rids = (van_rids - final_rids) if (van_rids is not None and final_rids is not None) else set()
+    deleted_lids = (van_legion_ids - final_legion_ids) if (van_legion_ids is not None and final_legion_ids is not None) else set()
+    deleted_rel_rids = (van_rel_rids - final_rel_rids) if (van_rel_rids is not None and final_rel_rids is not None) else set()
+
+    # 5. Standalone Job.bin validation (triggers on Job/catalog touch OR deleted/abandoned refs)
+    job_related_changed = bool(touched_lower & {
+        "gamedata/job.bin", "gamedata/skill.bin", "gamedata/skill_p0.bin", "gamedata/skill_p1.bin",
+        "gamedata/item.bin", "gamedata/item_p0.bin", "gamedata/item_p1.bin", "gamedata/person.bin",
+    }) or bool(
+        deleted_sids or deleted_iids or deleted_pids or deleted_jids
+        or abandoned.get("SID") or abandoned.get("IID") or abandoned.get("PID") or abandoned.get("JID") or abandoned.get("SUPPORT")
     )
     if job_related_changed:
-        final_job_bf = view.resolve_final_bin("Job.bin")
-        van_job_bf = view.resolve_vanilla_bin("Job.bin")
+        final_job_bf = _resolve_effective_strict("Job.bin", context="校验 Job.bin 引用完整性")
+        van_job_bf = _resolve_vanilla_strict("Job.bin", context="读取原版 Job.bin")
         if final_job_bf is not None:
             j_errs, j_warns = _validate_job_bin_standalone(
                 final_job_bf,
@@ -3907,114 +4686,116 @@ def validate_merged_outputs_standalone(
                 final_pids=final_pids,
                 van_pids=van_pids,
             )
-            errors.extend(j_errs)
+            for je in j_errs:
+                tok = je.rsplit("：", 1)[-1].strip() if "：" in je else ""
+                errors.append(f"{je}{_hint(tok)}")
             warnings.extend(j_warns)
 
-    # 6. Deleted-skill references across ALL layered final bins
-    if final_sids is not None and van_sids is not None:
-        deleted_sids = van_sids - final_sids
-        if deleted_sids:
-            scan_bins: dict[str, gb.BinFile] = {}
-            for fn in ("Item.bin", "Legion.bin", "Skill.bin", "Person.bin", "Growth.bin", "Job.bin", "Costume.bin"):
-                bf = view.resolve_final_bin(fn)
-                if bf is not None:
-                    scan_bins[fn] = bf
-            for rel_path, bf in parsed_map.items():
-                if rel_path.startswith("GameData/Dispos/"):
-                    scan_bins[rel_path[len("GameData/"):]] = bf
-            for sid in sorted(deleted_sids):
-                refs = mgs._find_deleted_skill_refs_in_final_bins(sid, scan_bins)
-                for ref in refs[:8]:
-                    errors.append(f"删除的特技仍被引用：{ref} -> {sid}")
+    # If a BIN failed write_bin due to unresolvable ref (e.g. Job.bin ref field), keep fallback error if none emitted
+    for rel_path, (_cand_bf, werr) in sorted(unser_map.items()):
+        if not any(rel_path in e for e in errors):
+            errors.append(f"{rel_path} 内部指针引用无效，无法序列化：{werr}")
 
-    # 7. Per-file newly-introduced missing skill references (with file, object, field, ID)
-    if final_sids is not None:
-        for fname in ("Item.bin", "Legion.bin", "Skill.bin", "Person.bin", "Growth.bin", "Costume.bin"):
-            rel_path = f"GameData/{fname}"
-            bf = parsed_map.get(rel_path)
-            if bf is None:
+    # 6. Unified confirmed cross-file reference validation (Item*, Person, Reliance, Skill*, Legion, Costume, Growth)
+    # Uses explicit field -> target type mapping & row-key / multiset Counter allowance (never matches plain text like 名前).
+    _catalog_by_kind: dict[str, tuple[set[str] | None, set[str] | None, set[str], frozenset[str], str]] = {
+        "SID": (final_sids, van_sids, deleted_sids, mgs._SKILL_SENTINELS, "特技 SID"),
+        "IID": (final_iids, van_iids, deleted_iids, mgs._ITEM_SENTINELS, "道具 IID"),
+        "PID": (final_pids, van_pids, deleted_pids, _PERSON_SENTINELS, "角色 PID"),
+        "JID": (final_jids, van_jids, deleted_jids, mgs._JOB_SENTINELS, "兵种 JID"),
+        "RID": (final_rids, van_rids, deleted_rids, mgs._RIDE_SENTINELS, "坐骑 RID"),
+        "REL_RID": (final_rel_rids, van_rel_rids, deleted_rel_rids, mgs._RIDE_SENTINELS, "支援矩阵 RID"),
+    }
+
+    eff_bin_cache: dict[str, gb.BinFile | None] = {}
+    van_bin_cache: dict[str, gb.BinFile | None] = {}
+
+    def _get_eff_cached(fname: str) -> gb.BinFile | None:
+        if fname not in eff_bin_cache:
+            eff_bin_cache[fname] = _resolve_effective_strict(fname, context=f"校验 {fname} 引用完整性")
+        return eff_bin_cache[fname]
+
+    def _get_van_cached(fname: str) -> gb.BinFile | None:
+        if fname not in van_bin_cache:
+            van_bin_cache[fname] = _resolve_vanilla_strict(fname, context=f"读取原版 {fname}")
+        return van_bin_cache[fname]
+
+    def _validate_confirmed_table_refs(
+        fname: str,
+        table_name: str,
+        fields: tuple[str, ...],
+        *,
+        valid_ids: set[str] | None,
+        van_ids: set[str] | None,
+        sentinels: frozenset[str],
+        target_label: str,
+        ignore_self_key: bool = False,
+    ) -> None:
+        if valid_ids is None:
+            return
+        eff_bf = _get_eff_cached(fname)
+        if eff_bf is None:
+            return
+        tbl = eff_bf.table(table_name)
+        if tbl is None:
+            return
+        van_bf = _get_van_cached(fname)
+        vtbl = van_bf.table(table_name) if van_bf is not None else None
+        van_exact: collections.Counter[tuple[str, ...]] = collections.Counter()
+        van_scope: collections.Counter[tuple[str, str, str]] = collections.Counter()
+        if vtbl is not None:
+            for _o, vf, vtok, vscope, vak in _iter_table_row_ref_entries(
+                vtbl, fields, sentinels, ignore_self_key=ignore_self_key
+            ):
+                if van_ids is None or vtok not in van_ids:
+                    van_exact[vak] += 1
+                    van_scope[(vscope, vf, vtok)] += 1
+        van_exact_scopes = {ak[1] for ak in van_exact if ak and ak[0] in ("key", "erow")}
+        err_rel = _find_rel_by_lower(parsed_map, f"gamedata/{fname}".lower()) or f"GameData/{fname}"
+        for obj, fn, tok, scope, ak in _iter_table_row_ref_entries(
+            tbl, fields, sentinels, ignore_self_key=ignore_self_key
+        ):
+            if tok in valid_ids:
                 continue
-            van_bf = view.resolve_vanilla_bin(fname)
-            van_ref_set = set(_iter_skill_ref_tuples(van_bf, fname)) if van_bf is not None else set()
-            seen_err: set[tuple[str, str, str]] = set()
-            for obj, fld, sid in _iter_skill_ref_tuples(bf, fname):
-                if sid in final_sids:
-                    continue
-                was_preexisting_invalid = (obj, fld, sid) in van_ref_set and (
-                    van_sids is None or sid not in van_sids
-                )
-                if was_preexisting_invalid:
-                    continue
-                key = (obj, fld, sid)
-                if key not in seen_err:
-                    seen_err.add(key)
-                    errors.append(f"{rel_path} [{obj}] 字段「{fld}」引用了不存在的特技 SID：{sid}")
-
-    # 8. Person.bin newly-introduced missing Job / Item / Ride / Reliance references
-    person_bf = parsed_map.get("GameData/Person.bin")
-    if person_bf is not None or (
-        (van_jids is not None and final_jids is not None and (van_jids - final_jids))
-        or (van_iids is not None and final_iids is not None and (van_iids - final_iids))
-        or (van_rids is not None and final_rids is not None and (van_rids - final_rids))
-    ):
-        eff_person_bf = view.resolve_final_bin("Person.bin")
-        van_person_bf = view.resolve_vanilla_bin("Person.bin")
-        if eff_person_bf is not None:
-            pt = eff_person_bf.table("個人")
-            vpt = van_person_bf.table("個人") if van_person_bf is not None else None
-            van_pmap = {r.key: r for r in vpt.rows if r.key} if vpt is not None else {}
-            if pt is not None:
-                for r in pt.rows:
-                    if not r.key:
+            if van_ids is None or tok not in van_ids:
+                if ak[0] in ("key", "erow") and ak[1] in van_exact_scopes:
+                    if van_exact[ak] > 0:
+                        van_exact[ak] -= 1
                         continue
-                    vr = van_pmap.get(r.key)
-                    obj = f"個人/{r.key}"
-                    # Job refs
-                    if final_jids is not None:
-                        for jf in ("兵種", "前期デフォルト兵種", "後期デフォルト兵種"):
-                            cur_v = r.values.get(jf)
-                            van_v = vr.values.get(jf) if vr is not None else None
-                            tokens = cur_v if isinstance(cur_v, list) else ([cur_v] if cur_v else [])
-                            van_tokens = set(van_v) if isinstance(van_v, list) else ({van_v} if van_v else set())
-                            for jid in tokens:
-                                jid_s = str(jid or "")
-                                if not jid_s or jid_s in mgs._JOB_SENTINELS or jid_s in final_jids:
-                                    continue
-                                if jid_s in van_tokens and (van_jids is None or jid_s not in van_jids):
-                                    continue
-                                errors.append(f"GameData/Person.bin [{obj}] 字段「{jf}」引用了不存在的兵种 JID：{jid_s}")
-                    # Item refs
-                    if final_iids is not None:
-                        for itf in ("初期アイテム", "落下アイテム", "落下アイテム3部", "固有アイテム"):
-                            cur_items = [str(x) for x in (r.values.get(itf, []) or []) if x]
-                            van_items = {str(x) for x in (vr.values.get(itf, []) or []) if x} if vr is not None else set()
-                            for iid in cur_items:
-                                if iid in mgs._ITEM_SENTINELS or iid in final_iids:
-                                    continue
-                                if iid in van_items and (van_iids is None or iid not in van_iids):
-                                    continue
-                                errors.append(f"GameData/Person.bin [{obj}] 字段「{itf}」引用了不存在的道具 IID：{iid}")
-                    # Ride ref
-                    if final_rids is not None:
-                        cur_rid = str(r.values.get("自動騎乗", "") or "")
-                        van_rid = str(vr.values.get("自動騎乗", "") or "") if vr is not None else ""
-                        if cur_rid and cur_rid not in mgs._RIDE_SENTINELS and cur_rid not in final_rids:
-                            if not (cur_rid == van_rid and (van_rids is None or cur_rid not in van_rids)):
-                                errors.append(f"GameData/Person.bin [{obj}] 字段「自動騎乗」引用了不存在的坐骑 RID：{cur_rid}")
-                    # Reliance ref
-                    if final_rel_rids is not None:
-                        cur_rel = str(r.values.get("支援関係", "") or "")
-                        van_rel = str(vr.values.get("支援関係", "") or "") if vr is not None else ""
-                        if cur_rel and cur_rel not in mgs._RIDE_SENTINELS and cur_rel not in final_rel_rids:
-                            if not (cur_rel == van_rel and (van_rel_rids is None or cur_rel not in van_rel_rids)):
-                                errors.append(f"GameData/Person.bin [{obj}] 字段「支援関係」引用了不存在的支援矩阵 RID：{cur_rel}")
+                elif van_scope[(scope, fn, tok)] > 0:
+                    van_scope[(scope, fn, tok)] -= 1
+                    continue
+            errors.append(f"{err_rel} [{obj}] 字段「{fn}」引用了不存在的{target_label}：{tok}{_hint(tok)}")
 
-    # 9. Dispos/*.bin newly-introduced missing Person / Item / Ride / Legion references
+    for ref_fnames, tbl_name, ref_flds, target_kind, ign_self in _CONFIRMED_REF_SPECS:
+        if "Job.bin" in ref_fnames:
+            continue
+        valid_ids, van_ids, del_set, sentinels, tgt_label = _catalog_by_kind[target_kind]
+        if valid_ids is None:
+            continue
+        abandoned_set = (abandoned.get(target_kind, set()) - valid_ids)
+        need_reverse = bool(del_set) or bool(abandoned_set)
+        for fn in ref_fnames:
+            fn_low = f"gamedata/{fn}".lower()
+            if fn_low in touched_lower or need_reverse:
+                _validate_confirmed_table_refs(
+                    fn,
+                    tbl_name,
+                    ref_flds,
+                    valid_ids=valid_ids,
+                    van_ids=van_ids,
+                    sentinels=sentinels,
+                    target_label=tgt_label,
+                    ignore_self_key=ign_self,
+                )
+
+    # 9. Dispos/*.bin newly-introduced missing Person / Item / Ride / Legion / AI-arg (PID/IID/SID) references
     if (
         final_pids is not None
         or final_iids is not None
         or final_rids is not None
         or final_legion_ids is not None
+        or final_sids is not None
     ):
         for rel_path, bf in sorted(parsed_map.items()):
             if not rel_path.lower().startswith("gamedata/dispos/"):
@@ -4027,6 +4808,23 @@ def validate_merged_outputs_standalone(
             van_gmap = {g.name: g for g in vdt.groups} if vdt is not None else {}
             for grp in dt.groups:
                 vgrp = van_gmap.get(grp.name)
+                # Build per-group multiset / excel_row historical invalid allowance for confirmed AI arg refs
+                vgrp_rows = vgrp.rows if vgrp is not None else []
+                v_erows = [int(getattr(vr, "excel_row", 0) or 0) for vr in vgrp_rows]
+                g_erows = [int(getattr(gr, "excel_row", 0) or 0) for gr in grp.rows]
+                use_ai_erow = (
+                    bool(v_erows) and all(e > 0 for e in v_erows) and len(set(v_erows)) == len(v_erows)
+                    and bool(g_erows) and all(e > 0 for e in g_erows) and len(set(g_erows)) == len(g_erows)
+                )
+                van_ai_erow_allow: collections.Counter[tuple[int, str, str, str]] = collections.Counter()
+                van_ai_grp_allow: collections.Counter[tuple[str, str, str]] = collections.Counter()
+                for vr in vgrp_rows:
+                    for v_af, v_tk, v_tok in _iter_dispos_ai_arg_refs(vr):
+                        v_cat = _catalog_by_kind[v_tk][1]
+                        if v_cat is None or v_tok not in v_cat:
+                            van_ai_grp_allow[(v_af, v_tk, v_tok)] += 1
+                            if use_ai_erow:
+                                van_ai_erow_allow[(int(vr.excel_row), v_af, v_tk, v_tok)] += 1
                 for idx, row in enumerate(grp.rows):
                     vrow = vgrp.rows[idx] if (vgrp is not None and idx < len(vgrp.rows)) else None
                     obj = f"配置/{grp.name}[#{idx}]"
@@ -4035,67 +4833,100 @@ def validate_merged_outputs_standalone(
                         van_pid = str(vrow.values.get("個人", "") or "") if vrow is not None else ""
                         if cur_pid and cur_pid not in _PERSON_SENTINELS and cur_pid not in final_pids:
                             if not (cur_pid == van_pid and (van_pids is None or cur_pid not in van_pids)):
-                                errors.append(f"{rel_path} [{obj}] 字段「個人」引用了不存在的角色 PID：{cur_pid}")
+                                errors.append(f"{rel_path} [{obj}] 字段「個人」引用了不存在的角色 PID：{cur_pid}{_hint(cur_pid)}")
                     if final_iids is not None:
                         for ik, _dk in mc.ITEM_SLOTS:
                             cur_it = str(row.values.get(ik, "") or "")
                             van_it = str(vrow.values.get(ik, "") or "") if vrow is not None else ""
                             if cur_it and cur_it not in mgs._ITEM_SENTINELS and cur_it not in final_iids:
                                 if not (cur_it == van_it and (van_iids is None or cur_it not in van_iids)):
-                                    errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了不存在的道具 IID：{cur_it}")
+                                    errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了不存在的道具 IID：{cur_it}{_hint(cur_it)}")
                     if final_rids is not None:
                         cur_rid = str(row.values.get("乗り物", "") or "")
                         van_rid = str(vrow.values.get("乗り物", "") or "") if vrow is not None else ""
                         if cur_rid and cur_rid not in mgs._RIDE_SENTINELS and cur_rid not in final_rids:
                             if not (cur_rid == van_rid and (van_rids is None or cur_rid not in van_rids)):
-                                errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了不存在的坐骑 RID：{cur_rid}")
+                                errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了不存在的坐骑 RID：{cur_rid}{_hint(cur_rid)}")
                     if final_legion_ids is not None:
                         cur_lid = str(row.values.get("軍団兵", "") or "")
                         van_lid = str(vrow.values.get("軍団兵", "") or "") if vrow is not None else ""
                         if cur_lid and cur_lid not in mgs._LEGION_SENTINELS and cur_lid not in final_legion_ids:
                             if not (cur_lid == van_lid and (van_legion_ids is None or cur_lid not in van_legion_ids)):
-                                errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了不存在的军团兵 LID：{cur_lid}")
+                                errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了不存在的军团兵 LID：{cur_lid}{_hint(cur_lid)}")
+                    for arg_f, tk, tok in _iter_dispos_ai_arg_refs(row):
+                        valid_ids, van_ids, _del, _sent, tgt_label = _catalog_by_kind[tk]
+                        if valid_ids is None or tok in valid_ids:
+                            continue
+                        if van_ids is None or tok not in van_ids:
+                            if use_ai_erow:
+                                ek = (int(row.excel_row), arg_f, tk, tok)
+                                if van_ai_erow_allow[ek] > 0:
+                                    van_ai_erow_allow[ek] -= 1
+                                    continue
+                            else:
+                                gk = (arg_f, tk, tok)
+                                if van_ai_grp_allow[gk] > 0:
+                                    van_ai_grp_allow[gk] -= 1
+                                    continue
+                        errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了不存在的{tgt_label}：{tok}{_hint(tok)}")
 
-        # 9b. When vanilla PIDs / IIDs / RIDs / LIDs were deleted, also check unmodified vanilla Dispos/*.bin
-        deleted_pids = (van_pids - final_pids) if (van_pids is not None and final_pids is not None) else set()
-        deleted_iids = (van_iids - final_iids) if (van_iids is not None and final_iids is not None) else set()
-        deleted_rids = (van_rids - final_rids) if (van_rids is not None and final_rids is not None) else set()
-        deleted_lids = (van_legion_ids - final_legion_ids) if (van_legion_ids is not None and final_legion_ids is not None) else set()
-        if deleted_pids or deleted_iids or deleted_rids or deleted_lids:
-            dispos_dir = plan.vanilla_gamedata / "Dispos"
+        # 9b. When vanilla PIDs / IIDs / RIDs / LIDs / SIDs were deleted, strictly verify ALL unmodified vanilla Dispos/*.bin
+        if deleted_pids or deleted_iids or deleted_rids or deleted_lids or deleted_sids:
             parsed_lower = {k.lower() for k in parsed_map}
-            if dispos_dir.is_dir():
-                for dp in sorted(dispos_dir.rglob("*.bin")):
-                    rel_path = f"GameData/Dispos/{dp.relative_to(dispos_dir).as_posix()}"
-                    if rel_path.lower() in parsed_lower:
-                        continue
-                    try:
-                        vbf = gb.read_bin(dp)
-                    except Exception:
-                        continue
-                    vdt = vbf.table("配置")
-                    if vdt is None:
-                        continue
-                    for grp in vdt.groups:
-                        for idx, row in enumerate(grp.rows):
-                            obj = f"配置/{grp.name}[#{idx}]"
-                            if deleted_pids:
-                                pid = str(row.values.get("個人", "") or "")
-                                if pid in deleted_pids:
-                                    errors.append(f"{rel_path} [{obj}] 字段「個人」引用了已删除的角色 PID：{pid}")
-                            if deleted_iids:
-                                for ik, _dk in mc.ITEM_SLOTS:
-                                    it = str(row.values.get(ik, "") or "")
-                                    if it in deleted_iids:
-                                        errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了已删除的道具 IID：{it}")
-                            if deleted_rids:
-                                rid = str(row.values.get("乗り物", "") or "")
-                                if rid in deleted_rids:
-                                    errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了已删除的坐骑 RID：{rid}")
-                            if deleted_lids:
-                                lid = str(row.values.get("軍団兵", "") or "")
-                                if lid in deleted_lids:
-                                    errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了已删除的军团兵 LID：{lid}")
+            seen_d_scan_err: set[str] = set()
+            for scan_err in list(plan.vanilla_dispos_scan_errors) + view._van_index.dispos_scan_issues():
+                if scan_err not in seen_d_scan_err:
+                    seen_d_scan_err.add(scan_err)
+                    errors.append(f"核验已删除定义的出击配置反向引用失败：{scan_err}")
+
+            live_dispos = dict(view._van_index.iter_matching(_is_dispos_bin))
+            all_dispos_rels = sorted(set(live_dispos) | set(plan.vanilla_dispos_rels))
+            for rel_path in all_dispos_rels:
+                if rel_path.lower() in parsed_lower:
+                    continue
+                dp = live_dispos.get(rel_path)
+                if dp is None:
+                    dp = find_vanilla_file(
+                        plan.vanilla_root, plan.vanilla_gamedata, rel_path, van_index=view._van_index
+                    )
+                if dp is None or not dp.is_file():
+                    errors.append(f"{rel_path} 在核验已删除定义的反向引用时缺失或无法访问")
+                    continue
+                try:
+                    vbf = gb.read_bin(dp)
+                except Exception as exc:
+                    errors.append(f"{rel_path} 在核验已删除定义的反向引用时读取或解析失败：{exc}")
+                    continue
+                vdt = vbf.table("配置")
+                if vdt is None:
+                    continue
+                for grp in vdt.groups:
+                    for idx, row in enumerate(grp.rows):
+                        obj = f"配置/{grp.name}[#{idx}]"
+                        if deleted_pids:
+                            pid = str(row.values.get("個人", "") or "")
+                            if pid in deleted_pids:
+                                errors.append(f"{rel_path} [{obj}] 字段「個人」引用了已删除的角色 PID：{pid}{_hint(pid)}")
+                        if deleted_iids:
+                            for ik, _dk in mc.ITEM_SLOTS:
+                                it = str(row.values.get(ik, "") or "")
+                                if it in deleted_iids:
+                                    errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了已删除的道具 IID：{it}{_hint(it)}")
+                        if deleted_rids:
+                            rid = str(row.values.get("乗り物", "") or "")
+                            if rid in deleted_rids:
+                                errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了已删除的坐骑 RID：{rid}{_hint(rid)}")
+                        if deleted_lids:
+                            lid = str(row.values.get("軍団兵", "") or "")
+                            if lid in deleted_lids:
+                                errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了已删除的军团兵 LID：{lid}{_hint(lid)}")
+                        for arg_f, tk, tok in _iter_dispos_ai_arg_refs(row):
+                            if tk == "PID" and tok in deleted_pids:
+                                errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了已删除的角色 PID：{tok}{_hint(tok)}")
+                            elif tk == "IID" and tok in deleted_iids:
+                                errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了已删除的道具 IID：{tok}{_hint(tok)}")
+                            elif tk == "SID" and tok in deleted_sids:
+                                errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了已删除的特技 SID：{tok}{_hint(tok)}")
 
     # 10. Terrain TID reference validation against final effective Terrain.bin
     parsed_lower_all = {k.lower() for k in parsed_map}
@@ -4217,7 +5048,28 @@ def validate_merged_outputs_standalone(
                 _record_deleted_tid_refs(rel_path, vrefs)
 
     if errors:
-        preview = "\n".join(f"• {e}" for e in errors[:12])
+        # Select representative errors across distinct referencing files/tables first so one noisy table cannot mask others
+        selected: list[str] = []
+        seen_idx: set[int] = set()
+        seen_buckets: set[str] = set()
+        for idx, e in enumerate(errors):
+            if len(selected) >= 12:
+                break
+            bkt = e.split("]", 1)[0]
+            if "/" in bkt and "[" in bkt:
+                file_part, inner = bkt.split("[", 1)
+                tbl_part = inner.split("/", 1)[0]
+                bkt = f"{file_part.strip()}|{tbl_part.strip()}"
+            if bkt not in seen_buckets:
+                seen_buckets.add(bkt)
+                seen_idx.add(idx)
+                selected.append(e)
+        for idx, e in enumerate(errors):
+            if len(selected) >= 12:
+                break
+            if idx not in seen_idx:
+                selected.append(e)
+        preview = "\n".join(f"• {e}" for e in selected)
         tail = f"\n…等共 {len(errors)} 处校验错误" if len(errors) > 12 else ""
         raise MergeValidationError(f"合并结果校验失败，已中止导出：\n{preview}{tail}")
 
@@ -4357,6 +5209,125 @@ def _deliver_into_empty_dir(target_dir: Path, stage_dir: Path) -> None:
         raise
 
 
+def _build_merged_bin_for_export(
+    rel_posix: str,
+    van_bf: gb.BinFile,
+    a_bf: gb.BinFile,
+    b_bf: gb.BinFile,
+    *,
+    conflict_resolver: Callable[[dict[str, Any]], str | None],
+    a_file_present: bool,
+    b_file_present: bool,
+) -> tuple[bytes, gb.BinFile, mmbs.BinBuildManifest, str | None]:
+    """Recompute a single merged BIN from original 3-way inputs and return `(blob, bf, manifest, write_err)`."""
+    blob, m_info = ma.merge_bin_three_way(
+        van_bf,
+        a_bf,
+        b_bf,
+        conflict_resolver=conflict_resolver,
+        strict_identity=True,
+        enable_structural_conflicts=True,
+        rel_path=rel_posix,
+        a_file_present=a_file_present,
+        b_file_present=b_file_present,
+        return_bin_file=True,
+    )
+    if m_info.get("conflicts"):
+        raise MergeConflictUnresolvedError(
+            f"{rel_posix} 仍存在未解决冲突：{m_info['conflicts'][:3]}"
+        )
+    out_bf: gb.BinFile = m_info["bin_file"]
+    write_err: str | None = m_info.get("write_error")
+    struct_s = m_info.get("structural") or {}
+    omitted = (write_err is None) and _bins_structurally_equal(van_bf, out_bf)
+    manifest = mmbs.BinBuildManifest(
+        rel_path=rel_posix,
+        omitted=omitted,
+        expected_bf=copy.deepcopy(out_bf),
+        absent_row_keys={k: set(v) for k, v in (struct_s.get("absent_row_keys") or {}).items()},
+        absent_group_names={k: set(v) for k, v in (struct_s.get("absent_group_names") or {}).items()},
+        structural_tables=set(struct_s.get("structural_tables") or ()),
+    )
+    if write_err is None:
+        mt.verify_raw_bin_bytes(blob)
+        bf = gb.read_bin(blob)
+    else:
+        bf = out_bf
+    return blob, bf, manifest, write_err
+
+
+def _build_merged_person_reliance_for_export(
+    van_p_bytes: bytes,
+    a_p_bytes: bytes,
+    b_p_bytes: bytes,
+    van_r_bytes: bytes | None,
+    a_r_bytes: bytes | None,
+    b_r_bytes: bytes | None,
+    *,
+    van_p_bf: gb.BinFile,
+    van_r_bf: gb.BinFile | None,
+    person_conflict_resolver: Callable[[dict[str, Any]], str | None],
+    reliance_conflict_resolver: Callable[[dict[str, Any]], str | None],
+    a_person_present: bool,
+    b_person_present: bool,
+    p_rel: str = "GameData/Person.bin",
+    r_rel: str = "GameData/Reliance.bin",
+) -> tuple[bytes, bytes | None, dict[str, Any], mmbs.BinBuildManifest, mmbs.BinBuildManifest | None]:
+    """Recompute Person.bin + Reliance.bin from original inputs with independent expected manifests."""
+    try:
+        merged_p_bytes, merged_r_bytes, pr_info = ma.merge_person_and_reliance(
+            van_p_bytes,
+            a_p_bytes,
+            b_p_bytes,
+            van_r_bytes,
+            a_r_bytes,
+            b_r_bytes,
+            person_conflict_resolver=person_conflict_resolver,
+            reliance_conflict_resolver=reliance_conflict_resolver,
+            strict_identity=True,
+            enable_structural_conflicts=True,
+            a_person_present=a_person_present,
+            b_person_present=b_person_present,
+            person_rel_path=p_rel,
+            reliance_rel_path=r_rel,
+            return_bin_files=True,
+        )
+    except ValueError as exc:
+        raise MergeValidationError(f"角色与支援联合合并校验失败：{exc}") from exc
+
+    if pr_info.get("person", {}).get("conflicts"):
+        raise MergeConflictUnresolvedError(
+            f"{p_rel} 仍存在未解决冲突：{pr_info['person']['conflicts'][:3]}"
+        )
+    if pr_info.get("reliance", {}).get("conflicts"):
+        raise MergeConflictUnresolvedError(
+            f"{r_rel} 仍存在未解决冲突：{pr_info['reliance']['conflicts'][:3]}"
+        )
+
+    p_bf_exp: gb.BinFile = pr_info["person"]["bin_file"]
+    p_struct = pr_info["person"].get("structural") or {}
+    p_omitted = _bins_structurally_equal(van_p_bf, p_bf_exp)
+    p_manifest = mmbs.BinBuildManifest(
+        rel_path=p_rel,
+        omitted=p_omitted,
+        expected_bf=copy.deepcopy(p_bf_exp),
+        absent_row_keys={k: set(v) for k, v in (p_struct.get("absent_row_keys") or {}).items()},
+        absent_group_names={k: set(v) for k, v in (p_struct.get("absent_group_names") or {}).items()},
+        structural_tables=set(p_struct.get("structural_tables") or ()),
+    )
+
+    r_manifest: mmbs.BinBuildManifest | None = None
+    if merged_r_bytes is not None and van_r_bf is not None:
+        r_bf_exp: gb.BinFile = pr_info["reliance"]["bin_file"]
+        r_omitted = _bins_structurally_equal(van_r_bf, r_bf_exp)
+        r_manifest = mmbs.BinBuildManifest(
+            rel_path=r_rel,
+            omitted=r_omitted,
+            expected_bf=copy.deepcopy(r_bf_exp),
+        )
+    return merged_p_bytes, merged_r_bytes, pr_info, p_manifest, r_manifest
+
+
 def export_merge(
     plan: MergePlan,
     choices: dict[str, str],
@@ -4372,11 +5343,17 @@ def export_merge(
 
     _check_cancelled()
 
-    # 1. Blocker & choice completeness checks
+    # 1. Blocker & choice completeness checks (accept ONLY valid choices within current plan)
     if plan.blocker_count > 0:
         preview = "\n".join(f"• [{b.rel_path}] {b.reason}" for b in plan.blockers[:8])
         raise MergeBlockedError(
             f"当前存在 {plan.blocker_count} 个阻断项，无法导出：\n{preview}"
+        )
+
+    extra_cids = [cid for cid in choices if cid not in plan.conflicts]
+    if extra_cids:
+        raise MergeConflictUnresolvedError(
+            f"存在不属于当前分析计划的冲突决策（共 {len(extra_cids)} 项）：" + "；".join(str(x) for x in extra_cids[:3])
         )
 
     unresolved: list[str] = []
@@ -4426,30 +5403,79 @@ def export_merge(
     )
     van_index = _VanillaPathIndex(plan.vanilla_root, plan.vanilla_gamedata)
 
+    consumed_bin_cids: set[str] = set()
+    expected_bin_cids = {
+        cid
+        for cid, citem in plan.conflicts.items()
+        if citem.table not in ("MSBT", "地形", "头像")
+    }
+
     def _make_resolver(rel_path: str) -> Callable[[dict[str, Any]], str | None]:
         def _resolve(cdict: dict[str, Any]) -> str | None:
-            cid = make_conflict_id(
-                rel_path,
-                str(cdict.get("table", "")),
-                str(cdict.get("group", "")),
-                str(cdict.get("row_id", "")),
-                str(cdict.get("field", "")),
-            )
+            if cdict.get("conflict_kind") == "bin_struct":
+                obj_kind = str(cdict.get("object_kind") or "row")
+                raw_key = str(cdict.get("row", "") or cdict.get("group", ""))
+                cid = mmbs.make_struct_conflict_id(
+                    rel_path,
+                    str(cdict.get("table", "")),
+                    str(cdict.get("group", "")),
+                    obj_kind,
+                    raw_key,
+                )
+            else:
+                cid = make_conflict_id(
+                    rel_path,
+                    str(cdict.get("table", "")),
+                    str(cdict.get("group", "")),
+                    str(cdict.get("row_id", "")),
+                    str(cdict.get("field", "")),
+                )
+            if cid not in plan.conflicts:
+                return None
+            if cid in consumed_bin_cids:
+                raise MergeValidationError(f"重算期间检测到重复消费同一冲突决策：{cid}")
             ch = choices.get(cid)
-            return ch if ch in VALID_CHOICES else None
+            if ch in VALID_CHOICES:
+                consumed_bin_cids.add(cid)
+                return ch
+            return None
         return _resolve
+
+    # Collect abandoned newly-added IDs (resolved to BASE when base_absent) for cross-file reference checks
+    abandoned_ids: dict[str, set[str]] = {}
+    for cid, citem in plan.conflicts.items():
+        smeta = citem.struct_meta
+        if not isinstance(smeta, dict):
+            continue
+        ch = choices.get(cid)
+        if smeta.get("base_state") == "absent" and ch == CHOICE_BASE:
+            raw_k = str(smeta.get("raw_key") or citem.row_key)
+            low_p = citem.rel_path.lower()
+            if low_p in ("gamedata/item.bin", "gamedata/item_p0.bin", "gamedata/item_p1.bin") and citem.table == "アイテム":
+                abandoned_ids.setdefault("IID", set()).add(raw_k)
+            elif low_p == "gamedata/job.bin" and citem.table == "兵種":
+                abandoned_ids.setdefault("JID", set()).add(raw_k)
+            elif low_p == "gamedata/job.bin" and citem.table == "支援効果":
+                abandoned_ids.setdefault("SUPPORT", set()).add(raw_k)
+            elif low_p in ("gamedata/skill.bin", "gamedata/skill_p0.bin", "gamedata/skill_p1.bin") and citem.table == "スキル":
+                abandoned_ids.setdefault("SID", set()).add(raw_k)
+            elif low_p == "gamedata/person.bin" and citem.table == "個人":
+                abandoned_ids.setdefault("PID", set()).add(raw_k)
 
     # 4. Recompute every output file cleanly from original disk inputs using typed values
     staged_bytes: dict[str, bytes] = {}
     staged_bins: dict[str, tuple[bytes, gb.BinFile]] = {}
+    unserializable_bins: dict[str, tuple[gb.BinFile, str]] = {}
+    staged_bin_manifests: dict[str, tuple[mmbs.BinBuildManifest, Path | None]] = {}
     staged_vanilla_bins: dict[str, gb.BinFile] = {}
     staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]] = {}
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] = {}
     staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]] = {}
     reverted_paths: list[str] = []
+    actual_person_slot_remaps: dict[str, dict[str, int]] = {}
 
-    p_rel = "GameData/Person.bin"
-    r_rel = "GameData/Reliance.bin"
+    p_rel = _find_rel_by_lower(plan.files, "gamedata/person.bin") or "GameData/Person.bin"
+    r_rel = _find_rel_by_lower(plan.files, "gamedata/reliance.bin") or "GameData/Reliance.bin"
     handled: set[str] = set()
 
     if p_rel in plan.files or r_rel in plan.files:
@@ -4457,9 +5483,10 @@ def export_merge(
         vp_path = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, p_rel, van_index=van_index)
         vr_path = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, r_rel, van_index=van_index)
         if vp_path is None:
-            raise MergeValidationError("原版基线缺少 GameData/Person.bin，无法导出角色合并结果")
+            raise MergeValidationError(f"原版基线缺少 {p_rel}，无法导出角色合并结果")
         van_p_bytes = vp_path.read_bytes()
         van_p_bf = gb.read_bin(van_p_bytes)
+        staged_vanilla_bins[p_rel] = van_p_bf
         a_p_bytes = (
             _mod_disk_path(plan.mod_a_root, plan.mod_a_files, p_rel).read_bytes()
             if p_rel in plan.mod_a_files
@@ -4474,6 +5501,8 @@ def export_merge(
         involve_r = r_rel in plan.files
         van_r_bytes = vr_path.read_bytes() if (involve_r and vr_path is not None) else None
         van_r_bf = gb.read_bin(van_r_bytes) if van_r_bytes is not None else None
+        if van_r_bf is not None:
+            staged_vanilla_bins[r_rel] = van_r_bf
         a_r_bytes = (
             _mod_disk_path(plan.mod_a_root, plan.mod_a_files, r_rel).read_bytes()
             if (involve_r and r_rel in plan.mod_a_files)
@@ -4485,40 +5514,40 @@ def export_merge(
             else van_r_bytes
         )
 
-        merged_p_bytes, merged_r_bytes, pr_info = ma.merge_person_and_reliance(
+        merged_p_bytes, merged_r_bytes, pr_info, p_manifest, r_manifest = _build_merged_person_reliance_for_export(
             van_p_bytes,
             a_p_bytes,
             b_p_bytes,
             van_r_bytes,
             a_r_bytes,
             b_r_bytes,
+            van_p_bf=van_p_bf,
+            van_r_bf=van_r_bf,
             person_conflict_resolver=_make_resolver(p_rel),
             reliance_conflict_resolver=_make_resolver(r_rel),
-            strict_identity=True,
+            a_person_present=(p_rel in plan.mod_a_files),
+            b_person_present=(p_rel in plan.mod_b_files),
+            p_rel=p_rel,
+            r_rel=r_rel,
         )
-        if pr_info.get("person", {}).get("conflicts"):
-            raise MergeConflictUnresolvedError(
-                f"GameData/Person.bin 仍存在未解决冲突：{pr_info['person']['conflicts'][:3]}"
-            )
-        if pr_info.get("reliance", {}).get("conflicts"):
-            raise MergeConflictUnresolvedError(
-                f"GameData/Reliance.bin 仍存在未解决冲突：{pr_info['reliance']['conflicts'][:3]}"
-            )
+        actual_person_slot_remaps = dict(pr_info.get("slot_remaps") or {})
 
         if p_rel in plan.files:
             mt.verify_raw_bin_bytes(merged_p_bytes)
             mp_bf = gb.read_bin(merged_p_bytes)
-            if _bins_structurally_equal(van_p_bf, mp_bf):
+            staged_bin_manifests[p_rel] = (p_manifest, vp_path)
+            if p_manifest.omitted:
                 reverted_paths.append(p_rel)
             else:
                 staged_bytes[p_rel] = merged_p_bytes
                 staged_bins[p_rel] = (merged_p_bytes, mp_bf)
             handled.add(p_rel)
 
-        if involve_r and merged_r_bytes is not None and van_r_bf is not None:
+        if involve_r and merged_r_bytes is not None and van_r_bf is not None and r_manifest is not None:
             mt.verify_raw_bin_bytes(merged_r_bytes)
             mr_bf = gb.read_bin(merged_r_bytes)
-            if _bins_structurally_equal(van_r_bf, mr_bf):
+            staged_bin_manifests[r_rel] = (r_manifest, vr_path)
+            if r_manifest.omitted:
                 reverted_paths.append(r_rel)
             else:
                 staged_bytes[r_rel] = merged_r_bytes
@@ -4652,40 +5681,81 @@ def export_merge(
         van_bf = gb.read_bin(van_bytes)
         staged_vanilla_bins[rel_posix] = van_bf
 
-        if fp.strategy == "copy_a" and fp.conflict_count == 0:
-            blob = a_disk_p.read_bytes()
-            mt.verify_raw_bin_bytes(blob)
-            bf = gb.read_bin(blob)
-        elif fp.strategy == "copy_b" and fp.conflict_count == 0:
-            blob = b_disk_p.read_bytes()
-            mt.verify_raw_bin_bytes(blob)
-            bf = gb.read_bin(blob)
-        elif fp.strategy == "copy_same" and fp.conflict_count == 0:
-            blob = a_disk_p.read_bytes()
-            mt.verify_raw_bin_bytes(blob)
-            bf = gb.read_bin(blob)
+        use_copy_fastpath = False
+        fast_blob: bytes | None = None
+        fast_bf: gb.BinFile | None = None
+        if fp.strategy in ("copy_a", "copy_b", "copy_same") and fp.conflict_count == 0:
+            src_p = b_disk_p if fp.strategy == "copy_b" else a_disk_p
+            fast_blob = src_p.read_bytes()
+            mt.verify_raw_bin_bytes(fast_blob)
+            fast_bf = gb.read_bin(fast_blob)
+            # Only allow raw-copy fast-path when container indices already satisfy sequential rules (P2-03)
+            use_copy_fastpath = mmbs.bin_structural_indices_valid(rel_posix, fast_bf)
+
+        if use_copy_fastpath and fast_blob is not None and fast_bf is not None:
+            blob = fast_blob
+            bf = fast_bf
+            abs_rows: dict[str, set[str]] = {}
+            abs_grps: dict[str, set[str]] = {}
+            s_tbls: set[str] = set()
+            for vt in van_bf.tables:
+                mt_t = bf.table(vt.name)
+                if mt_t is None:
+                    continue
+                if mmbs.is_struct_row_scope(rel_posix, vt.name):
+                    s_tbls.add(vt.name)
+                    diff_k = {r.key for r in vt.rows if r.key} - {r.key for r in mt_t.rows if r.key}
+                    if diff_k:
+                        abs_rows[vt.name] = diff_k
+                elif mmbs.is_struct_group_scope(rel_posix, vt.name):
+                    s_tbls.add(vt.name)
+                    diff_g = {g.name for g in vt.groups if g.name} - {g.name for g in mt_t.groups if g.name}
+                    if diff_g:
+                        abs_grps[vt.name] = diff_g
+            omitted = _bins_structurally_equal(van_bf, bf)
+            b_manifest = mmbs.BinBuildManifest(
+                rel_path=rel_posix,
+                omitted=omitted,
+                expected_bf=copy.deepcopy(bf),
+                absent_row_keys=abs_rows,
+                absent_group_names=abs_grps,
+                structural_tables=s_tbls,
+                renumbered_indices=True,
+            )
+            staged_bin_manifests[rel_posix] = (b_manifest, vp)
+            if omitted:
+                reverted_paths.append(rel_posix)
+            else:
+                staged_bytes[rel_posix] = blob
+                staged_bins[rel_posix] = (blob, bf)
         else:
             a_bf = gb.read_bin(a_disk_p) if rel_posix in plan.mod_a_files else van_bf
             b_bf = gb.read_bin(b_disk_p) if rel_posix in plan.mod_b_files else van_bf
-            blob, m_info = ma.merge_bin_three_way(
+            blob, bf, b_manifest, write_err = _build_merged_bin_for_export(
+                rel_posix,
                 van_bf,
                 a_bf,
                 b_bf,
                 conflict_resolver=_make_resolver(rel_posix),
-                strict_identity=True,
+                a_file_present=(rel_posix in plan.mod_a_files),
+                b_file_present=(rel_posix in plan.mod_b_files),
             )
-            if m_info.get("conflicts"):
-                raise MergeConflictUnresolvedError(
-                    f"{rel_posix} 仍存在未解决冲突：{m_info['conflicts'][:3]}"
-                )
-            mt.verify_raw_bin_bytes(blob)
-            bf = gb.read_bin(blob)
+            if write_err is not None:
+                unserializable_bins[rel_posix] = (bf, write_err)
+            else:
+                staged_bin_manifests[rel_posix] = (b_manifest, vp)
+                if b_manifest.omitted:
+                    reverted_paths.append(rel_posix)
+                else:
+                    staged_bytes[rel_posix] = blob
+                    staged_bins[rel_posix] = (blob, bf)
 
-        if _bins_structurally_equal(van_bf, bf):
-            reverted_paths.append(rel_posix)
-        else:
-            staged_bytes[rel_posix] = blob
-            staged_bins[rel_posix] = (blob, bf)
+    # Verify every expected BIN conflict decision was consumed exactly once (catches missed conflicts)
+    missed_bin_cids = sorted(expected_bin_cids - consumed_bin_cids)
+    if missed_bin_cids:
+        raise MergeValidationError(
+            f"重算期间存在 {len(missed_bin_cids)} 项 BIN 冲突决策未被消费（分析计划与重算不一致）：{missed_bin_cids[:3]}"
+        )
 
     # Check case-insensitive path collisions across staged outputs
     seen_out_lower: dict[str, str] = {}
@@ -4706,6 +5776,9 @@ def export_merge(
         staged_terrains=staged_terrains,
         warning_details_out=val_warning_details,
         vanilla_bins=staged_vanilla_bins,
+        choices=choices,
+        abandoned_ids=abandoned_ids,
+        unserializable_bins=unserializable_bins,
     )
 
     # 6. Build in sibling temp dir, readback-verify EVERY choice, then deliver atomically
@@ -4754,6 +5827,16 @@ def export_merge(
                 mt.verify_raw_bin_bytes(disk_bytes)
                 readback_bins[rel_posix] = gb.read_bin(disk_bytes)
 
+        # Independent BIN manifest readback verification (covers written AND omitted reverted_paths!)
+        for rel_posix, (b_manifest, vp) in sorted(staged_bin_manifests.items()):
+            staged_p = stage_romfs / rel_posix
+            try:
+                rb_bf = mmbs.verify_bin_readback(rel_posix, staged_p, b_manifest, van_path=vp)
+            except Exception as exc:
+                raise MergeValidationError(str(exc)) from exc
+            if rb_bf is not None:
+                readback_bins[rel_posix] = rb_bf
+
         for rel_posix, (build_res, vp) in sorted(staged_msbt.items()):
             staged_p = stage_romfs / rel_posix
             try:
@@ -4775,8 +5858,26 @@ def export_merge(
             except Exception as exc:
                 raise MergeValidationError(str(exc)) from exc
 
+        # Independent structural-choice readback verification directly against analysis-time frozen 3-way snapshots (P2-02)
+        def _load_van_bin_for_readback(rel_p: str) -> gb.BinFile | None:
+            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel_p, van_index=van_index)
+            if vp is None or not vp.is_file():
+                return None
+            return gb.read_bin(vp)
+
+        try:
+            mmbs.verify_struct_choices_readback(
+                plan.conflicts,
+                choices,
+                readback_bins,
+                _load_van_bin_for_readback,
+                allowed_person_slot_remaps=actual_person_slot_remaps,
+            )
+        except Exception as exc:
+            raise MergeValidationError(str(exc)) from exc
+
         for cid, citem in plan.conflicts.items():
-            if citem.table in ("MSBT", "地形", "头像"):
+            if citem.table in ("MSBT", "地形", "头像") or citem.struct_meta is not None:
                 continue
             ch = choices[cid]
             expected_val = (
@@ -4796,7 +5897,7 @@ def export_merge(
                 citem.row_id,
                 citem.field,
             )
-            if not found or ma._norm_json(actual_val) != ma._norm_json(expected_val):
+            if not found or not mmbs.values_equal_exact(actual_val, expected_val):
                 raise MergeValidationError(
                     f"回读核对失败：{citem.rel_path} [{citem.row_display}.{citem.field_display}] "
                     f"预期={expected_val!r}，实际={actual_val!r}"
@@ -4836,6 +5937,8 @@ def export_merge(
             fmt_parts.append("头像")
         fmt_label = "/".join(fmt_parts) + "格式"
 
+        eff_items_export, _eff_f_export, _eff_r_export = build_effective_items_for_choices(plan, choices)
+        eff_auto_export = sum(1 for it in eff_items_export if it.kind == "auto")
         return {
             "target": out_romfs,
             "files": [str(out_romfs / rel) for rel in written_rels],
@@ -4843,7 +5946,8 @@ def export_merge(
             "written_count": len(written_rels),
             "reverted_paths": sorted(reverted_paths),
             "resolved_conflicts": len(plan.conflicts),
-            "auto_merged": plan.auto_count,
+            "auto_merged": eff_auto_export,
+            "person_slot_remaps": actual_person_slot_remaps,
             "validation_summary": (
                 f"{fmt_label}、引用完整性及 {len(plan.conflicts)} 项冲突回读核对全部通过"
             ),

@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 import mod_merge as mm
+import mod_merge_bin_structure as mmbs
 import mod_merge_face as mmf
 import mod_merge_msbt as mmm
 import mod_merge_terrain as mmt
@@ -70,6 +71,9 @@ class ModMergeFrame(ttk.Frame):
         self._choices: dict[str, str] = {}
         self._selected_file_filter: str | None = None  # None = all files
         self._item_by_iid: dict[str, mm.MergeItem] = {}
+        self._effective_items: list[mm.MergeItem] = []
+        self._effective_file_items: dict[str, list[mm.MergeItem]] = {}
+        self._effective_person_remaps: dict[str, dict[str, int]] = {}
 
         # Background worker state
         self._is_visible = False
@@ -822,13 +826,15 @@ class ModMergeFrame(ttk.Frame):
             messagebox.showerror("导出目录无效", str(exc), parent=self)
             return False
 
+        eff_items_confirm, _eff_f_confirm, _eff_r_confirm = mm.build_effective_items_for_choices(plan, self._choices)
+        eff_auto_confirm = sum(1 for it in eff_items_confirm if it.kind == "auto")
         confirm_lines = [
             "即将导出合并后的普通 RomFS Mod：",
             f"• 原版基线：{plan.vanilla_gamedata}",
             f"• Mod A：{plan.mod_a_root}",
             f"• Mod B：{plan.mod_b_root}",
             f"• 输出位置：{out_romfs}",
-            f"• 涉及文件：{plan.total_files_count} 个（自动合并 {plan.auto_count} 项，已解决冲突 {plan.conflict_count} 项）",
+            f"• 涉及文件：{plan.total_files_count} 个（自动合并 {eff_auto_confirm} 项，已解决冲突 {plan.conflict_count} 项）",
             "",
             "提示：不会修改原版、源 Mod A/B 或当前工作台编辑会话；仅输出相对原版有变化的文件。",
             "请确认 A 与 B 均基于当前选定的原版基线。确认开始导出吗？",
@@ -939,6 +945,15 @@ class ModMergeFrame(ttk.Frame):
         ]
         if reverted:
             lines.append(f"恢复为原版未输出：{len(reverted)} 个（{', '.join(reverted[:5])}）")
+        slot_remaps = res.get("person_slot_remaps") or {}
+        if slot_remaps:
+            rm_desc = "、".join(
+                f"{pid} ({rm['from']} → {rm['to']})"
+                for pid, rm in sorted(slot_remaps.items())[:5]
+            )
+            if len(slot_remaps) > 5:
+                rm_desc += f" 等共 {len(slot_remaps)} 项"
+            lines.append(f"角色通行编号重排：{rm_desc}")
         warns = res.get("warnings") or []
         if warns:
             lines.append(f"\n注意事项（共 {len(warns)} 条）：")
@@ -1048,6 +1063,14 @@ class ModMergeFrame(ttk.Frame):
             return "阻断导出", item.status_label, "blocker"
         cid = item.conflict_id
         choice = self._choices.get(cid) if cid is not None else None
+        if isinstance(item.struct_meta, dict):
+            return mmbs.effective_struct_result_and_status(
+                item.struct_meta,
+                choice,
+                a_val=item.a_val,
+                b_val=item.b_val,
+                base_val=item.base_val,
+            )
         if choice == mm.CHOICE_A:
             return mm.format_value_short(item.a_val), "已选 A", "resolved"
         if choice == mm.CHOICE_B:
@@ -1080,6 +1103,16 @@ class ModMergeFrame(ttk.Frame):
         banner_parts: list[str] = []
         if base_parts:
             banner_parts.append("基线提示：" + " ".join(base_parts))
+
+        eff_remaps = mm.compute_effective_person_slot_remaps(plan, self._choices)
+        if eff_remaps:
+            rm_desc = "、".join(
+                f"{pid} ({rm['from']} → {rm['to']})"
+                for pid, rm in sorted(eff_remaps.items())[:5]
+            )
+            if len(eff_remaps) > 5:
+                rm_desc += f" 等共 {len(eff_remaps)} 项"
+            banner_parts.append(f"当前选择角色通行编号重排预览：{rm_desc}")
 
         max_preview = 3
         if has_exported:
@@ -1129,14 +1162,22 @@ class ModMergeFrame(ttk.Frame):
     def _refresh_summary_and_views(self) -> None:
         plan = self._plan
         if plan is None:
+            self._effective_items = []
+            self._effective_file_items = {}
+            self._effective_person_remaps = {}
             self._sum_files_lbl.configure(text="涉及文件：0")
             self._sum_auto_lbl.configure(text="自动合并项：0")
             self._sum_conflict_lbl.configure(text="待解决冲突：0")
             self._sum_blocker_lbl.configure(text="阻断项：0")
         else:
+            eff_items, eff_file_items, eff_remaps = mm.build_effective_items_for_choices(plan, self._choices)
+            self._effective_items = eff_items
+            self._effective_file_items = eff_file_items
+            self._effective_person_remaps = eff_remaps
+            eff_auto = sum(1 for it in eff_items if it.kind == "auto")
             unresolved = plan.unresolved_count(self._choices)
             self._sum_files_lbl.configure(text=f"涉及文件：{plan.total_files_count}")
-            self._sum_auto_lbl.configure(text=f"自动合并项：{plan.auto_count}")
+            self._sum_auto_lbl.configure(text=f"自动合并项：{eff_auto}")
             self._sum_conflict_lbl.configure(
                 text=f"待解决冲突：{unresolved} / {plan.conflict_count}"
             )
@@ -1154,24 +1195,27 @@ class ModMergeFrame(ttk.Frame):
             return
 
         total_unres = plan.unresolved_count(self._choices)
-        all_sum = f"冲突 {total_unres} · 阻断 {plan.blocker_count} · 自动 {plan.auto_count}"
+        total_auto = sum(1 for it in self._effective_items if it.kind == "auto")
+        all_sum = f"冲突 {total_unres} · 阻断 {plan.blocker_count} · 自动 {total_auto}"
         self.file_tree.insert("", "end", iid=self.ALL_FILES_IID, text="（全部文件）", values=(all_sum,))
 
         for rel, fp in plan.files.items():
+            fp_items = self._effective_file_items.get(rel, fp.items)
             unres = sum(
                 1
-                for it in fp.items
+                for it in fp_items
                 if it.kind == "conflict"
                 and it.conflict_id is not None
                 and self._choices.get(it.conflict_id) not in mm.VALID_CHOICES
             )
+            fp_auto = sum(1 for it in fp_items if it.kind == "auto")
             parts: list[str] = []
             if fp.blocker_count:
                 parts.append(f"阻断 {fp.blocker_count}")
             if fp.conflict_count:
                 parts.append(f"冲突 {unres}/{fp.conflict_count}")
-            if fp.auto_count:
-                parts.append(f"自动 {fp.auto_count}")
+            if fp_auto:
+                parts.append(f"自动 {fp_auto}")
             tag = "blocker" if fp.blocker_count else ("conflict" if unres else "auto")
             self.file_tree.insert("", "end", iid=rel, text=rel, values=(" · ".join(parts) or "无改动",), tags=(tag,))
 
@@ -1203,13 +1247,21 @@ class ModMergeFrame(ttk.Frame):
 
         shown = 0
         reselect: list[str] = []
-        for idx, item in enumerate(plan.items):
+        eff_items = self._effective_items
+        for idx, item in enumerate(eff_items):
             if file_filter is not None and item.rel_path != file_filter:
                 continue
             if only_conflicts and item.kind != "conflict":
                 continue
             res_txt, status_txt, tag = self._effective_item_result_and_status(item)
             if kw:
+                extra_terms: list[str] = []
+                if isinstance(item.struct_meta, dict):
+                    extra_terms.append(str(item.struct_meta.get("conflict_type_label") or ""))
+                    extra_terms.append(str(item.struct_meta.get("raw_key") or ""))
+                    for df in item.struct_meta.get("diff_fields") or ():
+                        extra_terms.append(str(df.get("field") or ""))
+                        extra_terms.append(str(df.get("field_display") or ""))
                 hay = " ".join([
                     item.rel_path,
                     item.table,
@@ -1224,11 +1276,12 @@ class ModMergeFrame(ttk.Frame):
                     res_txt,
                     status_txt,
                     item.reason,
+                    *extra_terms,
                 ]).lower()
                 if kw not in hay:
                     continue
 
-            iid = item.conflict_id if item.conflict_id is not None else f"I:{idx}"
+            iid = item.conflict_id if item.conflict_id is not None else (item.item_id or f"I:{idx}")
             self._item_by_iid[iid] = item
             self.item_tree.insert(
                 "",
@@ -1254,7 +1307,7 @@ class ModMergeFrame(ttk.Frame):
 
         if reselect:
             self.item_tree.selection_set(reselect)
-        self._filter_count_lbl.configure(text=f"显示 {shown} / {len(plan.items)} 项")
+        self._filter_count_lbl.configure(text=f"显示 {shown} / {len(eff_items)} 项")
         self._on_item_select()
 
     def _set_detail_text(self, content: str) -> None:
@@ -1263,7 +1316,23 @@ class ModMergeFrame(ttk.Frame):
         self.detail_text.insert("1.0", content)
         self.detail_text.configure(state="disabled")
 
-    def _format_item_detail(self, item: mm.MergeItem) -> str:
+    def _format_item_detail(self, item: mm.MergeItem, *, include_full_snapshot: bool = False) -> str:
+        if isinstance(item.struct_meta, dict):
+            ch = self._choices.get(item.conflict_id) if item.conflict_id else None
+            return mmbs.format_struct_detail(
+                rel_path=item.rel_path,
+                table=item.table,
+                group=item.group,
+                row_display=item.row_display or item.row_key,
+                field_display=item.field_display or item.field,
+                struct_meta=item.struct_meta,
+                choice=ch,
+                a_val=item.a_val,
+                b_val=item.b_val,
+                base_val=item.base_val,
+                reason=item.reason,
+                include_full_snapshot=include_full_snapshot,
+            )
         res_txt, status_txt, _tag = self._effective_item_result_and_status(item)
         if item.kind == "conflict" and item.conflict_id:
             ch = self._choices.get(item.conflict_id)
@@ -1697,16 +1766,16 @@ class ModMergeFrame(ttk.Frame):
             self._update_face_preview_for_item(sel[0], item)
         self._sync_busy_controls()
 
-    def _open_full_value_dialog(self) -> None:
+    def _open_full_value_dialog(self) -> tk.Toplevel | None:
         sel = self.item_tree.selection()
         if not sel:
-            return
+            return None
         item = self._item_by_iid.get(sel[0])
         if item is None:
-            return
+            return None
         win = tk.Toplevel(self)
         win.title(f"完整内容 · {item.rel_path}")
-        win.geometry("760x480")
+        win.geometry("760x520")
         win.transient(self.winfo_toplevel())
         txt = tk.Text(win, wrap="word")
         style_text_widget(txt, self.palette, ("TkFixedFont", 12))
@@ -1714,8 +1783,10 @@ class ModMergeFrame(ttk.Frame):
         txt.configure(yscrollcommand=ysb.set)
         txt.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
         ysb.pack(side="left", fill="y", pady=8, padx=(0, 8))
-        txt.insert("1.0", self._format_item_detail(item))
+        txt.insert("1.0", self._format_item_detail(item, include_full_snapshot=True))
         txt.configure(state="disabled")
+        win._detail_text = txt  # type: ignore[attr-defined]
+        return win
 
     def _open_warnings_dialog(self) -> None:
         plan = self._plan
