@@ -408,6 +408,7 @@ class TerrainEntryRecord:
     conflict_id: str | None = None
     base_absent: bool = False
     sort_key: tuple[Any, ...] = field(default_factory=tuple)
+    semantic_raw: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1464,6 +1465,21 @@ def _plan_terrain_core(
                     conflict_id=cid,
                     base_absent=False,
                     sort_key=sort_k,
+                    semantic_raw={
+                        "kind": "base",
+                        "scope_group_key": "base",
+                        "layer": layer,
+                        "row_id": row_id,
+                        "row_key": row_disp,
+                        "layout": van_doc.layout,
+                        "width": width,
+                        "height": height,
+                        "stride": stride,
+                        "arr_len": arr_len,
+                        "base_tid": bv,
+                        "a_tid": av,
+                        "b_tid": ov,
+                    },
                 )
                 core.records.append(rec)
                 if av and av != bv:
@@ -1709,6 +1725,22 @@ def _plan_terrain_core(
                             conflict_id=cid,
                             base_absent=not in_base,
                             sort_key=sort_k,
+                            semantic_raw={
+                                "kind": "submap",
+                                "scope_group_key": scope_gk,
+                                "layer": layer,
+                                "row_id": row_id,
+                                "row_key": row_disp,
+                                "layout": van_doc.layout,
+                                "width": width,
+                                "height": height,
+                                "stride": stride,
+                                "submap_bounds": core.submap_meta[sm_name][:4],
+                                "base_absent": not in_base,
+                                "base_rec": copy.deepcopy(br) if isinstance(br, dict) else None,
+                                "a_rec": copy.deepcopy(ar) if isinstance(ar, dict) else None,
+                                "b_rec": copy.deepcopy(orr) if isinstance(orr, dict) else None,
+                            },
                         )
                     )
                     btid = str(br["tid"]) if isinstance(br, dict) else None

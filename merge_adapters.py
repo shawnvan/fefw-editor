@@ -346,6 +346,7 @@ def _merge_positional_rows_three_way(
     *,
     conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
     events: list[dict[str, Any]] | None = None,
+    field_types: dict[str, str] | None = None,
 ) -> list[gb.Row]:
     """Positional stage-index 3-way merge for fixed-stage grouped tables like `支援効果`."""
     if len(base_rows) != len(inc_rows) or len(base_rows) != len(ours_rows):
@@ -427,6 +428,23 @@ def _merge_positional_rows_three_way(
                     "row": row_label,
                     "row_id": row_id,
                     "field": fn,
+                    "field_type": (field_types or {}).get(fn, ""),
+                    "identity_anchor": {
+                        "kind": "stage",
+                        "stage_index": ri,
+                        "stage_count": len(base_rows),
+                        "base_stage_count": len(base_rows),
+                        "a_stage_count": len(inc_rows),
+                        "b_stage_count": len(ours_rows),
+                        "base_key": br.key,
+                        "a_key": ir.key,
+                        "b_key": or_.key,
+                        "reliable": (
+                            table_name == "支援効果"
+                            and len(base_rows) == len(inc_rows) == len(ours_rows)
+                            and len(base_rows) > 0
+                        ),
+                    },
                     "base": bv,
                     "incoming": iv,
                     "ours": ov,
@@ -463,6 +481,7 @@ def _merge_row_list_three_way(
     conflict_resolver: Callable[[dict[str, Any]], str | None] | None = None,
     events: list[dict[str, Any]] | None = None,
     strict_identity: bool = False,
+    field_types: dict[str, str] | None = None,
 ) -> list[gb.Row]:
     allowed_shop_ers: set[int] | None = None
     if table_name == "店":
@@ -823,12 +842,44 @@ def _merge_row_list_three_way(
                         "reason": "ambiguous row identity for field conflict",
                     })
                 else:
+                    if unique_ident is None:
+                        id_anchor: dict[str, Any] = {
+                            "kind": "positional",
+                            "reliable": False,
+                            "note": "位置型行索引身份无法证明与历史对象一致，需人工确认",
+                        }
+                    elif unique_ident[0] == "shop_er":
+                        b_item = b_row.values.get("アイテム")
+                        i_item = i_row.values.get("アイテム")
+                        o_item = o_row.values.get("アイテム")
+                        shop_ok = (
+                            bool(b_item)
+                            and fname != "アイテム"
+                            and _norm_json(b_item) == _norm_json(i_item) == _norm_json(o_item)
+                            and b_row.key == i_row.key == o_row.key
+                        )
+                        id_anchor = {
+                            "kind": "shop_er",
+                            "excel_row": int(b_row.excel_row),
+                            "base_key": b_row.key,
+                            "base_item": b_item,
+                            "a_key": i_row.key,
+                            "a_item": i_item,
+                            "b_key": o_row.key,
+                            "b_item": o_item,
+                            "reliable": shop_ok,
+                            "note": "" if shop_ok else "商店行号身份缺少一致的道具锚点，无法证明与历史行同一对象",
+                        }
+                    else:
+                        id_anchor = {"kind": unique_ident[0], "reliable": True}
                     cdict = {
                         "table": table_name,
                         "group": group_name,
                         "row": row_lbl,
                         "row_id": row_id,
                         "field": fname,
+                        "field_type": (field_types or {}).get(fname, ""),
+                        "identity_anchor": id_anchor,
                         "base": raw_bv,
                         "incoming": raw_iv,
                         "ours": raw_ov,
@@ -1023,6 +1074,7 @@ def _merge_tables_three_way(
                     if abs_keys:
                         struct_summary_out.setdefault("absent_row_keys", {})[tbl.name] = abs_keys
             else:
+                ft_map = {f.unique_name: f.ftype for f in bt.fields}
                 tbl.rows = _merge_row_list_three_way(
                     tbl.name,
                     "",
@@ -1033,6 +1085,7 @@ def _merge_tables_three_way(
                     conflict_resolver=conflict_resolver,
                     events=events,
                     strict_identity=strict_identity,
+                    field_types=ft_map,
                 )
             added_rows += max(0, len(tbl.rows) - before_n)
         else:
@@ -1085,6 +1138,7 @@ def _merge_tables_three_way(
                             {r.excel_row for gg in ot.groups if gg.name != g.name for r in gg.rows if r.excel_row > 0}
                             - {r.excel_row for gg in bt.groups if gg.name != g.name for r in gg.rows if r.excel_row > 0}
                         )
+                    ft_map = {f.unique_name: f.ftype for f in bt.fields}
                     if tbl.name == "支援効果":
                         g.rows = _merge_positional_rows_three_way(
                             tbl.name,
@@ -1095,6 +1149,7 @@ def _merge_tables_three_way(
                             conflicts,
                             conflict_resolver=conflict_resolver,
                             events=events,
+                            field_types=ft_map,
                         )
                     else:
                         g.rows = _merge_row_list_three_way(
@@ -1109,6 +1164,7 @@ def _merge_tables_three_way(
                             conflict_resolver=conflict_resolver,
                             events=events,
                             strict_identity=strict_identity,
+                            field_types=ft_map,
                         )
                     added_rows += max(0, len(g.rows) - before_n)
                 elif bg is not None and og is None:
@@ -2182,6 +2238,8 @@ def _merge_reliance_matrix_and_tables(
                             "row": f"{rk} <-> {ck}",
                             "row_id": f"matrix:{rk}::{ck}",
                             "field": col_name,
+                            "field_type": "matrix_u8",
+                            "identity_anchor": {"kind": "matrix", "reliable": True},
                             "base": bv,
                             "incoming": iv,
                             "ours": ov,

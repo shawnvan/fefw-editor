@@ -251,6 +251,7 @@ class MergeItem:
     base_absent: bool = False
     face_meta: dict[str, Any] | None = None
     struct_meta: dict[str, Any] | None = None
+    semantic_fp: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1515,6 +1516,17 @@ def _event_to_merge_item(
     )
 
 
+_PLAN_FP_MOD: Any = None
+
+
+def _get_plan_fp_mod() -> Any:
+    global _PLAN_FP_MOD
+    if _PLAN_FP_MOD is None:
+        import mod_merge_plan as mmp_mod
+        _PLAN_FP_MOD = mmp_mod
+    return _PLAN_FP_MOD
+
+
 def _conflict_dict_to_merge_item(
     rel_path: str,
     c: dict[str, Any],
@@ -1572,6 +1584,9 @@ def _conflict_dict_to_merge_item(
             )
         seen_cids.add(cid)
         type_lbl = str(smeta.get("conflict_type_label") or "结构冲突")
+        sfp = _get_plan_fp_mod().compute_bin_struct_semantic_fp(
+            rel_path, table, group, raw_key, smeta
+        )
         return MergeItem(
             item_id=cid,
             kind="conflict",
@@ -1593,6 +1608,7 @@ def _conflict_dict_to_merge_item(
             conflict_id=cid,
             base_absent=bool(c.get("base_absent", False)),
             struct_meta=smeta,
+            semantic_fp=sfp,
         )
 
     resolvable = bool(c.get("resolvable")) and bool(fname) and bool(row_id)
@@ -1619,6 +1635,19 @@ def _conflict_dict_to_merge_item(
                 seq=seq,
             )
         seen_cids.add(cid)
+        sfp = _get_plan_fp_mod().compute_bin_field_semantic_fp(
+            rel_path,
+            table,
+            group,
+            row_id,
+            fname,
+            field_type=str(c.get("field_type") or ""),
+            base_val=c.get("base"),
+            a_val=c.get("incoming"),
+            b_val=c.get("ours"),
+            identity_anchor=c.get("identity_anchor"),
+            row_key=row_key,
+        )
         return MergeItem(
             item_id=cid,
             kind="conflict",
@@ -1638,6 +1667,7 @@ def _conflict_dict_to_merge_item(
             status_label=_STATUS_LABELS["conflict"],
             reason="A 与 B 将同一字段修改为不同值，请选择采用 A、采用 B 或恢复原版",
             conflict_id=cid,
+            semantic_fp=sfp,
         )
 
     return _make_blocker_item(
@@ -2699,6 +2729,18 @@ def _analyze_msbt_file(
                 )
                 continue
             seen_cids.add(cid)
+            sfp = _get_plan_fp_mod().compute_msbt_semantic_fp(
+                rel_posix,
+                ana.lang,
+                row_key,
+                encoding=ana.encoding,
+                base_blob=rec.base_blob,
+                a_blob=rec.a_blob,
+                b_blob=rec.b_blob,
+                base_aux=rec.base_aux,
+                a_aux=rec.a_aux,
+                b_aux=rec.b_aux,
+            )
             items.append(
                 MergeItem(
                     item_id=cid,
@@ -2720,6 +2762,7 @@ def _analyze_msbt_file(
                     reason=rec.reason,
                     conflict_id=cid,
                     base_absent=(rec.base_blob is None),
+                    semantic_fp=sfp,
                 )
             )
             continue
@@ -2854,6 +2897,11 @@ def _analyze_terrain_file(
                 )
                 continue
             seen_cids.add(cid)
+            sfp = (
+                _get_plan_fp_mod().compute_terrain_semantic_fp(rel_posix, rec.semantic_raw)
+                if isinstance(rec.semantic_raw, dict)
+                else None
+            )
             items.append(
                 MergeItem(
                     item_id=cid,
@@ -2875,6 +2923,7 @@ def _analyze_terrain_file(
                     reason=rec.reason,
                     conflict_id=cid,
                     base_absent=rec.base_absent,
+                    semantic_fp=sfp,
                 )
             )
             continue
@@ -3051,6 +3100,14 @@ def _analyze_face_file(
                 items.append(blk)
                 continue
             seen_cids.add(cid)
+            sfp = _get_plan_fp_mod().compute_face_semantic_fp(
+                rel_posix,
+                rec.sarc_entry,
+                rec.texture_name,
+                base_summary=rec.base_summary,
+                a_summary=rec.a_summary,
+                b_summary=rec.b_summary,
+            )
             items.append(
                 MergeItem(
                     item_id=cid,
@@ -3073,6 +3130,7 @@ def _analyze_face_file(
                     conflict_id=cid,
                     base_absent=rec.base_absent,
                     face_meta=fmeta,
+                    semantic_fp=sfp,
                 )
             )
             continue

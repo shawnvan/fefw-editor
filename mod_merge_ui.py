@@ -14,6 +14,7 @@ import mod_merge as mm
 import mod_merge_bin_structure as mmbs
 import mod_merge_face as mmf
 import mod_merge_msbt as mmm
+import mod_merge_plan as mmp
 import mod_merge_terrain as mmt
 import mod_project as mp
 from mod_ui_theme import ScrolledTreeview, style_text_widget
@@ -69,6 +70,8 @@ class ModMergeFrame(ttk.Frame):
 
         self._plan: mm.MergePlan | None = None
         self._choices: dict[str, str] = {}
+        self._choice_undo_stack: list[dict[str, str]] = []
+        self._reuse_report: mmp.ReuseReport | None = None
         self._selected_file_filter: str | None = None  # None = all files
         self._item_by_iid: dict[str, mm.MergeItem] = {}
         self._effective_items: list[mm.MergeItem] = []
@@ -78,18 +81,29 @@ class ModMergeFrame(ttk.Frame):
         # Background worker state
         self._is_visible = False
         self._analyzing = False
+        self._loading_plan = False
         self._exporting = False
         self._analysis_gen = 0
+        self._load_gen = 0
         self._export_gen = 0
         self._export_cancel_event: threading.Event | None = None
         self._pending_export_notice: tuple[str, str, str] | None = None
         self._worker_queue: queue.Queue[tuple[int, mm.MergePlan | None, Exception | None]] = queue.Queue()
+        self._load_queue: queue.Queue[
+            tuple[int, mmp.LoadedMergePlan | None, mm.MergePlan | None, Exception | None, Any]
+        ] = queue.Queue()
         self._export_queue: queue.Queue[tuple[int, dict[str, Any] | None, Exception | None]] = queue.Queue()
         self._poll_after_id: str | None = None
+        self._load_poll_after_id: str | None = None
         self._export_poll_after_id: str | None = None
         self._last_export_result: dict[str, Any] | None = None
+        self._exported_target_dirs: list[Path] = []
+        self._pending_export_dirs: dict[int, tuple[Path, Path, bool]] = {}
         self._has_pending_romfs_dir = False
         self._pending_romfs_dir: Path | None = None
+        self._reuse_report_win: tk.Toplevel | None = None
+        self._reuse_report_widgets: dict[str, Any] = {}
+        self._active_load_dialog: tk.Toplevel | None = None
 
         # Face texture preview state (bounded LRU cache, single bounded worker thread, coalesced latest request)
         self._face_preview_cache_max = 48
@@ -123,6 +137,7 @@ class ModMergeFrame(ttk.Frame):
         # Filter variables
         self._only_conflicts_var = tk.BooleanVar(value=False)
         self._keyword_var = tk.StringVar(value="")
+        self._reuse_filter_var = tk.StringVar(value="全部项")
 
         self._build_ui()
         self.apply_theme(self.palette)
@@ -203,6 +218,24 @@ class ModMergeFrame(ttk.Frame):
             command=self._open_warnings_dialog,
         )
 
+        # Reuse report summary bar (shown only when a merge plan has been loaded)
+        self._reuse_bar = ttk.Frame(src_card, style="Card.TFrame")
+        self._reuse_banner_lbl = ttk.Label(
+            self._reuse_bar,
+            text="",
+            style="Card.TLabel",
+            wraplength=980,
+            justify="left",
+        )
+        self._reuse_banner_lbl.pack(side="left", fill="x", expand=True, anchor="w")
+        self._reuse_banner_btn = ttk.Button(
+            self._reuse_bar,
+            text="查看复用报告…",
+            style="Small.TButton",
+            command=self.open_reuse_report_dialog,
+        )
+        self._reuse_banner_btn.pack(side="right", padx=(8, 0), anchor="n")
+
         # 2. Summary bar (always computed across ALL files)
         sum_card = ttk.Frame(self, style="Section.TFrame", padding=(10, 6))
         sum_card.pack(fill="x", pady=(0, 8))
@@ -224,6 +257,27 @@ class ModMergeFrame(ttk.Frame):
             command=self.export_merged_romfs,
         )
         self._export_btn.pack(side="right")
+        self._report_btn = ttk.Button(
+            self._summary_right_frame,
+            text="复用报告…",
+            style="Small.TButton",
+            command=self.open_reuse_report_dialog,
+        )
+        self._report_btn.pack(side="right", padx=(0, 6))
+        self._load_plan_btn = ttk.Button(
+            self._summary_right_frame,
+            text="加载方案…",
+            style="Small.TButton",
+            command=self.load_merge_plan,
+        )
+        self._load_plan_btn.pack(side="right", padx=(0, 6))
+        self._save_plan_btn = ttk.Button(
+            self._summary_right_frame,
+            text="保存方案…",
+            style="Small.TButton",
+            command=self.save_merge_plan,
+        )
+        self._save_plan_btn.pack(side="right", padx=(0, 6))
 
         # 3. Main split: left file filter + right items & detail preview
         paned = ttk.PanedWindow(self, orient="horizontal")
@@ -253,6 +307,16 @@ class ModMergeFrame(ttk.Frame):
             variable=self._only_conflicts_var,
             command=self._refresh_item_tree,
         ).pack(side="left", padx=(0, 10))
+        ttk.Label(filter_bar, text="复用筛选：", style="Card.TLabel").pack(side="left")
+        self._reuse_filter_combo = ttk.Combobox(
+            filter_bar,
+            textvariable=self._reuse_filter_var,
+            values=("全部项", "已恢复", "内容变化", "历史未选", "新增", "待确认"),
+            state="disabled",
+            width=10,
+        )
+        self._reuse_filter_combo.pack(side="left", padx=(4, 10))
+        self._reuse_filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_item_tree())
         ttk.Label(filter_bar, text="关键词：", style="Card.TLabel").pack(side="left")
         self.keyword_entry = ttk.Entry(filter_bar, textvariable=self._keyword_var, width=28)
         self.keyword_entry.pack(side="left", padx=(4, 10))
@@ -291,7 +355,14 @@ class ModMergeFrame(ttk.Frame):
             style="Small.TButton",
             command=self.clear_choice_on_selection,
         )
-        self._btn_clear_choice.pack(side="left", padx=(0, 10))
+        self._btn_clear_choice.pack(side="left", padx=(0, 6))
+        self._btn_undo_choice = ttk.Button(
+            self._action_bar,
+            text="撤销上一步",
+            style="Small.TButton",
+            command=self.undo_last_choice,
+        )
+        self._btn_undo_choice.pack(side="left", padx=(0, 10))
         self._sel_hint_lbl = ttk.Label(
             self._action_bar,
             text="提示：支持 Shift/Ctrl 多选，批量操作仅作用于当前选中项",
@@ -525,6 +596,14 @@ class ModMergeFrame(ttk.Frame):
                 pass
             self._poll_after_id = None
 
+    def _cancel_load_poll(self) -> None:
+        if self._load_poll_after_id is not None:
+            try:
+                self.after_cancel(self._load_poll_after_id)
+            except tk.TclError:
+                pass
+            self._load_poll_after_id = None
+
     def _cancel_export_poll(self) -> None:
         if self._export_poll_after_id is not None:
             try:
@@ -536,10 +615,50 @@ class ModMergeFrame(ttk.Frame):
     def is_exporting(self) -> bool:
         return self._exporting
 
+    def is_loading_plan(self) -> bool:
+        return self._loading_plan
+
+    def _close_reuse_report_win(self) -> None:
+        win = self._reuse_report_win
+        self._reuse_report_win = None
+        self._reuse_report_widgets = {}
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+
+    def _close_active_load_dialog(self) -> None:
+        dlg = self._active_load_dialog
+        self._active_load_dialog = None
+        if dlg is not None:
+            try:
+                dlg.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except tk.TclError:
+                pass
+
+    def cancel_plan_load(self) -> None:
+        """Safely cancel an in-flight plan load without disturbing the existing plan or choices."""
+        self._load_gen += 1
+        self._loading_plan = False
+        self._cancel_load_poll()
+        self._close_active_load_dialog()
+        self._sync_busy_controls()
+
     def _invalidate_in_flight(self, *, cancel_export: bool = False) -> None:
         self._analysis_gen += 1
         self._analyzing = False
         self._cancel_poll()
+        self._load_gen += 1
+        self._loading_plan = False
+        self._cancel_load_poll()
+        self._close_active_load_dialog()
         self._clear_face_preview_state(clear_cache=True, close_zooms=cancel_export)
         if cancel_export:
             if self._export_cancel_event is not None:
@@ -552,13 +671,17 @@ class ModMergeFrame(ttk.Frame):
         self._sync_busy_controls()
 
     def clear_plan(self) -> None:
-        """Invalidate any in-flight analysis and clear current plan & choices."""
+        """Invalidate any in-flight analysis/load and clear current plan, choices, undo stack, and reuse report."""
         if self._exporting:
             return
         self._invalidate_in_flight(cancel_export=False)
         self._clear_face_preview_state(clear_cache=True, close_zooms=True)
         self._plan = None
         self._choices.clear()
+        self._choice_undo_stack.clear()
+        self._reuse_report = None
+        self._reuse_filter_var.set("全部项")
+        self._close_reuse_report_win()
         self._selected_file_filter = None
         self._last_export_result = None
         self._pending_export_notice = None
@@ -588,11 +711,14 @@ class ModMergeFrame(ttk.Frame):
             self._analysis_gen += 1
             self._analyzing = False
             self._cancel_poll()
+        if self._loading_plan:
+            self.cancel_plan_load()
         self._sync_busy_controls()
 
     def destroy(self) -> None:
         self._is_visible = False
         self._invalidate_in_flight(cancel_export=True)
+        self._close_reuse_report_win()
         self._clear_face_preview_state(clear_cache=True, close_zooms=True, stop_worker=True)
         super().destroy()
 
@@ -715,7 +841,7 @@ class ModMergeFrame(ttk.Frame):
             self.set_mod_b(Path(picked))
 
     def _is_busy(self) -> bool:
-        return self._analyzing or self._exporting
+        return self._analyzing or self._loading_plan or self._exporting
 
     def _selected_conflict_ids(self) -> list[str]:
         cids: list[str] = []
@@ -737,6 +863,19 @@ class ModMergeFrame(ttk.Frame):
             state="disabled" if (busy or self._mod_a_dir is None or self._mod_b_dir is None) else "normal",
             text="分析中…" if self._analyzing else "分析",
         )
+        self._save_plan_btn.configure(
+            state="disabled" if (busy or self._plan is None) else "normal"
+        )
+        self._load_plan_btn.configure(
+            state="disabled" if (busy or self._mod_a_dir is None or self._mod_b_dir is None) else "normal",
+            text="加载中…" if self._loading_plan else "加载方案…",
+        )
+        self._report_btn.configure(
+            state="normal" if (not busy and self._reuse_report is not None) else "disabled"
+        )
+        self._reuse_filter_combo.configure(
+            state="readonly" if (not busy and self._reuse_report is not None) else "disabled"
+        )
 
         sel_cids = self._selected_conflict_ids() if (not busy and self._plan is not None) else []
         dec_state = "normal" if sel_cids else "disabled"
@@ -745,6 +884,9 @@ class ModMergeFrame(ttk.Frame):
         self._btn_choose_b.configure(state=dec_state)
         self._btn_choose_base.configure(state=dec_state)
         self._btn_clear_choice.configure(state="normal" if (not busy and has_chosen) else "disabled")
+        self._btn_undo_choice.configure(
+            state="normal" if (not busy and self._plan is not None and bool(self._choice_undo_stack)) else "disabled"
+        )
 
         can_exp = (not busy) and self._plan is not None and self._plan.can_export(self._choices)
         self._export_btn.configure(
@@ -760,6 +902,7 @@ class ModMergeFrame(ttk.Frame):
         cids = self._selected_conflict_ids()
         if not cids:
             return 0
+        self._choice_undo_stack.append(dict(self._choices))
         for cid in cids:
             self._choices[cid] = choice
         self._refresh_summary_and_views()
@@ -775,12 +918,28 @@ class ModMergeFrame(ttk.Frame):
         cids = [cid for cid in self._selected_conflict_ids() if cid in self._choices]
         if not cids:
             return 0
+        self._choice_undo_stack.append(dict(self._choices))
         for cid in cids:
             self._choices.pop(cid, None)
         self._refresh_summary_and_views()
         unres = self._plan.unresolved_count(self._choices)
         self._set_status(f"已撤销 {len(cids)} 项选中冲突的选择，剩余待解决冲突 {unres} 项")
         return len(cids)
+
+    def undo_last_choice(self) -> bool:
+        """Undo the most recent conflict choice or batch operation."""
+        if self._is_busy() or self._plan is None or not self._choice_undo_stack:
+            return False
+        prev = self._choice_undo_stack.pop()
+        self._choices = {
+            cid: ch
+            for cid, ch in prev.items()
+            if cid in self._plan.conflicts and ch in mm.VALID_CHOICES
+        }
+        self._refresh_summary_and_views()
+        unres = self._plan.unresolved_count(self._choices)
+        self._set_status(f"已撤销上一步选择操作，剩余待解决冲突 {unres} 项")
+        return True
 
     # ------------------------------------------------------------------ Phase 2: Export workflow
     def export_merged_romfs(self, target_dir: Path | None = None, *, run_async: bool = True) -> bool:
@@ -817,7 +976,7 @@ class ModMergeFrame(ttk.Frame):
             selected_dir = Path(target_dir)
 
         try:
-            _raw_dir, out_romfs, _deliver_in_place = mm.validate_merge_export_target(
+            raw_dir, out_romfs, deliver_in_place = mm.validate_merge_export_target(
                 plan,
                 selected_dir,
                 romfs_root=self._romfs_dir,
@@ -852,11 +1011,13 @@ class ModMergeFrame(ttk.Frame):
                 self._set_status(f"导出合并 RomFS 失败：{exc}")
                 messagebox.showerror("导出合并 RomFS 失败", str(exc), parent=self)
                 return False
+            self._record_export_target_dirs(raw_dir, out_romfs, deliver_in_place)
             self._handle_export_success(res)
             return True
 
         self._export_gen += 1
         gen = self._export_gen
+        self._pending_export_dirs[gen] = (raw_dir, out_romfs, deliver_in_place)
         cancel_ev = threading.Event()
         self._export_cancel_event = cancel_ev
         self._exporting = True
@@ -909,6 +1070,7 @@ class ModMergeFrame(ttk.Frame):
             return
 
         _gen, res, err = matched
+        exp_dirs = self._pending_export_dirs.pop(_gen, None)
         self._exporting = False
         self._export_cancel_event = None
         self._sync_busy_controls()
@@ -927,11 +1089,34 @@ class ModMergeFrame(ttk.Frame):
             return
 
         assert res is not None
+        if exp_dirs is not None:
+            self._record_export_target_dirs(*exp_dirs)
         self._handle_export_success(res)
         self._apply_pending_romfs_dir_if_any()
 
+    def _record_exported_target_dir(self, path: Path | None) -> None:
+        if path is None:
+            return
+        p = Path(path)
+        if p not in self._exported_target_dirs:
+            self._exported_target_dirs.append(p)
+
+    def _record_export_target_dirs(
+        self,
+        raw_dir: Path,
+        out_romfs: Path,
+        deliver_in_place: bool,
+    ) -> None:
+        """Record exported RomFS target(s) using `resolve_export_romfs_target` semantics."""
+        self._record_exported_target_dir(out_romfs)
+        if not deliver_in_place:
+            self._record_exported_target_dir(raw_dir)
+
     def _handle_export_success(self, res: dict[str, Any]) -> None:
         self._last_export_result = res
+        target_p = res.get("target")
+        if target_p is not None:
+            self._record_exported_target_dir(Path(target_p))
         self._refresh_notice_bar()
         n_written = int(res.get("written_count", 0))
         reverted = res.get("reverted_paths") or []
@@ -983,6 +1168,10 @@ class ModMergeFrame(ttk.Frame):
         self._analyzing = True
         self._plan = None
         self._choices.clear()
+        self._choice_undo_stack.clear()
+        self._reuse_report = None
+        self._reuse_filter_var.set("全部项")
+        self._close_reuse_report_win()
         self._selected_file_filter = None
         self._last_export_result = None
         self._pending_export_notice = None
@@ -1046,6 +1235,10 @@ class ModMergeFrame(ttk.Frame):
 
         self._plan = plan
         self._choices.clear()
+        self._choice_undo_stack.clear()
+        self._reuse_report = None
+        self._reuse_filter_var.set("全部项")
+        self._close_reuse_report_win()
         self._selected_file_filter = None
         self._refresh_summary_and_views()
         assert plan is not None
@@ -1064,13 +1257,20 @@ class ModMergeFrame(ttk.Frame):
         cid = item.conflict_id
         choice = self._choices.get(cid) if cid is not None else None
         if isinstance(item.struct_meta, dict):
-            return mmbs.effective_struct_result_and_status(
+            res_s, st_s, tg_s = mmbs.effective_struct_result_and_status(
                 item.struct_meta,
                 choice,
                 a_val=item.a_val,
                 b_val=item.b_val,
                 base_val=item.base_val,
             )
+            if choice not in mm.VALID_CHOICES and self._reuse_report is not None and cid is not None:
+                rep_entry = self._reuse_report.get_entry(cid)
+                if rep_entry is not None and rep_entry.status == mmp.REUSE_CHANGED and rep_entry.historical_choice:
+                    return f"（待确认 · 曾选 {rep_entry.historical_choice}）", "内容变化/待确认", "conflict"
+                if rep_entry is not None and rep_entry.status == mmp.REUSE_ADDED:
+                    return "（新增 · 待选择）", "新增冲突", "conflict"
+            return res_s, st_s, tg_s
         if choice == mm.CHOICE_A:
             return mm.format_value_short(item.a_val), "已选 A", "resolved"
         if choice == mm.CHOICE_B:
@@ -1083,6 +1283,12 @@ class ModMergeFrame(ttk.Frame):
             if item.table == "头像" and item.base_absent:
                 return mmf.FACE_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
             return mm.format_value_short(item.base_val), "已恢复原版", "resolved"
+        if self._reuse_report is not None and cid is not None:
+            rep_entry = self._reuse_report.get_entry(cid)
+            if rep_entry is not None and rep_entry.status == mmp.REUSE_CHANGED and rep_entry.historical_choice:
+                return f"（待确认 · 曾选 {rep_entry.historical_choice}）", "内容变化/待确认", "conflict"
+            if rep_entry is not None and rep_entry.status == mmp.REUSE_ADDED:
+                return "（新增 · 待选择）", "新增冲突", "conflict"
         return "（待选择）", "待解决冲突", "conflict"
 
     def _refresh_notice_bar(self) -> None:
@@ -1184,6 +1390,7 @@ class ModMergeFrame(ttk.Frame):
             self._sum_blocker_lbl.configure(text=f"阻断项：{plan.blocker_count}")
 
         self._refresh_notice_bar()
+        self._refresh_reuse_banner_and_dialog()
         self._refresh_file_tree()
         self._refresh_item_tree()
         self._sync_busy_controls()
@@ -1244,6 +1451,13 @@ class ModMergeFrame(ttk.Frame):
         only_conflicts = self._only_conflicts_var.get()
         kw = self._keyword_var.get().strip().lower()
         file_filter = self._selected_file_filter
+        reuse_mode = self._reuse_filter_mode()
+        reuse_allowed_cids: set[str] | None = None
+        if reuse_mode != "all" and self._reuse_report is not None:
+            reuse_allowed_cids = {
+                e.conflict_id
+                for e in self._reuse_report.filter_current_entries(reuse_mode, self._choices)
+            }
 
         shown = 0
         reselect: list[str] = []
@@ -1253,6 +1467,9 @@ class ModMergeFrame(ttk.Frame):
                 continue
             if only_conflicts and item.kind != "conflict":
                 continue
+            if reuse_allowed_cids is not None:
+                if item.kind != "conflict" or item.conflict_id not in reuse_allowed_cids:
+                    continue
             res_txt, status_txt, tag = self._effective_item_result_and_status(item)
             if kw:
                 extra_terms: list[str] = []
@@ -1319,7 +1536,7 @@ class ModMergeFrame(ttk.Frame):
     def _format_item_detail(self, item: mm.MergeItem, *, include_full_snapshot: bool = False) -> str:
         if isinstance(item.struct_meta, dict):
             ch = self._choices.get(item.conflict_id) if item.conflict_id else None
-            return mmbs.format_struct_detail(
+            txt = mmbs.format_struct_detail(
                 rel_path=item.rel_path,
                 table=item.table,
                 group=item.group,
@@ -1333,6 +1550,8 @@ class ModMergeFrame(ttk.Frame):
                 reason=item.reason,
                 include_full_snapshot=include_full_snapshot,
             )
+            extra_reuse = self._format_item_reuse_lines(item)
+            return f"{txt}\n{extra_reuse}" if extra_reuse else txt
         res_txt, status_txt, _tag = self._effective_item_result_and_status(item)
         if item.kind == "conflict" and item.conflict_id:
             ch = self._choices.get(item.conflict_id)
@@ -1386,6 +1605,9 @@ class ModMergeFrame(ttk.Frame):
             ])
         if item.reason:
             lines.append(f"说明/原因：{item.reason}")
+        extra_reuse = self._format_item_reuse_lines(item)
+        if extra_reuse:
+            lines.append(extra_reuse)
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ Face portrait visual preview & zoom
@@ -1829,3 +2051,621 @@ class ModMergeFrame(ttk.Frame):
         ysb.pack(side="left", fill="y", pady=8, padx=(0, 8))
         txt.insert("1.0", "\n".join(lines))
         txt.configure(state="disabled")
+
+    # ------------------------------------------------------------------ Phase 3E: Merge Plan Save / Load / Reuse Report
+    _REUSE_FILTER_MAP: dict[str, str] = {
+        "全部项": "all",
+        "已恢复": mmp.REUSE_RESTORED,
+        "内容变化": mmp.REUSE_CHANGED,
+        "历史未选": mmp.REUSE_UNSELECTED,
+        "新增": mmp.REUSE_ADDED,
+        "待确认": "pending_confirm",
+    }
+    _REUSE_STATUS_LABELS: dict[str, str] = {
+        mmp.REUSE_RESTORED: "已恢复",
+        mmp.REUSE_CHANGED: "内容变化",
+        mmp.REUSE_UNSELECTED: "历史未选",
+        mmp.REUSE_ADDED: "新增",
+        mmp.REUSE_OBSOLETE: "已失效",
+    }
+
+    def _reuse_filter_mode(self) -> str:
+        return self._REUSE_FILTER_MAP.get(self._reuse_filter_var.get(), "all")
+
+    def _format_item_reuse_lines(self, item: mm.MergeItem) -> str:
+        if self._reuse_report is None or item.conflict_id is None:
+            return ""
+        rep_entry = self._reuse_report.get_entry(item.conflict_id)
+        if rep_entry is None:
+            return ""
+        st_lbl = self._REUSE_STATUS_LABELS.get(rep_entry.status, rep_entry.status)
+        hist_s = rep_entry.historical_choice or "未选"
+        diff_s = "、".join(rep_entry.diff_sides) if rep_entry.diff_sides else "无"
+        out = [f"方案复用：{st_lbl} | 历史选择：{hist_s} | 差异来源：{diff_s}"]
+        if rep_entry.reason:
+            out.append(f"复用说明：{rep_entry.reason}")
+        return "\n".join(out)
+
+    def _refresh_reuse_banner_and_dialog(self) -> None:
+        rep = self._reuse_report
+        if rep is None:
+            if self._reuse_bar.winfo_manager():
+                self._reuse_bar.pack_forget()
+            self._close_reuse_report_win()
+            return
+        self._reuse_banner_lbl.configure(text=rep.summary_text(self._choices))
+        if not self._reuse_bar.winfo_manager():
+            self._reuse_bar.pack(fill="x", anchor="w", pady=(3, 0))
+        self._refresh_reuse_report_dialog()
+
+    def save_merge_plan(
+        self,
+        plan_path: Path | None = None,
+        *,
+        confirm_overwrite: bool = True,
+    ) -> bool:
+        """Save current analysis conflict decisions and semantic fingerprints to an independent JSON file."""
+        if self._is_busy():
+            return False
+        if self._plan is None:
+            messagebox.showinfo("提示", "当前没有有效的合并分析计划，请先完成分析后再保存方案。", parent=self)
+            return False
+
+        if plan_path is None:
+            picked = filedialog.asksaveasfilename(
+                title="保存 Mod 合并方案（独立 JSON 文件，不触发 RomFS 导出）",
+                defaultextension=".json",
+                filetypes=[("Mod 合并方案 (*.json)", "*.json"), ("全部文件", "*.*")],
+                initialdir=str(HERE),
+                parent=self,
+            )
+            if not picked:
+                return False
+            dest = Path(picked)
+        else:
+            dest = Path(plan_path)
+            if dest.exists() and confirm_overwrite:
+                if not messagebox.askyesno(
+                    "确认覆盖方案",
+                    f"目标方案文件已存在：\n{dest}\n\n确认覆盖吗？",
+                    parent=self,
+                ):
+                    return False
+
+        forbidden: list[Path] = list(self._exported_target_dirs)
+
+        try:
+            res = mmp.save_merge_plan_file(
+                self._plan,
+                dict(self._choices),
+                dest,
+                romfs_root=self._romfs_dir,
+                forbidden_dirs=tuple(forbidden),
+                verify_inputs=True,
+            )
+        except Exception as exc:
+            self._set_status(f"保存合并方案失败：{exc}")
+            messagebox.showerror("保存方案失败", str(exc), parent=self)
+            return False
+
+        self._set_status(
+            f"已保存合并方案：{res['path']}（记录 {res['conflict_count']} 项冲突，已选 {res['chosen_count']} 项，未触发 RomFS 导出）"
+        )
+        return True
+
+    def load_merge_plan(
+        self,
+        plan_path: Path | None = None,
+        *,
+        run_async: bool = True,
+        direction_confirm_cb: Callable[
+            [mmp.LoadedMergePlan, mm.MergePlan, mmp.SourceDirectionResult], str | None
+        ] | None = None,
+    ) -> bool:
+        """Strictly load a merge plan JSON, freshly analyze current inputs, confirm direction/replacement, and apply."""
+        if self._is_busy():
+            return False
+        if self._mod_a_dir is None or self._mod_b_dir is None:
+            messagebox.showinfo("提示", "请先在当前界面选择 Mod A 和 Mod B 目录后再加载方案。", parent=self)
+            return False
+
+        if plan_path is None:
+            picked = filedialog.askopenfilename(
+                title="加载 Mod 合并方案（只读读取，不会自动切换源目录）",
+                filetypes=[("Mod 合并方案 (*.json)", "*.json"), ("全部文件", "*.*")],
+                initialdir=str(HERE),
+                parent=self,
+            )
+            if not picked:
+                return False
+            selected_path = Path(picked)
+        else:
+            selected_path = Path(plan_path)
+
+        # Stage 1: strict read-only JSON parse & validation (existing UI/plan/choices untouched on error)
+        try:
+            loaded = mmp.load_merge_plan_file(selected_path)
+        except Exception as exc:
+            self._set_status(f"加载合并方案失败：{exc}")
+            messagebox.showerror("加载方案失败", str(exc), parent=self)
+            return False
+
+        van_arg = self._vanilla_dir
+        a_arg = self._mod_a_dir
+        b_arg = self._mod_b_dir
+        romfs_arg = self._romfs_dir
+
+        if not run_async:
+            try:
+                fresh_plan = mm.analyze_merge(van_arg, a_arg, b_arg, romfs_root=romfs_arg)
+            except Exception as exc:
+                self._set_status(f"加载方案时重新分析失败：{exc}")
+                messagebox.showerror("重新分析失败", str(exc), parent=self)
+                return False
+            return self._finish_plan_load_on_main(loaded, fresh_plan, direction_confirm_cb)
+
+        # Stage 2: background fresh analysis while preserving existing plan & choices until confirmed
+        self.refresh_unsaved_notice()
+        self._load_gen += 1
+        gen = self._load_gen
+        self._loading_plan = True
+        self._sync_busy_controls()
+        self._set_status(f"正在读取方案并重新分析当前磁盘输入：{selected_path.name}…")
+
+        def worker() -> None:
+            try:
+                fresh = mm.analyze_merge(van_arg, a_arg, b_arg, romfs_root=romfs_arg)
+                self._load_queue.put((gen, loaded, fresh, None, direction_confirm_cb))
+            except Exception as exc:
+                self._load_queue.put((gen, loaded, None, exc, direction_confirm_cb))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._cancel_load_poll()
+        self._load_poll_after_id = self.after(40, self._poll_plan_load_worker)
+        return True
+
+    def _poll_plan_load_worker(self) -> None:
+        self._load_poll_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        drained: list[tuple[int, mmp.LoadedMergePlan | None, mm.MergePlan | None, Exception | None, Any]] = []
+        while True:
+            try:
+                drained.append(self._load_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        matched = None
+        for entry in drained:
+            if entry[0] == self._load_gen:
+                matched = entry
+
+        if matched is None:
+            if self._loading_plan:
+                self._load_poll_after_id = self.after(40, self._poll_plan_load_worker)
+            return
+
+        _gen, loaded, fresh_plan, err, confirm_cb = matched
+        self._loading_plan = False
+        self._sync_busy_controls()
+
+        if err is not None:
+            # Preserve existing plan, choices, undo stack, and reuse report!
+            self._set_status(f"加载方案时重新分析失败：{err}")
+            messagebox.showerror("加载方案失败（重新分析异常）", str(err), parent=self)
+            return
+
+        assert loaded is not None and fresh_plan is not None
+        self._finish_plan_load_on_main(loaded, fresh_plan, confirm_cb)
+
+    def _finish_plan_load_on_main(
+        self,
+        loaded: mmp.LoadedMergePlan,
+        fresh_plan: mm.MergePlan,
+        confirm_cb: Callable[
+            [mmp.LoadedMergePlan, mm.MergePlan, mmp.SourceDirectionResult], str | None
+        ] | None,
+    ) -> bool:
+        dir_res = mmp.detect_source_direction(loaded, fresh_plan)
+        try:
+            if confirm_cb is not None:
+                chosen_dir = confirm_cb(loaded, fresh_plan, dir_res)
+            else:
+                chosen_dir = self._prompt_plan_load_confirmation(loaded, fresh_plan, dir_res)
+        except Exception as exc:
+            self._close_active_load_dialog()
+            self._set_status(f"加载方案确认窗口异常：{exc}")
+            messagebox.showerror("加载方案失败", str(exc), parent=self)
+            return False
+
+        try:
+            if not self.winfo_exists():
+                return False
+        except tk.TclError:
+            return False
+
+        if chosen_dir is None:
+            self._set_status("已取消加载合并方案，保留原有界面与选择。")
+            return False
+
+        if chosen_dir not in (mmp.DIRECTION_DIRECT, mmp.DIRECTION_SWAPPED, mmp.DIRECTION_INSPECT_ONLY):
+            messagebox.showerror("来源方向无效", f"非法来源方向：{chosen_dir!r}", parent=self)
+            return False
+
+        report = mmp.match_merge_plan(loaded, fresh_plan, direction=chosen_dir)
+        # Atomically replace plan & choices, clearing stale undo stack, export result, and previews
+        self._analysis_gen += 1
+        self._clear_face_preview_state(clear_cache=True, close_zooms=True)
+        self._hide_face_preview_panel()
+        self._plan = fresh_plan
+        self._choices = {
+            cid: ch
+            for cid, ch in report.restored_choices.items()
+            if cid in fresh_plan.conflicts and ch in mm.VALID_CHOICES
+        }
+        self._choice_undo_stack.clear()
+        self._last_export_result = None
+        self._pending_export_notice = None
+        self._selected_file_filter = None
+        self._reuse_report = report
+        self._reuse_filter_var.set("全部项")
+        self._refresh_summary_and_views()
+        self._set_status(report.summary_text(self._choices))
+        return True
+
+    def _prompt_plan_load_confirmation(
+        self,
+        loaded: mmp.LoadedMergePlan,
+        fresh_plan: mm.MergePlan,
+        dir_res: mmp.SourceDirectionResult,
+    ) -> str | None:
+        """Modal dialog showing source comparison, direction choice, and preview counts before replacing state."""
+        result_box: list[str | None] = [None]
+        dlg = tk.Toplevel(self)
+        self._active_load_dialog = dlg
+        try:
+            dlg.title("加载合并方案确认与来源方向选择")
+            dlg.geometry("760x580")
+            dlg.transient(self.winfo_toplevel())
+
+            body = ttk.Frame(dlg, style="Card.TFrame", padding=12)
+            body.pack(fill="both", expand=True)
+
+            plan_name = loaded.source_path.name if loaded.source_path else "(内存方案)"
+            ttk.Label(
+                body,
+                text=f"方案文件：{plan_name}    保存时间：{loaded.saved_at}",
+                style="SectionTitle.TLabel",
+            ).pack(anchor="w", pady=(0, 6))
+
+            src_lines = [
+                f"原版基线：方案={dir_res.saved_vanilla_name}  |  当前={dir_res.current_vanilla_name}（{'完全一致' if dir_res.vanilla_status == 'exact_match' else '存在局部变化'}）",
+                f"原 Mod A：{dir_res.saved_a_name}（{dir_res.saved_a_count} 个文件）  |  原 Mod B：{dir_res.saved_b_name}（{dir_res.saved_b_count} 个文件）",
+                f"当前 Mod A：{dir_res.current_a_name}（{dir_res.current_a_count} 个文件）  |  当前 Mod B：{dir_res.current_b_name}（{dir_res.current_b_count} 个文件）",
+                f"来源方向判定：{dir_res.reason}",
+            ]
+            if dir_res.vanilla_diffs:
+                src_lines.append("原版差异示例：" + "；".join(dir_res.vanilla_diffs[:4]))
+            if dir_res.face_baseline_diffs:
+                src_lines.append("头像基线差异：" + "；".join(dir_res.face_baseline_diffs[:4]))
+            ttk.Label(
+                body,
+                text="\n".join(src_lines),
+                style="Card.TLabel",
+                wraplength=720,
+                justify="left",
+            ).pack(anchor="w", pady=(0, 8))
+
+            init_dir = dir_res.auto_direction if (not dir_res.requires_confirmation and dir_res.auto_direction) else ""
+            dir_var = tk.StringVar(value=init_dir)
+
+            radio_frame = ttk.LabelFrame(body, text="来源对应方向（必须明确选择）", padding=8)
+            radio_frame.pack(fill="x", pady=(0, 8))
+
+            preview_txt = tk.Text(body, height=11, wrap="word", state="disabled")
+            style_text_widget(preview_txt, self.palette, ("TkFixedFont", 11))
+            preview_txt.pack(fill="both", expand=True, pady=(0, 8))
+
+            warn_parts: list[str] = [
+                "提示：确认加载后，将用本次对当前磁盘重新分析的结果和恢复的选择一次性替换当前计划与选择，并清空旧撤销栈、旧导出结果与旧预览。"
+            ]
+            if self._plan is not None and self._choices:
+                warn_parts.append(f"注意：当前界面已有 {len(self._choices)} 项已选决策将被替换。")
+            if fresh_plan.blocker_count > 0:
+                warn_parts.append(
+                    f"警告：新分析计划包含 {fresh_plan.blocker_count} 个阻断项，加载后仍禁止导出，无法通过历史方案绕过。"
+                )
+            ttk.Label(
+                body,
+                text="\n".join(warn_parts),
+                style="Muted.TLabel",
+                wraplength=720,
+                justify="left",
+            ).pack(anchor="w", pady=(0, 8))
+
+            btn_row = ttk.Frame(body, style="Card.TFrame")
+            btn_row.pack(fill="x")
+
+            def _close_dlg() -> None:
+                if self._active_load_dialog is dlg:
+                    self._active_load_dialog = None
+                try:
+                    dlg.grab_release()
+                except tk.TclError:
+                    pass
+                try:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+                except tk.TclError:
+                    pass
+
+            def _on_cancel() -> None:
+                result_box[0] = None
+                _close_dlg()
+
+            def _on_confirm() -> None:
+                val = dir_var.get()
+                if val not in (mmp.DIRECTION_DIRECT, mmp.DIRECTION_SWAPPED, mmp.DIRECTION_INSPECT_ONLY):
+                    return
+                result_box[0] = val
+                _close_dlg()
+
+            cancel_btn = ttk.Button(btn_row, text="取消", style="Small.TButton", command=_on_cancel)
+            cancel_btn.pack(side="right", padx=(6, 0))
+            confirm_btn = ttk.Button(btn_row, text="确认加载", style="Accent.TButton", command=_on_confirm)
+            confirm_btn.pack(side="right")
+
+            def _update_preview(*_args: Any) -> None:
+                sel = dir_var.get()
+                preview_txt.configure(state="normal")
+                preview_txt.delete("1.0", "end")
+                if sel not in (mmp.DIRECTION_DIRECT, mmp.DIRECTION_SWAPPED, mmp.DIRECTION_INSPECT_ONLY):
+                    confirm_btn.configure(state="disabled")
+                    preview_txt.insert(
+                        "1.0",
+                        "请在上方明确选择原方案 Mod A / Mod B 与当前 Mod A / Mod B 的对应方向，或选择「仅查看不恢复」。\n"
+                        f"（参考文件摘要重合：正向 A→A {dir_res.direct_file_matches[0]}/{dir_res.saved_a_count}、"
+                        f"B→B {dir_res.direct_file_matches[1]}/{dir_res.saved_b_count}；"
+                        f"对调 A→B {dir_res.swapped_file_matches[0]}/{dir_res.saved_a_count}、"
+                        f"B→A {dir_res.swapped_file_matches[1]}/{dir_res.saved_b_count}）",
+                    )
+                    preview_txt.configure(state="disabled")
+                    return
+                confirm_btn.configure(state="normal")
+                rep = mmp.match_merge_plan(loaded, fresh_plan, direction=sel)
+                lines = [
+                    rep.summary_text(),
+                    f"当前新分析结果：自动合并 {rep.current_auto_count} 项 · 冲突 {rep.current_conflict_count} 项 · "
+                    f"加载后待解决 {rep.unresolved_count()} 项 · 阻断 {rep.current_blocker_count} 项",
+                ]
+                if rep.notices:
+                    lines.append("")
+                    lines.extend(f"• {n}" for n in rep.notices)
+                changed_list = [e for e in rep.current_entries if e.status == mmp.REUSE_CHANGED]
+                if changed_list:
+                    lines.append(f"\n需重新确认的内容变化（共 {len(changed_list)} 项）：")
+                    for e in changed_list[:6]:
+                        hist = e.historical_choice or "未选"
+                        lines.append(f"  - [{e.rel_path}] {e.object_label} / {e.field_label}（曾选 {hist}）：{e.reason}")
+                    if len(changed_list) > 6:
+                        lines.append(f"  …其余 {len(changed_list) - 6} 项可在加载后的复用报告中查看")
+                if rep.obsolete_entries:
+                    lines.append(f"\n已失效历史冲突（共 {len(rep.obsolete_entries)} 项，不会写回当前选择）：")
+                    for e in rep.obsolete_entries[:6]:
+                        hist = e.historical_choice or "未选"
+                        lines.append(f"  - [{e.rel_path}] {e.object_label} / {e.field_label}（曾选 {hist}）：{e.reason}")
+                    if len(rep.obsolete_entries) > 6:
+                        lines.append(f"  …其余 {len(rep.obsolete_entries) - 6} 项可在复用报告中查看")
+                preview_txt.insert("1.0", "\n".join(lines))
+                preview_txt.configure(state="disabled")
+
+            for val, lbl in (
+                (mmp.DIRECTION_DIRECT, "原 Mod A → 当前 Mod A，原 Mod B → 当前 Mod B（正向）"),
+                (mmp.DIRECTION_SWAPPED, "原 Mod A → 当前 Mod B，原 Mod B → 当前 Mod A（对调，自动反转 A↔B，BASE 保持）"),
+                (mmp.DIRECTION_INSPECT_ONLY, "仅查看不恢复（加载新分析与复用报告，但不自动恢复任何选择）"),
+            ):
+                ttk.Radiobutton(
+                    radio_frame,
+                    text=lbl,
+                    variable=dir_var,
+                    value=val,
+                    command=_update_preview,
+                ).pack(anchor="w", pady=2)
+
+            _update_preview()
+            dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
+            dlg.grab_set()
+            dlg.wait_window()
+            return result_box[0]
+        finally:
+            if self._active_load_dialog is dlg:
+                self._active_load_dialog = None
+            try:
+                dlg.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except tk.TclError:
+                pass
+
+    def open_reuse_report_dialog(self) -> tk.Toplevel | None:
+        """Open (or raise & refresh) the live Reuse Report window."""
+        if self._reuse_report is None:
+            return None
+        if self._reuse_report_win is not None:
+            try:
+                if self._reuse_report_win.winfo_exists():
+                    self._refresh_reuse_report_dialog()
+                    self._reuse_report_win.lift()
+                    return self._reuse_report_win
+            except tk.TclError:
+                self._reuse_report_win = None
+                self._reuse_report_widgets = {}
+
+        win = tk.Toplevel(self)
+        self._reuse_report_win = win
+        win.title("合并方案复用报告")
+        win.geometry("960x640")
+        win.transient(self.winfo_toplevel())
+
+        def _on_close() -> None:
+            self._close_reuse_report_win()
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+
+        body = ttk.Frame(win, style="Card.TFrame", padding=10)
+        body.pack(fill="both", expand=True)
+
+        summary_lbl = ttk.Label(body, text="", style="SectionTitle.TLabel", wraplength=920, justify="left")
+        summary_lbl.pack(anchor="w", pady=(0, 4))
+        notice_lbl = ttk.Label(body, text="", style="Muted.TLabel", wraplength=920, justify="left")
+        notice_lbl.pack(anchor="w", pady=(0, 6))
+
+        fbar = ttk.Frame(body, style="Card.TFrame")
+        fbar.pack(fill="x", pady=(0, 6))
+        ttk.Label(fbar, text="筛选当前冲突：", style="Card.TLabel").pack(side="left")
+        filter_var = tk.StringVar(value="全部项")
+        filter_combo = ttk.Combobox(
+            fbar,
+            textvariable=filter_var,
+            values=("全部项", "已恢复", "内容变化", "历史未选", "新增", "待确认"),
+            state="readonly",
+            width=12,
+        )
+        filter_combo.pack(side="left", padx=(6, 12))
+        live_lbl = ttk.Label(fbar, text="", style="Card.TLabel")
+        live_lbl.pack(side="right")
+
+        paned = ttk.PanedWindow(body, orient="vertical")
+        paned.pack(fill="both", expand=True)
+
+        cur_frame = ttk.Frame(paned, style="Section.TFrame", padding=6)
+        paned.add(cur_frame, weight=3)
+        ttk.Label(cur_frame, text="当前冲突复用明细（双击可定位到主表）", style="SectionTitle.TLabel").pack(anchor="w", pady=(0, 4))
+        cur_cols = ("file", "obj", "field", "status", "hist", "cur", "diffs", "reason")
+        cur_wrap = ScrolledTreeview(cur_frame, columns=cur_cols, show="headings", selectmode="browse")
+        cur_wrap.pack(fill="both", expand=True)
+        cur_tree = cur_wrap.tree
+        for cid, txt, w in (
+            ("file", "文件", 150),
+            ("obj", "原始对象", 150),
+            ("field", "字段", 90),
+            ("status", "复用状态", 78),
+            ("hist", "历史选择", 68),
+            ("cur", "当前选择", 68),
+            ("diffs", "差异来源", 82),
+            ("reason", "说明", 230),
+        ):
+            cur_tree.heading(cid, text=txt, anchor="w")
+            cur_tree.column(cid, width=w, minwidth=55, stretch=(cid in ("file", "obj", "reason")))
+
+        obs_frame = ttk.Frame(paned, style="Section.TFrame", padding=6)
+        paned.add(obs_frame, weight=2)
+        obs_title_lbl = ttk.Label(
+            obs_frame,
+            text="已失效历史冲突（仅作核对展示，不会写回当前选择）",
+            style="SectionTitle.TLabel",
+        )
+        obs_title_lbl.pack(anchor="w", pady=(0, 4))
+        obs_cols = ("file", "obj", "field", "hist", "reason")
+        obs_wrap = ScrolledTreeview(obs_frame, columns=obs_cols, show="headings", selectmode="browse")
+        obs_wrap.pack(fill="both", expand=True)
+        obs_tree = obs_wrap.tree
+        for cid, txt, w in (
+            ("file", "文件", 170),
+            ("obj", "历史对象", 180),
+            ("field", "字段", 100),
+            ("hist", "历史选择", 75),
+            ("reason", "失效原因", 360),
+        ):
+            obs_tree.heading(cid, text=txt, anchor="w")
+            obs_tree.column(cid, width=w, minwidth=60, stretch=(cid in ("file", "obj", "reason")))
+
+        def _jump_to_main(_event=None) -> None:
+            sel = cur_tree.selection()
+            if not sel:
+                return
+            cid_target = sel[0]
+            self._selected_file_filter = None
+            self._reuse_filter_var.set("全部项")
+            self._only_conflicts_var.set(False)
+            self._keyword_var.set("")
+            self._refresh_item_tree()
+            if self.item_tree.exists(cid_target):
+                self.item_tree.selection_set(cid_target)
+                self.item_tree.see(cid_target)
+                self._on_item_select()
+
+        cur_tree.bind("<Double-1>", _jump_to_main)
+        filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_reuse_report_dialog())
+
+        self._reuse_report_widgets = {
+            "summary_lbl": summary_lbl,
+            "notice_lbl": notice_lbl,
+            "live_lbl": live_lbl,
+            "filter_var": filter_var,
+            "cur_tree": cur_tree,
+            "obs_tree": obs_tree,
+            "obs_title_lbl": obs_title_lbl,
+        }
+        self._refresh_reuse_report_dialog()
+        return win
+
+    def _refresh_reuse_report_dialog(self) -> None:
+        win = self._reuse_report_win
+        rep = self._reuse_report
+        if win is None or rep is None:
+            return
+        try:
+            if not win.winfo_exists():
+                self._reuse_report_win = None
+                self._reuse_report_widgets = {}
+                return
+        except tk.TclError:
+            self._reuse_report_win = None
+            self._reuse_report_widgets = {}
+            return
+
+        w = self._reuse_report_widgets
+        w["summary_lbl"].configure(text=rep.summary_text(self._choices))
+        n_lines = [rep.direction_result.reason, *rep.notices]
+        w["notice_lbl"].configure(text="  |  ".join(n_lines))
+
+        unres = self._plan.unresolved_count(self._choices) if self._plan is not None else rep.unresolved_count(self._choices)
+        chosen_now = sum(1 for cid in (self._plan.conflicts if self._plan is not None else {}) if self._choices.get(cid) in mm.VALID_CHOICES)
+        blk_now = self._plan.blocker_count if self._plan is not None else rep.current_blocker_count
+        w["live_lbl"].configure(text=f"实时状态：已选 {chosen_now}/{rep.current_conflict_count} · 待解决 {unres} · 阻断 {blk_now}")
+
+        mode = self._REUSE_FILTER_MAP.get(w["filter_var"].get(), "all")
+        cur_tree: ttk.Treeview = w["cur_tree"]
+        cur_tree.delete(*cur_tree.get_children())
+        for e in rep.filter_current_entries(mode, self._choices):
+            cur_ch = self._choices.get(e.conflict_id) or "（待选）"
+            hist_ch = e.historical_choice or "未选"
+            diff_s = "、".join(e.diff_sides) if e.diff_sides else "—"
+            st_lbl = self._REUSE_STATUS_LABELS.get(e.status, e.status)
+            cur_tree.insert(
+                "",
+                "end",
+                iid=e.conflict_id,
+                values=(e.rel_path, e.object_label, e.field_label, st_lbl, hist_ch, cur_ch, diff_s, e.reason),
+            )
+
+        obs_tree: ttk.Treeview = w["obs_tree"]
+        obs_tree.delete(*obs_tree.get_children())
+        w["obs_title_lbl"].configure(
+            text=f"已失效历史冲突（共 {rep.obsolete_count} 项，仅作核对展示，不会写回当前选择）"
+        )
+        for idx, e in enumerate(rep.obsolete_entries):
+            obs_tree.insert(
+                "",
+                "end",
+                iid=f"obs:{idx}",
+                values=(e.rel_path, e.object_label, e.field_label, e.historical_choice or "未选", e.reason),
+            )

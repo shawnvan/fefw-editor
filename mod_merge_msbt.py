@@ -1271,6 +1271,7 @@ class MsbtAnalysisResult:
     strategy: str  # "skip_unchanged" | "copy_a" | "copy_b" | "copy_same" | "merge_msbt" | "blocked"
     records: list[MsbtEntryRecord] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    encoding: int = 0
 
 
 @dataclass
@@ -2482,6 +2483,7 @@ def analyze_msbt_merge(
     notes: list[str] = []
     if not in_van:
         notes.append("原版无此消息文件，按空标签基线合并")
+    tpl_doc = van_doc or a_doc or b_doc
     return MsbtAnalysisResult(
         rel_path=rel_path,
         lang=lang,
@@ -2492,6 +2494,7 @@ def analyze_msbt_merge(
         strategy=strat,
         records=records,
         notes=notes,
+        encoding=tpl_doc.encoding if tpl_doc is not None else 0,
     )
 
 

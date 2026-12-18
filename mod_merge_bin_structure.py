@@ -502,6 +502,7 @@ def build_row_struct_meta(
         "a_state": a_state,
         "b_state": b_state,
         "drop_base_label": BIN_DROP_ADDED_ROW_DISPLAY,
+        "field_types": [(f.unique_name, f.ftype) for f in fields],
         "diff_fields": diff_fields,
         "base_snapshot": snapshot_row(base_row, fields, is_grouped=False) if base_row is not None else None,
         "a_snapshot": snapshot_row(a_row, fields, is_grouped=False) if a_row is not None else None,
@@ -645,6 +646,7 @@ def build_group_struct_meta(
         "a_state": a_state,
         "b_state": b_state,
         "drop_base_label": BIN_DROP_ADDED_GROUP_DISPLAY,
+        "field_types": [(f.unique_name, f.ftype) for f in fields],
         "diff_fields": diff_fields,
         "base_snapshot": snapshot_group(base_grp, fields) if base_grp is not None else None,
         "a_snapshot": snapshot_group(a_grp, fields) if a_grp is not None else None,
@@ -1489,12 +1491,15 @@ def merge_structural_flat_table(
                         "status": "auto_same",
                     })
             else:
+                ft_map = {f.unique_name: f.ftype for f in fields}
                 cdict = {
                     "table": tname,
                     "group": "",
                     "row": k,
                     "row_id": row_id,
                     "field": fname,
+                    "field_type": ft_map.get(fname, ""),
+                    "identity_anchor": {"kind": "key", "reliable": True},
                     "base": raw_bv,
                     "incoming": raw_iv,
                     "ours": raw_ov,
@@ -2166,12 +2171,30 @@ def merge_structural_support_table(
                             "status": "auto_same",
                         })
                 else:
+                    ft_map = {f.unique_name: f.ftype for f in fields}
                     cdict = {
                         "table": tname,
                         "group": gname,
                         "row": row_label,
                         "row_id": row_id,
                         "field": fn,
+                        "field_type": ft_map.get(fn, ""),
+                        "identity_anchor": {
+                            "kind": "stage",
+                            "stage_index": ri,
+                            "stage_count": len(bg.rows),
+                            "base_stage_count": len(bg.rows),
+                            "a_stage_count": len(ag.rows),
+                            "b_stage_count": len(og.rows),
+                            "base_key": br.key,
+                            "a_key": ir.key,
+                            "b_key": or_.key,
+                            "reliable": (
+                                tname == "支援効果"
+                                and len(bg.rows) == len(ag.rows) == len(og.rows)
+                                and len(bg.rows) > 0
+                            ),
+                        },
                         "base": bv,
                         "incoming": iv,
                         "ours": ov,
