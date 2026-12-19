@@ -2793,12 +2793,26 @@ def _plan_face_core(
     b_bytes: bytes | None,
     *,
     fid_zh_lookup: Callable[[str], str | None] | None = None,
+    conflict_id_fn: Callable[[str, str, str], str] = make_face_conflict_id,
+    pack_stem_fn: Callable[[str], str] = face_pack_stem,
+    domain_label: str = "头像",
+    status_prefix: str = "face",
+    merge_strategy: str = "merge_face",
+    row_display_fn: Callable[[str], str] | None = None,
 ) -> _PlannedFaceCore:
     in_van = van_bytes is not None
     in_a = a_bytes is not None
     in_b = b_bytes is not None
     notes: list[str] = []
     records: list[FaceEntryRecord] = []
+    pack_label = f"{domain_label}包"
+    resource_label = f"{domain_label}资源包"
+    st_add_a = f"{status_prefix}_add_a"
+    st_add_b = f"{status_prefix}_add_b"
+    st_add_same = f"{status_prefix}_add_same"
+    st_del_a = f"{status_prefix}_del_a"
+    st_del_b = f"{status_prefix}_del_b"
+    st_del_same = f"{status_prefix}_del_same"
 
     def _make_blk(exc: FaceBlockError) -> _PlannedFaceCore:
         rec = FaceEntryRecord(
@@ -2809,10 +2823,10 @@ def _plan_face_core(
             row_key=exc.texture_name or Path(rel_path).name,
             row_display=exc.texture_name or Path(rel_path).name,
             field="texture",
-            field_display="头像资源包",
-            base_display=FACE_ABSENT_VANILLA_DISPLAY if not in_van else "原版头像包",
-            a_display=FACE_INHERIT_VANILLA_DISPLAY if (not in_a and in_van) else ("Mod A 头像包" if in_a else FACE_ABSENT_SIDE_DISPLAY),
-            b_display=FACE_INHERIT_VANILLA_DISPLAY if (not in_b and in_van) else ("Mod B 头像包" if in_b else FACE_ABSENT_SIDE_DISPLAY),
+            field_display=resource_label,
+            base_display=FACE_ABSENT_VANILLA_DISPLAY if not in_van else f"原版{pack_label}",
+            a_display=FACE_INHERIT_VANILLA_DISPLAY if (not in_a and in_van) else (f"Mod A {pack_label}" if in_a else FACE_ABSENT_SIDE_DISPLAY),
+            b_display=FACE_INHERIT_VANILLA_DISPLAY if (not in_b and in_van) else (f"Mod B {pack_label}" if in_b else FACE_ABSENT_SIDE_DISPLAY),
             auto_result_display=None,
             status="blocker",
             reason=exc.reason,
@@ -2862,15 +2876,15 @@ def _plan_face_core(
                 texture_name="",
                 row_id="pack_new_a",
                 row_key=Path(rel_path).name,
-                row_display=f"{face_pack_stem(rel_path)}（新增整包，{len(a_arc.bntx.textures)} 张贴图）",
+                row_display=f"{pack_stem_fn(rel_path)}（新增整包，{len(a_arc.bntx.textures)} 张贴图）",
                 field="pack",
-                field_display="头像包",
+                field_display=pack_label,
                 base_display=FACE_ABSENT_VANILLA_DISPLAY,
                 a_display=f"新增整包（{len(a_arc.bntx.textures)} 张）",
                 b_display=FACE_ABSENT_SIDE_DISPLAY,
                 auto_result_display=f"保留 Mod A 整包（{len(a_arc.bntx.textures)} 张）",
-                status="face_add_a",
-                reason="原版不存在此头像包，仅 Mod A 提供且结构校验通过，整包保留。",
+                status=st_add_a,
+                reason=f"原版不存在此{pack_label}，仅 Mod A 提供且结构校验通过，整包保留。",
                 base_absent=True,
                 sort_key=(rel_path, TARGET_BNTX_ENTRY, ""),
             )
@@ -2901,15 +2915,15 @@ def _plan_face_core(
                 texture_name="",
                 row_id="pack_new_b",
                 row_key=Path(rel_path).name,
-                row_display=f"{face_pack_stem(rel_path)}（新增整包，{len(b_arc.bntx.textures)} 张贴图）",
+                row_display=f"{pack_stem_fn(rel_path)}（新增整包，{len(b_arc.bntx.textures)} 张贴图）",
                 field="pack",
-                field_display="头像包",
+                field_display=pack_label,
                 base_display=FACE_ABSENT_VANILLA_DISPLAY,
                 a_display=FACE_ABSENT_SIDE_DISPLAY,
                 b_display=f"新增整包（{len(b_arc.bntx.textures)} 张）",
                 auto_result_display=f"保留 Mod B 整包（{len(b_arc.bntx.textures)} 张）",
-                status="face_add_b",
-                reason="原版不存在此头像包，仅 Mod B 提供且结构校验通过，整包保留。",
+                status=st_add_b,
+                reason=f"原版不存在此{pack_label}，仅 Mod B 提供且结构校验通过，整包保留。",
                 base_absent=True,
                 sort_key=(rel_path, TARGET_BNTX_ENTRY, ""),
             )
@@ -2941,15 +2955,15 @@ def _plan_face_core(
                 texture_name="",
                 row_id="pack_new_same",
                 row_key=Path(rel_path).name,
-                row_display=f"{face_pack_stem(rel_path)}（两侧同新增整包，{len(a_arc.bntx.textures)} 张贴图）",
+                row_display=f"{pack_stem_fn(rel_path)}（两侧同新增整包，{len(a_arc.bntx.textures)} 张贴图）",
                 field="pack",
-                field_display="头像包",
+                field_display=pack_label,
                 base_display=FACE_ABSENT_VANILLA_DISPLAY,
                 a_display=f"新增整包（{len(a_arc.bntx.textures)} 张）",
                 b_display=f"新增整包（{len(b_arc.bntx.textures)} 张）",
                 auto_result_display=f"两侧语义一致，保留一份（{len(a_arc.bntx.textures)} 张）",
-                status="face_add_same",
-                reason="原版不存在此头像包，Mod A 与 Mod B 语义完全一致且结构校验通过，保留一份。",
+                status=st_add_same,
+                reason=f"原版不存在此{pack_label}，Mod A 与 Mod B 语义完全一致且结构校验通过，保留一份。",
                 base_absent=True,
                 sort_key=(rel_path, TARGET_BNTX_ENTRY, ""),
             )
@@ -2974,9 +2988,9 @@ def _plan_face_core(
         # Both present without vanilla and semantically different -> BLOCK
         return _make_blk(
             FaceBlockError(
-                f"未找到原版头像包 {rel_path}，且 Mod A（{len(a_arc.bntx.textures)} 张）与 "
+                f"未找到原版{pack_label} {rel_path}，且 Mod A（{len(a_arc.bntx.textures)} 张）与 "
                 f"Mod B（{len(b_arc.bntx.textures)} 张）内容不同；请在「设置游戏素材目录 (RomFS)…」"
-                "指定包含该原版头像包的只读 RomFS 目录后重新分析，避免将两份完整替换包误判为纯新增集合。",
+                f"指定包含该原版{pack_label}的只读 RomFS 目录后重新分析，避免将两份完整替换包误判为纯新增集合。",
                 rel_path=rel_path,
                 sarc_entry=TARGET_BNTX_ENTRY,
             )
@@ -3037,7 +3051,7 @@ def _plan_face_core(
 
         if a_eq_b:
             other_decisions[ename] = ab
-            st = "face_add_same" if vb is _ABSENT else ("face_del_same" if ab is _ABSENT else "auto_same")
+            st = st_add_same if vb is _ABSENT else (st_del_same if ab is _ABSENT else "auto_same")
             res_disp = FACE_DELETED_DISPLAY if ab is _ABSENT else f"两侧一致：{_blob_summary(ab, absent_label='')}"
             records.append(
                 FaceEntryRecord(
@@ -3061,7 +3075,7 @@ def _plan_face_core(
             )
         elif a_eq_v:
             other_decisions[ename] = bb
-            st = "face_add_b" if vb is _ABSENT else ("face_del_b" if bb is _ABSENT else "auto_b")
+            st = st_add_b if vb is _ABSENT else (st_del_b if bb is _ABSENT else "auto_b")
             res_disp = FACE_DELETED_DISPLAY if bb is _ABSENT else f"采用 B：{_blob_summary(bb, absent_label='')}"
             records.append(
                 FaceEntryRecord(
@@ -3085,7 +3099,7 @@ def _plan_face_core(
             )
         elif b_eq_v:
             other_decisions[ename] = ab
-            st = "face_add_a" if vb is _ABSENT else ("face_del_a" if ab is _ABSENT else "auto_a")
+            st = st_add_a if vb is _ABSENT else (st_del_a if ab is _ABSENT else "auto_a")
             res_disp = FACE_DELETED_DISPLAY if ab is _ABSENT else f"采用 A：{_blob_summary(ab, absent_label='')}"
             records.append(
                 FaceEntryRecord(
@@ -3126,7 +3140,7 @@ def _plan_face_core(
                     status="blocker",
                     reason=(
                         f"{rel_path} 内的非目标 SARC 成员 {ename} 在 Mod A 与 Mod B 中变更冲突，"
-                        "头像合并仅支持对主贴图容器逐贴图处理，已阻断导出。"
+                        f"{domain_label}合并仅支持对主贴图容器逐贴图处理，已阻断导出。"
                     ),
                     base_absent=(vb is _ABSENT),
                     sort_key=(rel_path, ename, ""),
@@ -3189,18 +3203,18 @@ def _plan_face_core(
             )
 
         diffs = describe_texture_diffs(vt, at, bt)
-        row_disp = _format_fid_display(tname, fid_zh_lookup)
+        row_disp = row_display_fn(tname) if row_display_fn is not None else _format_fid_display(tname, fid_zh_lookup)
 
         if a_eq_b:
             tex_decisions[tname] = ("fixed", at)
             if vt is _ABSENT:
-                st = "face_add_same"
+                st = st_add_same
                 res_disp = f"两侧同新增：{a_sum.short_display()}"
                 reason = f"Mod A 与 Mod B 均新增了相同内容的贴图 {tname}。"
             elif at is _ABSENT:
-                st = "face_del_same"
+                st = st_del_same
                 res_disp = FACE_DELETED_DISPLAY
-                reason = f"Mod A 与 Mod B 均从此头像包删除了贴图 {tname}。"
+                reason = f"Mod A 与 Mod B 均从此{pack_label}删除了贴图 {tname}。"
             else:
                 st = "auto_same"
                 res_disp = f"两侧一致：{a_sum.short_display()}"
@@ -3232,13 +3246,13 @@ def _plan_face_core(
         elif a_eq_v:
             tex_decisions[tname] = ("fixed", bt)
             if vt is _ABSENT:
-                st = "face_add_b"
+                st = st_add_b
                 res_disp = f"新增(B)：{b_sum.short_display()}"
                 reason = f"仅 Mod B 新增了贴图 {tname}。"
             elif bt is _ABSENT:
-                st = "face_del_b"
+                st = st_del_b
                 res_disp = FACE_DELETED_DISPLAY
-                reason = f"仅 Mod B 从此头像包删除了贴图 {tname}。"
+                reason = f"仅 Mod B 从此{pack_label}删除了贴图 {tname}。"
             else:
                 st = "auto_b"
                 res_disp = f"采用 B：{b_sum.short_display()}"
@@ -3270,13 +3284,13 @@ def _plan_face_core(
         elif b_eq_v:
             tex_decisions[tname] = ("fixed", at)
             if vt is _ABSENT:
-                st = "face_add_a"
+                st = st_add_a
                 res_disp = f"新增(A)：{a_sum.short_display()}"
                 reason = f"仅 Mod A 新增了贴图 {tname}。"
             elif at is _ABSENT:
-                st = "face_del_a"
+                st = st_del_a
                 res_disp = FACE_DELETED_DISPLAY
-                reason = f"仅 Mod A 从此头像包删除了贴图 {tname}。"
+                reason = f"仅 Mod A 从此{pack_label}删除了贴图 {tname}。"
             else:
                 st = "auto_a"
                 res_disp = f"采用 A：{a_sum.short_display()}"
@@ -3306,14 +3320,14 @@ def _plan_face_core(
                 )
             )
         else:
-            cid = make_face_conflict_id(rel_path, TARGET_BNTX_ENTRY, tname)
+            cid = conflict_id_fn(rel_path, TARGET_BNTX_ENTRY, tname)
             tex_decisions[tname] = ("conflict", cid, vt, at, bt)
             if vt is _ABSENT:
                 reason = f"Mod A 与 Mod B 均新增了同名贴图 {tname}，但内容或属性不同。"
             elif at is _ABSENT:
-                reason = f"Mod A 从此头像包删除了贴图 {tname}，而 Mod B 修改了该贴图。"
+                reason = f"Mod A 从此{pack_label}删除了贴图 {tname}，而 Mod B 修改了该贴图。"
             elif bt is _ABSENT:
-                reason = f"Mod A 修改了贴图 {tname}，而 Mod B 从此头像包删除了该贴图。"
+                reason = f"Mod A 修改了贴图 {tname}，而 Mod B 从此{pack_label}删除了该贴图。"
             else:
                 diff_txt = f"（差异：{'、'.join(diffs)}）" if diffs else ""
                 reason = f"Mod A 与 Mod B 对贴图 {tname} 做出了不同修改{diff_txt}。"
@@ -3379,9 +3393,9 @@ def _plan_face_core(
             elif b_arc is not None and _arc_matches_expected(b_arc, exp_preview):
                 strat = "copy_b"
             else:
-                strat = "merge_face"
+                strat = merge_strategy
         else:
-            strat = "merge_face"
+            strat = merge_strategy
 
     return _PlannedFaceCore(
         rel_path=rel_path,
@@ -3521,15 +3535,12 @@ def analyze_face_merge(
     )
 
 
-def build_merged_face_arc(
-    rel_path: str,
-    van_bytes: bytes | None,
-    a_bytes: bytes | None,
-    b_bytes: bytes | None,
+def _build_merged_arc_from_core(
+    core: _PlannedFaceCore,
     choices: dict[str, str],
 ) -> FaceBuildResult:
-    """Apply user conflict choices and build the merged `Face*.arc.zst` archive + expected manifest."""
-    core = _plan_face_core(rel_path, van_bytes, a_bytes, b_bytes)
+    """Apply user conflict choices to a planned `_PlannedFaceCore` and build/reuse the archive."""
+    rel_path = core.rel_path
     if core.strategy == "blocked":
         reasons = "; ".join(r.reason for r in core.records if r.kind == "blocker")
         raise FaceBlockError(reasons or f"{rel_path} 存在阻断项，无法构建", rel_path=rel_path)
@@ -3604,23 +3615,36 @@ def build_merged_face_arc(
     )
 
 
+def build_merged_face_arc(
+    rel_path: str,
+    van_bytes: bytes | None,
+    a_bytes: bytes | None,
+    b_bytes: bytes | None,
+    choices: dict[str, str],
+) -> FaceBuildResult:
+    """Apply user conflict choices and build the merged `Face*.arc.zst` archive + expected manifest."""
+    core = _plan_face_core(rel_path, van_bytes, a_bytes, b_bytes)
+    return _build_merged_arc_from_core(core, choices)
+
+
 def verify_face_arc_readback(
     rel_path: str,
     staged_path: Path | None,
     build_res: FaceBuildResult,
     *,
     van_path: Path | None = None,
+    label: str = "头像",
 ) -> None:
-    """Independently re-read and verify a staged Face*.arc.zst (or omitted vanilla baseline) from disk."""
+    """Independently re-read and verify a staged Face/Icon `*.arc.zst` (or omitted vanilla baseline) from disk."""
     expected = build_res.expected_arc
     if build_res.omitted:
         if staged_path is not None and staged_path.exists():
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} 预期恢复为原版并省略写出，但暂存路径存在文件：{staged_path}"
+                f"{label}回读核对失败：{rel_path} 预期恢复为原版并省略写出，但暂存路径存在文件：{staged_path}"
             )
         if van_path is None or not van_path.is_file():
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} 省略写出时缺少有效的原版基线文件用于核对"
+                f"{label}回读核对失败：{rel_path} 省略写出时缺少有效的原版基线文件用于核对"
             )
         try:
             van_parsed = parse_face_arc_strict(
@@ -3629,15 +3653,15 @@ def verify_face_arc_readback(
                 side_label="原版回读",
             )
         except FaceBlockError as exc:
-            raise FaceReadbackError(f"头像回读核对失败（原版解析错误）：{exc.reason}") from exc
+            raise FaceReadbackError(f"{label}回读核对失败（原版解析错误）：{exc.reason}") from exc
         if not _arc_matches_expected(van_parsed, expected):
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} 省略写出后原版基线内容与预期合并结果不一致"
+                f"{label}回读核对失败：{rel_path} 省略写出后原版基线内容与预期合并结果不一致"
             )
         return
 
     if staged_path is None or not staged_path.is_file():
-        raise FaceReadbackError(f"头像回读核对失败：暂存目录缺少预期输出的 {rel_path}")
+        raise FaceReadbackError(f"{label}回读核对失败：暂存目录缺少预期输出的 {rel_path}")
 
     rebuilt = build_res.used_source_fast_path is None
     try:
@@ -3650,41 +3674,41 @@ def verify_face_arc_readback(
             require_canonical_rlt=rebuilt,
         )
     except FaceBlockError as exc:
-        raise FaceReadbackError(f"头像回读核对失败（结构/索引/重定位校验未通过）：{exc.reason}") from exc
+        raise FaceReadbackError(f"{label}回读核对失败（结构/索引/重定位校验未通过）：{exc.reason}") from exc
 
     # Verify exact SARC member set & non-target member contents
     actual_others = set(parsed.other_entries.keys())
     exp_others = set(expected.other_entries_digests.keys())
     if actual_others != exp_others:
         raise FaceReadbackError(
-            f"头像回读核对失败：{rel_path} 非目标 SARC 成员集合不符："
+            f"{label}回读核对失败：{rel_path} 非目标 SARC 成员集合不符："
             f"预期={sorted(exp_others)}，实际={sorted(actual_others)}"
         )
     for ename, (elen, esha) in expected.other_entries_digests.items():
         blob = parsed.other_entries[ename]
         if len(blob) != elen or hashlib.sha256(blob).hexdigest() != esha:
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} 非目标 SARC 成员 {ename} 内容被篡改或不一致"
+                f"{label}回读核对失败：{rel_path} 非目标 SARC 成员 {ename} 内容被篡改或不一致"
             )
 
     if parsed.bntx.container_sig != expected.bntx_container_sig:
-        raise FaceReadbackError(f"头像回读核对失败：{rel_path} BNTX 容器头元数据与预期不一致")
+        raise FaceReadbackError(f"{label}回读核对失败：{rel_path} BNTX 容器头元数据与预期不一致")
 
     if rebuilt and parsed.bntx.texture_order != expected.texture_order:
         raise FaceReadbackError(
-            f"头像回读核对失败：{rel_path} 重建 BNTX 贴图顺序与预期不一致"
+            f"{label}回读核对失败：{rel_path} 重建 BNTX 贴图顺序与预期不一致"
             f"（预期 {len(expected.texture_order)} 张，实际 {len(parsed.bntx.texture_order)} 张）"
         )
     if expected.expected_str_count is not None and parsed.bntx.str_count != expected.expected_str_count:
         raise FaceReadbackError(
-            f"头像回读核对失败：{rel_path} BNTX _STR 字符串数量与预期不一致"
+            f"{label}回读核对失败：{rel_path} BNTX _STR 字符串数量与预期不一致"
             f"（预期 {expected.expected_str_count}，实际 {parsed.bntx.str_count}）"
         )
     if expected.expected_str_set is not None:
         actual_str_set = frozenset(parsed.bntx.str_pool_strings)
         if actual_str_set != expected.expected_str_set:
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} BNTX _STR 字符串集合与预期不一致"
+                f"{label}回读核对失败：{rel_path} BNTX _STR 字符串集合与预期不一致"
                 f"（预期 {len(expected.expected_str_set)} 项，实际 {len(actual_str_set)} 项）"
             )
 
@@ -3694,19 +3718,19 @@ def verify_face_arc_readback(
         missing = sorted(exp_names - actual_names)[:5]
         extra = sorted(actual_names - exp_names)[:5]
         raise FaceReadbackError(
-            f"头像回读核对失败：{rel_path} 贴图名集合不符（缺少={missing}，多余={extra}）"
+            f"{label}回读核对失败：{rel_path} 贴图名集合不符（缺少={missing}，多余={extra}）"
         )
 
     for tname, etex in expected.textures.items():
         atex = parsed.bntx.texture_by_name[tname]
         if len(atex.data) != etex.data_len or atex.data_sha256 != etex.data_sha256:
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} 贴图 {tname} 原始纹理数据不一致"
+                f"{label}回读核对失败：{rel_path} 贴图 {tname} 原始纹理数据不一致"
                 f"（预期 {etex.data_len}B/{etex.data_sha256[:12]}，实际 {len(atex.data)}B/{atex.data_sha256[:12]}）"
             )
         if atex.attr_sha256 != etex.attr_sha256 or atex.semantic_attr_key != etex.semantic_attr_key:
             raise FaceReadbackError(
-                f"头像回读核对失败：{rel_path} 贴图 {tname} 有效属性不一致"
+                f"{label}回读核对失败：{rel_path} 贴图 {tname} 有效属性不一致"
                 f"（预期 {etex.attr_sha256[:12]}，实际 {atex.attr_sha256[:12]}）"
             )
 
@@ -3943,6 +3967,7 @@ def decode_face_texture_from_disk(
     rel_path: str = "",
     side_label: str = "",
     expected_file_sha256: str | None = None,
+    label: str = "头像",
 ) -> DecodedFacePreview:
     """Strictly read ONE texture from ONE archive on disk and decode it to PIL RGBA.
 
@@ -3962,7 +3987,7 @@ def decode_face_texture_from_disk(
     try:
         raw_bytes = arc_path.read_bytes()
     except OSError as exc:
-        return DecodedFacePreview(ok=False, error_reason=f"读取头像包失败：{exc}")
+        return DecodedFacePreview(ok=False, error_reason=f"读取{label}包失败：{exc}")
 
     if expected_file_sha256:
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -3983,7 +4008,7 @@ def decode_face_texture_from_disk(
             side_label=side_label or arc_path.name,
         )
     except Exception as exc:
-        return DecodedFacePreview(ok=False, error_reason=f"解析头像包失败：{exc}")
+        return DecodedFacePreview(ok=False, error_reason=f"解析{label}包失败：{exc}")
 
     tex = arc.bntx.texture_by_name.get(raw_texture_name)
     if tex is None:

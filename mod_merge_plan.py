@@ -26,6 +26,7 @@ import mod_global_save as mgs
 import mod_merge as mm
 import mod_merge_bin_structure as mmbs
 import mod_merge_face as mmf
+import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
 import mod_merge_terrain as mmt
 import mod_session_base as msb
@@ -42,6 +43,7 @@ MAX_PLAN_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_PLAN_CONFLICTS = 50_000
 MAX_MANIFEST_FILES_PER_SOURCE = 20_000
 MAX_FACE_BASELINES = 256
+MAX_ICON_BASELINES = 32
 MAX_LOCATOR_STR_LEN = 512
 MAX_SOURCE_LABEL_LEN = 256
 MAX_REL_PATH_LEN = 512
@@ -53,6 +55,7 @@ CONFLICT_KIND_BIN_STRUCT_GROUP = "bin_struct_group"
 CONFLICT_KIND_MSBT = "msbt"
 CONFLICT_KIND_TERRAIN = "terrain"
 CONFLICT_KIND_FACE = "face"
+CONFLICT_KIND_ICON = "icon"
 
 VALID_CONFLICT_KINDS = frozenset({
     CONFLICT_KIND_BIN_FIELD,
@@ -61,6 +64,7 @@ VALID_CONFLICT_KINDS = frozenset({
     CONFLICT_KIND_MSBT,
     CONFLICT_KIND_TERRAIN,
     CONFLICT_KIND_FACE,
+    CONFLICT_KIND_ICON,
 })
 
 DIRECTION_AUTO = "auto"
@@ -99,6 +103,7 @@ _ALLOWED_VANILLA_SOURCE_KEYS = frozenset({
     "file_count",
     "files",
     "face_baselines",
+    "icon_baselines",
     "has_romfs",
     "romfs_display_name",
     "read_error_rels",
@@ -817,6 +822,94 @@ def compute_face_semantic_fp(
     }
 
 
+def compute_icon_semantic_fp(
+    rel_path: str,
+    sarc_entry: str,
+    texture_name: str,
+    *,
+    base_summary: mmf.FaceTextureSummary | None,
+    a_summary: mmf.FaceTextureSummary | None,
+    b_summary: mmf.FaceTextureSummary | None,
+) -> dict[str, Any]:
+    """Compute frozen 3-way semantic fingerprints for one Icon texture conflict.
+
+    Hashes strictly THIS texture's identity, existence, full payload SHA-256, and effective
+    attributes — deliberately independent of any paired `_Clr`/base layer so changing one
+    layer only invalidates that layer's saved choice.
+    """
+
+    def _side_fp(sm: mmf.FaceTextureSummary | None, *, is_base: bool) -> str:
+        h = _CanonicalHasher("icon")
+        h.write_str(rel_path)
+        h.write_str(sarc_entry)
+        h.write_str(texture_name)
+        if sm is None:
+            h.write_absent()
+            return h.hexdigest()
+        eff_state = sm.state
+        if eff_state == "inherited_vanilla":
+            eff_state = "present"
+        if not sm.has_texture:
+            if eff_state == "deleted":
+                h.write_deleted()
+            else:
+                h.write_absent()
+            h.write_str(eff_state if not is_base else ("absent_vanilla" if eff_state != "present" else "present"))
+            return h.hexdigest()
+
+        h.write_tag(b"P")
+        h.write_str(sm.name)
+        h.write_int(sm.width)
+        h.write_int(sm.height)
+        h.write_int(sm.depth)
+        h.write_int(sm.array_len)
+        h.write_int(sm.dim)
+        h.write_int(sm.tex_dim)
+        h.write_int(sm.fmt)
+        h.write_int(sm.comp_sel)
+        h.write_int(sm.tile_mode)
+        h.write_int(sm.swizzle)
+        h.write_int(sm.mip_cnt)
+        h.write_int(sm.multisample)
+        h.write_int(sm.blk_height_log2)
+        h.write_int(sm.flags)
+        h.write_int(sm.access_flags)
+        h.write_int(sm.alignment)
+        h.write_int(sm.image_size)
+        h.write_int(len(sm.rel_mips))
+        for rm in sm.rel_mips:
+            h.write_int(rm)
+        h.write_int(sm.data_len)
+        h.write_str(sm.data_sha256)
+        h.write_str(sm.attr_sha256)
+        h.write_str(sm.nx_magic)
+        h.write_int(sm.extra_brti_len)
+        h.write_str(sm.extra_brti_sha256)
+        return h.hexdigest()
+
+    locator = {
+        "rel_path": _truncate_locator(rel_path, MAX_REL_PATH_LEN),
+        "table": "Icon",
+        "sarc_entry": _truncate_locator(sarc_entry),
+        "texture_name": _truncate_locator(texture_name),
+        "group": _truncate_locator(mmi.icon_pack_stem(rel_path)),
+        "row_id": _truncate_locator(texture_name),
+        "row_key": _truncate_locator(texture_name),
+        "field": "texture",
+    }
+
+    return {
+        "kind": CONFLICT_KIND_ICON,
+        "fp_version": FINGERPRINT_VERSION,
+        "base": _side_fp(base_summary, is_base=True),
+        "a": _side_fp(a_summary, is_base=False),
+        "b": _side_fp(b_summary, is_base=False),
+        "identity_reliable": True,
+        "identity_note": "",
+        "locator": locator,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
@@ -843,6 +936,7 @@ class PlanSourceManifest:
     manifest_sha256: str
     files: tuple[PlanFileManifestEntry, ...]
     face_baselines: tuple[PlanFaceBaselineEntry, ...] = ()
+    icon_baselines: tuple[PlanFaceBaselineEntry, ...] = ()
     has_romfs: bool = False
     romfs_display_name: str | None = None
     read_error_rels: tuple[str, ...] = ()
@@ -852,6 +946,9 @@ class PlanSourceManifest:
 
     def face_baseline_map(self) -> dict[str, PlanFaceBaselineEntry]:
         return {fb.rel_path: fb for fb in self.face_baselines}
+
+    def icon_baseline_map(self) -> dict[str, PlanFaceBaselineEntry]:
+        return {ib.rel_path: ib for ib in self.icon_baselines}
 
 
 @dataclass(frozen=True)
@@ -914,6 +1011,7 @@ class SourceDirectionResult:
     saved_b_count: int
     current_a_count: int
     current_b_count: int
+    icon_baseline_diffs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1099,6 +1197,7 @@ def _source_manifest_from_files(
     files_map: dict[str, mm.FileDigest],
     *,
     face_baseline_records: dict[str, mm.FaceBaselineRecord] | None = None,
+    icon_baseline_records: dict[str, mm.FaceBaselineRecord] | None = None,
     has_romfs: bool = False,
     romfs_display_name: str | None = None,
 ) -> PlanSourceManifest:
@@ -1111,24 +1210,29 @@ def _source_manifest_from_files(
             continue
         entries.append(PlanFileManifestEntry(rel_path=rel, size=int(dig.size), sha256=dig.sha256))
     t_entries = tuple(entries)
-    fb_entries: list[PlanFaceBaselineEntry] = []
-    if face_baseline_records:
-        for rel in sorted(face_baseline_records):
-            rec = face_baseline_records[rel]
-            fb_entries.append(
-                PlanFaceBaselineEntry(
-                    rel_path=rel,
-                    tier=rec.tier,
-                    exists=bool(rec.exists),
-                    size=max(0, int(rec.size)) if rec.exists else 0,
-                    sha256=rec.sha256 if (rec.exists and _SHA256_RE.match(rec.sha256 or "")) else "",
+
+    def _pack_baselines(recs: dict[str, mm.FaceBaselineRecord] | None) -> tuple[PlanFaceBaselineEntry, ...]:
+        out: list[PlanFaceBaselineEntry] = []
+        if recs:
+            for rel in sorted(recs):
+                rec = recs[rel]
+                out.append(
+                    PlanFaceBaselineEntry(
+                        rel_path=rel,
+                        tier=rec.tier,
+                        exists=bool(rec.exists),
+                        size=max(0, int(rec.size)) if rec.exists else 0,
+                        sha256=rec.sha256 if (rec.exists and _SHA256_RE.match(rec.sha256 or "")) else "",
+                    )
                 )
-            )
+        return tuple(out)
+
     return PlanSourceManifest(
         display_name=display_name,
         manifest_sha256=_compute_manifest_sha256(t_entries),
         files=t_entries,
-        face_baselines=tuple(fb_entries),
+        face_baselines=_pack_baselines(face_baseline_records),
+        icon_baselines=_pack_baselines(icon_baseline_records),
         has_romfs=has_romfs,
         romfs_display_name=romfs_display_name,
         read_error_rels=tuple(sorted(read_errors)),
@@ -1162,7 +1266,16 @@ def _extract_item_semantic_fp(item: mm.MergeItem) -> dict[str, Any]:
             a_summary=item.face_meta.get("a_summary"),
             b_summary=item.face_meta.get("b_summary"),
         )
-    if item.table not in ("MSBT", "地形", "头像") and item.field:
+    if item.table == "图标" and isinstance(item.icon_meta, dict):
+        return compute_icon_semantic_fp(
+            item.rel_path,
+            str(item.icon_meta.get("sarc_entry") or mmi.TARGET_BNTX_ENTRY),
+            str(item.icon_meta.get("texture_name") or item.row_key),
+            base_summary=item.icon_meta.get("base_summary"),
+            a_summary=item.icon_meta.get("a_summary"),
+            b_summary=item.icon_meta.get("b_summary"),
+        )
+    if item.table not in ("MSBT", "地形", "头像", "图标") and item.field:
         return compute_bin_field_semantic_fp(
             item.rel_path,
             item.table,
@@ -1400,13 +1513,17 @@ def validate_plan_save_path(
             bdir = base_dir / sub
             if bdir.is_dir():
                 protected_dirs.append(("原版受保护目录", bdir))
-    for rec in plan.face_baseline_records.values():
-        if rec.exists and rec.resolved_path is not None:
-            fdir = rec.resolved_path.parent
-            if fdir.is_dir():
-                protected_dirs.append(("已解析原版头像资源目录", fdir))
-                if fdir.name.lower() == "textures" and fdir.parent.name.lower() == "layout":
-                    protected_dirs.append(("已解析原版头像资源目录", fdir.parent))
+    for domain_lbl, rec_map in (
+        ("头像", plan.face_baseline_records),
+        ("图标", plan.icon_baseline_records),
+    ):
+        for rec in rec_map.values():
+            if rec.exists and rec.resolved_path is not None:
+                fdir = rec.resolved_path.parent
+                if fdir.is_dir():
+                    protected_dirs.append((f"已解析原版{domain_lbl}资源目录", fdir))
+                    if fdir.name.lower() == "textures" and fdir.parent.name.lower() == "layout":
+                        protected_dirs.append((f"已解析原版{domain_lbl}资源目录", fdir.parent))
 
     # 2. Protect Mod A & Mod B (raw path and resolved root; never unconditionally widen `romfs` to its parent)
     for lbl, raw_p, res_p in (
@@ -1494,6 +1611,7 @@ def build_plan_payload(
         van_disp,
         plan.vanilla_files,
         face_baseline_records=plan.face_baseline_records,
+        icon_baseline_records=plan.icon_baseline_records,
         has_romfs=plan.romfs_root is not None,
         romfs_display_name=romfs_disp,
     )
@@ -1566,6 +1684,17 @@ def build_plan_payload(
                 }
                 for fb in sm.face_baselines
             ]
+            if sm.icon_baselines:
+                out["icon_baselines"] = [
+                    {
+                        "rel_path": ib.rel_path,
+                        "tier": ib.tier,
+                        "exists": ib.exists,
+                        "size": ib.size,
+                        "sha256": ib.sha256,
+                    }
+                    for ib in sm.icon_baselines
+                ]
             out["has_romfs"] = sm.has_romfs
             out["romfs_display_name"] = sm.romfs_display_name
             if sm.read_error_rels:
@@ -1739,6 +1868,8 @@ def _validate_conflict_id_format(kind: str, cid: str) -> None:
             raise MergePlanFormatError(f"地形 conflict_id 标记不匹配：{cid!r}")
         if kind == CONFLICT_KIND_FACE and parsed[1] != "Face":
             raise MergePlanFormatError(f"头像 conflict_id 标记不匹配：{cid!r}")
+        if kind == CONFLICT_KIND_ICON and parsed[1] != "Icon":
+            raise MergePlanFormatError(f"图标 conflict_id 标记不匹配：{cid!r}")
 
 
 def _parse_source_manifest(
@@ -1796,36 +1927,43 @@ def _parse_source_manifest(
     romfs_disp: str | None = None
     read_err_rels: list[str] = []
 
+    ib_list: list[PlanFaceBaselineEntry] = []
     if is_vanilla:
-        raw_fbs = raw.get("face_baselines", [])
-        if not isinstance(raw_fbs, list):
-            raise MergePlanFormatError("sources.vanilla.face_baselines 必须为数组")
-        if len(raw_fbs) > MAX_FACE_BASELINES:
-            raise MergePlanLimitError(f"face_baselines 数量超出上限 {MAX_FACE_BASELINES}")
-        seen_fb: set[str] = set()
-        for idx, fb in enumerate(raw_fbs):
-            if not isinstance(fb, dict):
-                raise MergePlanFormatError(f"face_baselines[{idx}] 必须为对象")
-            unk_fb = set(fb.keys()) - _ALLOWED_FACE_BASELINE_KEYS
-            if unk_fb:
-                raise MergePlanFormatError(f"face_baselines[{idx}] 包含未知字段：{sorted(unk_fb)}")
-            rel = _validate_rel_path(fb.get("rel_path"), field_name=f"face_baselines[{idx}].rel_path")
-            if rel in seen_fb:
-                raise MergePlanFormatError(f"face_baselines 存在重复路径：{rel!r}")
-            seen_fb.add(rel)
-            tier = fb.get("tier")
-            if not isinstance(tier, str) or tier not in _ALLOWED_FACE_TIERS:
-                raise MergePlanFormatError(f"face_baselines[{idx}].tier 非法：{tier!r}")
-            exists = fb.get("exists")
-            if not isinstance(exists, bool):
-                raise MergePlanFormatError(f"face_baselines[{idx}].exists 必须为布尔值")
-            sz = _validate_strict_int(fb.get("size"), field_name=f"face_baselines[{idx}].size")
-            sha = _validate_sha256(
-                fb.get("sha256"),
-                field_name=f"face_baselines[{idx}].sha256",
-                allow_empty=not exists,
-            )
-            fb_list.append(PlanFaceBaselineEntry(rel_path=rel, tier=tier, exists=exists, size=sz, sha256=sha))
+        def _parse_baseline_list(field_name: str, max_count: int) -> list[PlanFaceBaselineEntry]:
+            raw_bs = raw.get(field_name, [])
+            if not isinstance(raw_bs, list):
+                raise MergePlanFormatError(f"sources.vanilla.{field_name} 必须为数组")
+            if len(raw_bs) > max_count:
+                raise MergePlanLimitError(f"{field_name} 数量超出上限 {max_count}")
+            out_bs: list[PlanFaceBaselineEntry] = []
+            seen_bs: set[str] = set()
+            for idx, fb in enumerate(raw_bs):
+                if not isinstance(fb, dict):
+                    raise MergePlanFormatError(f"{field_name}[{idx}] 必须为对象")
+                unk_fb = set(fb.keys()) - _ALLOWED_FACE_BASELINE_KEYS
+                if unk_fb:
+                    raise MergePlanFormatError(f"{field_name}[{idx}] 包含未知字段：{sorted(unk_fb)}")
+                rel = _validate_rel_path(fb.get("rel_path"), field_name=f"{field_name}[{idx}].rel_path")
+                if rel in seen_bs:
+                    raise MergePlanFormatError(f"{field_name} 存在重复路径：{rel!r}")
+                seen_bs.add(rel)
+                tier = fb.get("tier")
+                if not isinstance(tier, str) or tier not in _ALLOWED_FACE_TIERS:
+                    raise MergePlanFormatError(f"{field_name}[{idx}].tier 非法：{tier!r}")
+                exists = fb.get("exists")
+                if not isinstance(exists, bool):
+                    raise MergePlanFormatError(f"{field_name}[{idx}].exists 必须为布尔值")
+                sz = _validate_strict_int(fb.get("size"), field_name=f"{field_name}[{idx}].size")
+                sha = _validate_sha256(
+                    fb.get("sha256"),
+                    field_name=f"{field_name}[{idx}].sha256",
+                    allow_empty=not exists,
+                )
+                out_bs.append(PlanFaceBaselineEntry(rel_path=rel, tier=tier, exists=exists, size=sz, sha256=sha))
+            return out_bs
+
+        fb_list = _parse_baseline_list("face_baselines", MAX_FACE_BASELINES)
+        ib_list = _parse_baseline_list("icon_baselines", MAX_ICON_BASELINES)
 
         hr = raw.get("has_romfs", False)
         if not isinstance(hr, bool):
@@ -1845,6 +1983,7 @@ def _parse_source_manifest(
         manifest_sha256=m_sha,
         files=tuple(entries),
         face_baselines=tuple(fb_list),
+        icon_baselines=tuple(ib_list),
         has_romfs=has_romfs,
         romfs_display_name=romfs_disp,
         read_error_rels=tuple(read_err_rels),
@@ -2083,6 +2222,7 @@ def detect_source_direction(
         cur_van_disp,
         current_plan.vanilla_files,
         face_baseline_records=current_plan.face_baseline_records,
+        icon_baseline_records=current_plan.icon_baseline_records,
         has_romfs=current_plan.romfs_root is not None,
         romfs_display_name=(
             _safe_display_name(current_plan.romfs_root, "romfs")
@@ -2136,7 +2276,22 @@ def detect_source_direction(
                 fb_diffs.append(
                     f"头像基线变化：{rel}（原 {sfb.tier}/{'有' if sfb.exists else '无'} -> 现 {cfb.tier}/{'有' if cfb.exists else '无'}）"
                 )
-    van_status = "exact_match" if (not van_diffs and not fb_diffs) else "partial_change"
+    s_ib_map = saved_plan.vanilla.icon_baseline_map()
+    c_ib_map = cur_van_m.icon_baseline_map()
+    ib_diffs: list[str] = []
+    for rel in sorted(set(s_ib_map) | set(c_ib_map)):
+        sib = s_ib_map.get(rel)
+        cib = c_ib_map.get(rel)
+        if sib != cib:
+            if sib is None:
+                ib_diffs.append(f"当前新增图标基线核对：{rel}（{cib.tier}）")  # type: ignore[union-attr]
+            elif cib is None:
+                ib_diffs.append(f"当前不再涉及图标基线：{rel}")
+            else:
+                ib_diffs.append(
+                    f"图标基线变化：{rel}（原 {sib.tier}/{'有' if sib.exists else '无'} -> 现 {cib.tier}/{'有' if cib.exists else '无'}）"
+                )
+    van_status = "exact_match" if (not van_diffs and not fb_diffs and not ib_diffs) else "partial_change"
 
     if direct_match and not swapped_match:
         status = DIRECTION_DIRECT
@@ -2182,6 +2337,7 @@ def detect_source_direction(
         saved_b_count=len(sb_map),
         current_a_count=len(ca_map),
         current_b_count=len(cb_map),
+        icon_baseline_diffs=tuple(ib_diffs),
     )
 
 
@@ -2202,6 +2358,10 @@ def _format_locator_object_and_field(loc: dict[str, str], kind: str) -> tuple[st
         scope = loc.get("scope_group_key") or grp
         return f"{scope} {rk}".strip(), fld
     if kind == CONFLICT_KIND_FACE:
+        sarc = loc.get("sarc_entry", "")
+        tex = loc.get("texture_name") or rk
+        return f"{sarc} / {tex}" if sarc else tex, fld or "texture"
+    if kind == CONFLICT_KIND_ICON:
         sarc = loc.get("sarc_entry", "")
         tex = loc.get("texture_name") or rk
         return f"{sarc} / {tex}" if sarc else tex, fld or "texture"
@@ -2238,6 +2398,7 @@ class _ObsoleteDiagIndex:
         self.auto_msbt: dict[tuple[str, str], str] = {}
         self.auto_terrain: dict[tuple[str, str, str, str], str] = {}
         self.auto_face: dict[tuple[str, str], str] = {}
+        self.auto_icon: dict[tuple[str, str], str] = {}
 
         for rel, fp in current_plan.files.items():
             for it in fp.items:
@@ -2265,6 +2426,8 @@ class _ObsoleteDiagIndex:
                         self.auto_terrain.setdefault((rel, it.group, it.row_id, it.field), lbl)
                     elif it.table == "头像":
                         self.auto_face.setdefault((rel, it.row_key), lbl)
+                    elif it.table == "图标":
+                        self.auto_icon.setdefault((rel, it.row_key), lbl)
 
     def diagnose(self, saved_entry: SavedConflictEntry) -> str:
         rel = saved_entry.locator.get("rel_path", "")
@@ -2325,6 +2488,11 @@ class _ObsoleteDiagIndex:
             st = self.auto_face.get((rel, tex_k))
             if st is not None:
                 return f"原头像冲突已转为自动合并（{st}）"
+        elif kind == CONFLICT_KIND_ICON:
+            tex_k = saved_entry.locator.get("texture_name", s_rk)
+            st = self.auto_icon.get((rel, tex_k))
+            if st is not None:
+                return f"原图标冲突已转为自动合并（{st}）"
 
         if fp.blocker_count > 0:
             return "原冲突已失效（所在文件当前存在阻断项）"

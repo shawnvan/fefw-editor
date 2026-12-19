@@ -814,11 +814,11 @@ class FaceMergeEngineTests(unittest.TestCase):
             _write_bytes(mix_a, tr_rel, json.dumps(tr_a, ensure_ascii=False).encode("utf-8"))
             _write_bytes(mix_b, tr_rel, json.dumps(tr_b, ensure_ascii=False).encode("utf-8"))
 
-            # Face + non-target single-side resources (FaceExtra, Icon_Skill, UI/Face, other dir Face.arc.zst stay on generic resource rule)
+            # Face + non-target single-side resources (FaceExtra, Icon_System, UI/Face, other dir Face.arc.zst stay on generic resource rule)
             _write_bytes(mix_a, rel, a_bytes)
             _write_bytes(mix_b, rel, b_bytes)
             _write_bytes(mix_a, "Layout/Textures/FaceExtra.arc.zst", b"EXTRA_A")
-            _write_bytes(mix_a, "Layout/Textures/Icon_Skill.arc.zst", b"ICON_A")
+            _write_bytes(mix_a, "Layout/Textures/Icon_System.arc.zst", b"ICON_A")
             _write_bytes(mix_a, "UI/Face/000/000.bntx.zst", b"SPINE_A")
             _write_bytes(mix_a, "OtherDir/Face.arc.zst", b"OTHER_A")
 
@@ -826,7 +826,7 @@ class FaceMergeEngineTests(unittest.TestCase):
             self.assertEqual(mix_plan.blocker_count, 0)
             for non_target_rel in (
                 "Layout/Textures/FaceExtra.arc.zst",
-                "Layout/Textures/Icon_Skill.arc.zst",
+                "Layout/Textures/Icon_System.arc.zst",
                 "UI/Face/000/000.bntx.zst",
                 "OtherDir/Face.arc.zst",
             ):

@@ -24,6 +24,7 @@ import merge_adapters as ma
 import mod_global_save as mgs
 import mod_merge_bin_structure as mmbs
 import mod_merge_face as mmf
+import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
 import mod_merge_terrain as mmt
 import mod_project as mp
@@ -126,6 +127,12 @@ _STATUS_LABELS: dict[str, str] = {
     "face_del_a": "删除贴图(A)",
     "face_del_b": "删除贴图(B)",
     "face_del_same": "两侧同删除",
+    "icon_add_a": "新增图标(A)",
+    "icon_add_b": "新增图标(B)",
+    "icon_add_same": "两侧同新增图标",
+    "icon_del_a": "删除图标(A)",
+    "icon_del_b": "删除图标(B)",
+    "icon_del_same": "两侧同删除图标",
     "conflict": "待解决冲突",
     "blocker": "阻断",
 }
@@ -250,6 +257,7 @@ class MergeItem:
     conflict_id: str | None = None
     base_absent: bool = False
     face_meta: dict[str, Any] | None = None
+    icon_meta: dict[str, Any] | None = None
     struct_meta: dict[str, Any] | None = None
     semantic_fp: dict[str, Any] | None = None
 
@@ -318,6 +326,8 @@ class MergePlan:
     vanilla_dispos_scan_errors: tuple[str, ...] = ()
     tracked_absent_companions: tuple[str, ...] = ()
     face_baseline_records: dict[str, FaceBaselineRecord] = field(default_factory=dict)
+    icon_baseline_records: dict[str, FaceBaselineRecord] = field(default_factory=dict)
+    icon_job_pairs: dict[str, Any] = field(default_factory=dict)
     vanilla_raw: Path | None = None
 
     @property
@@ -904,6 +914,8 @@ def _normalize_new_romfs_rel(rel_posix: str) -> str:
     """Normalize standard top-level RomFS folder casing for brand-new (non-vanilla) files."""
     if mmf.is_face_arc_rel_path(rel_posix):
         return mmf.canonical_face_arc_rel(rel_posix)
+    if mmi.is_icon_arc_rel_path(rel_posix):
+        return mmi.canonical_icon_arc_rel(rel_posix)
     parts = list(Path(rel_posix).parts)
     if not parts:
         return rel_posix
@@ -1062,15 +1074,17 @@ def resolve_face_baseline_pack(
     mod_b_root: Path | None = None,
     mod_a_disk_path: Path | None = None,
     mod_b_disk_path: Path | None = None,
+    canonical_fn: Callable[[str], str] = mmf.canonical_face_arc_rel,
+    domain_label: str = "头像",
 ) -> FaceBaselineRecord:
-    """Resolve the single authoritative read-only baseline archive for one `Face*.arc.zst` pack.
+    """Resolve the single authoritative read-only baseline archive for one Face/Icon pack.
 
     Priority (independent per pack):
       1. Explicit read-only `romfs_root` (accepts `romfs` itself or outer directory containing `romfs/`).
       2. Selected vanilla baseline (`vanilla_raw`, `vanilla_raw/romfs`, `van_base/romfs`, `van_base`, `van_gd.parent`).
-    Never falls back to working directory (`HERE`), active Mod, or another expression pack.
+    Never falls back to working directory (`HERE`), active Mod, or another pack.
     """
-    canon_rel = mmf.canonical_face_arc_rel(rel_posix)
+    canon_rel = canonical_fn(rel_posix)
 
     def _check_mod_mixing(p: Path, tier_lbl: str) -> str | None:
         for mlbl, mroot, mfile in (
@@ -1078,9 +1092,9 @@ def resolve_face_baseline_pack(
             ("Mod B", mod_b_root, mod_b_disk_path),
         ):
             if mfile is not None and mfile.exists() and msb.same_fs_entry(p, mfile):
-                return f"{tier_lbl} 选中的头像基线包与 {mlbl} 指向同一文件，禁止与源 Mod 混用：{p}"
+                return f"{tier_lbl} 选中的{domain_label}基线包与 {mlbl} 指向同一文件，禁止与源 Mod 混用：{p}"
             if mroot is not None and _path_mixes_with_mod(p, mroot):
-                return f"{tier_lbl} 选中的头像基线包位于 {mlbl} 目录内，禁止与源 Mod 混用：{p}"
+                return f"{tier_lbl} 选中的{domain_label}基线包位于 {mlbl} 目录内，禁止与源 Mod 混用：{p}"
         return None
 
     tiers: list[tuple[str, str, list[Path]]] = []
@@ -1121,7 +1135,7 @@ def resolve_face_baseline_pack(
                 source_label=tier_lbl,
                 resolved_path=None,
                 exists=False,
-                error=f"{tier_lbl} 中存在多个不同的同名头像包 {canon_rel}，来源歧义：{paths_txt}",
+                error=f"{tier_lbl} 中存在多个不同的同名{domain_label}包 {canon_rel}，来源歧义：{paths_txt}",
             )
         if len(unique_found) == 1:
             chosen = unique_found[0]
@@ -1144,7 +1158,7 @@ def resolve_face_baseline_pack(
                     source_label=tier_lbl,
                     resolved_path=chosen,
                     exists=True,
-                    error=f"读取 {tier_lbl} 头像包失败（{chosen}）：{exc}",
+                    error=f"读取 {tier_lbl} {domain_label}包失败（{chosen}）：{exc}",
                 )
             return FaceBaselineRecord(
                 rel_path=canon_rel,
@@ -1159,10 +1173,82 @@ def resolve_face_baseline_pack(
     return FaceBaselineRecord(
         rel_path=canon_rel,
         tier="none",
-        source_label="无原版头像包",
+        source_label=f"无原版{domain_label}包",
         resolved_path=None,
         exists=False,
     )
+
+
+def resolve_icon_baseline_pack(
+    rel_posix: str,
+    van_base: Path,
+    van_gd: Path,
+    romfs_root: Path | None,
+    *,
+    vanilla_raw: Path | None = None,
+    mod_a_root: Path | None = None,
+    mod_b_root: Path | None = None,
+    mod_a_disk_path: Path | None = None,
+    mod_b_disk_path: Path | None = None,
+) -> FaceBaselineRecord:
+    """Resolve the single authoritative read-only baseline archive for one `Icon_{Item,Skill,Job}.arc.zst` pack."""
+    return resolve_face_baseline_pack(
+        rel_posix,
+        van_base,
+        van_gd,
+        romfs_root,
+        vanilla_raw=vanilla_raw,
+        mod_a_root=mod_a_root,
+        mod_b_root=mod_b_root,
+        mod_a_disk_path=mod_a_disk_path,
+        mod_b_disk_path=mod_b_disk_path,
+        canonical_fn=mmi.canonical_icon_arc_rel,
+        domain_label="图标",
+    )
+
+
+def _resolve_icon_companion_vanilla_strict(
+    van_base: Path,
+    van_gd: Path,
+    comp_rel: str,
+) -> tuple[Path | None, str | None]:
+    """Strictly inspect a vanilla icon companion BIN (`GameData/<name>.bin`).
+
+    Distinguishes genuinely absent optional files (`(None, None)`) from abnormal paths
+    that cannot be safely verified (same-name directory, dangling/live symlink, case
+    ambiguity, or unreadable parent directory -> `(None, error_message)`).
+    """
+    target_name = Path(comp_rel).name
+    target_low = target_name.lower()
+    if van_gd.is_symlink():
+        return None, f"原版 GameData 目录为符号链接，无法安全核验依赖 {comp_rel}：{van_gd}"
+    if not van_gd.exists():
+        return None, None
+    if not van_gd.is_dir():
+        return None, f"原版 GameData 路径不是目录，无法安全核验依赖 {comp_rel}：{van_gd}"
+    try:
+        children = sorted(van_gd.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        return None, f"无法读取原版 GameData 目录以核验依赖 {comp_rel}：{exc}"
+
+    regular_matches: list[Path] = []
+    for child in children:
+        if mp.is_macos_metadata(child.name):
+            continue
+        if child.name.lower() != target_low:
+            continue
+        if child.is_symlink():
+            return None, f"原版依赖路径为符号链接（无法安全核验，可能失效或越界）：{comp_rel} ({child})"
+        if not child.is_file():
+            return None, f"原版依赖路径异常（同名目录或非常规文件）：{comp_rel} ({child})"
+        regular_matches.append(child)
+
+    if len(regular_matches) > 1:
+        names_txt = " 与 ".join(p.name for p in regular_matches[:3])
+        return None, f"原版依赖路径存在大小写歧义：{comp_rel}（{names_txt}）"
+    if len(regular_matches) == 1:
+        return regular_matches[0], None
+    return None, None
 
 
 def _mod_disk_path(mod_root: Path, files_map: dict[str, FileDigest], canon_rel: str) -> Path:
@@ -1317,7 +1403,15 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
     checked_van: set[str] = set()
     for rel, expected_dig in sorted(plan.vanilla_files.items()):
         checked_van.add(rel)
-        vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
+        if rel.lower() in mmi.ALL_ICON_COMPANION_BINS_LOW:
+            vp, icon_dep_err = _resolve_icon_companion_vanilla_strict(
+                plan.vanilla_root, plan.vanilla_gamedata, rel
+            )
+            if icon_dep_err is not None:
+                drifts.append(f"原版基线依赖路径异常：{icon_dep_err}")
+                continue
+        else:
+            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
         if vp is None or not vp.is_file():
             drifts.append(f"原版基线文件已缺失：{rel}")
             continue
@@ -1359,48 +1453,60 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
     for abs_comp in plan.tracked_absent_companions:
         if abs_comp in checked_van:
             continue
-        vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, abs_comp, van_index=van_index)
+        if abs_comp.lower() in mmi.ALL_ICON_COMPANION_BINS_LOW:
+            vp, icon_dep_err = _resolve_icon_companion_vanilla_strict(
+                plan.vanilla_root, plan.vanilla_gamedata, abs_comp
+            )
+            if icon_dep_err is not None:
+                drifts.append(f"原版基线依赖路径异常：{icon_dep_err}")
+                continue
+        else:
+            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, abs_comp, van_index=van_index)
         if vp is not None and vp.is_file():
             drifts.append(f"原版基线新增了引用校验依赖文件：{abs_comp}")
 
     for rel in sorted((set(plan.mod_a_files) | set(plan.mod_b_files)) - checked_van):
-        if mmf.is_face_arc_rel_path(rel):
+        if mmf.is_face_arc_rel_path(rel) or mmi.is_icon_arc_rel_path(rel):
             continue
         vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
         if vp is not None and vp.is_file():
             drifts.append(f"原版基线新增了可比文件：{rel}")
 
-    # Re-verify every Face*.arc.zst baseline source (including external RomFS priority, replacement, deletion, or new pack)
-    for rel, rec in sorted(plan.face_baseline_records.items()):
-        a_dp = _mod_disk_path(plan.mod_a_root, plan.mod_a_files, rel) if rel in plan.mod_a_files else None
-        b_dp = _mod_disk_path(plan.mod_b_root, plan.mod_b_files, rel) if rel in plan.mod_b_files else None
-        cur_rec = resolve_face_baseline_pack(
-            rel,
-            plan.vanilla_root,
-            plan.vanilla_gamedata,
-            plan.romfs_root,
-            vanilla_raw=plan.vanilla_raw or plan.vanilla_root,
-            mod_a_root=plan.mod_a_root,
-            mod_b_root=plan.mod_b_root,
-            mod_a_disk_path=a_dp,
-            mod_b_disk_path=b_dp,
-        )
-        if cur_rec.tier == "error":
-            drifts.append(f"头像基线来源校验异常 ({rel})：{cur_rec.error}")
-            continue
-        if cur_rec.tier != rec.tier or cur_rec.exists != rec.exists:
-            drifts.append(
-                f"头像基线来源已发生变化 ({rel})：分析时={rec.source_label}，当前={cur_rec.source_label}"
+    # Re-verify every Face*.arc.zst & Icon_*.arc.zst baseline source
+    for domain_lbl, recs, resolve_fn in (
+        ("头像", plan.face_baseline_records, resolve_face_baseline_pack),
+        ("图标", plan.icon_baseline_records, resolve_icon_baseline_pack),
+    ):
+        for rel, rec in sorted(recs.items()):
+            a_dp = _mod_disk_path(plan.mod_a_root, plan.mod_a_files, rel) if rel in plan.mod_a_files else None
+            b_dp = _mod_disk_path(plan.mod_b_root, plan.mod_b_files, rel) if rel in plan.mod_b_files else None
+            cur_rec = resolve_fn(
+                rel,
+                plan.vanilla_root,
+                plan.vanilla_gamedata,
+                plan.romfs_root,
+                vanilla_raw=plan.vanilla_raw or plan.vanilla_root,
+                mod_a_root=plan.mod_a_root,
+                mod_b_root=plan.mod_b_root,
+                mod_a_disk_path=a_dp,
+                mod_b_disk_path=b_dp,
             )
-            continue
-        if rec.exists and cur_rec.exists:
-            assert rec.resolved_path is not None and cur_rec.resolved_path is not None
-            if not _same_optional_root(rec.resolved_path, cur_rec.resolved_path):
+            if cur_rec.tier == "error":
+                drifts.append(f"{domain_lbl}基线来源校验异常 ({rel})：{cur_rec.error}")
+                continue
+            if cur_rec.tier != rec.tier or cur_rec.exists != rec.exists:
                 drifts.append(
-                    f"头像基线文件路径已替换 ({rel})：分析时={rec.resolved_path}，当前={cur_rec.resolved_path}"
+                    f"{domain_lbl}基线来源已发生变化 ({rel})：分析时={rec.source_label}，当前={cur_rec.source_label}"
                 )
-            elif cur_rec.sha256 != rec.sha256:
-                drifts.append(f"头像基线文件内容已变更 ({rel})：{cur_rec.resolved_path}")
+                continue
+            if rec.exists and cur_rec.exists:
+                assert rec.resolved_path is not None and cur_rec.resolved_path is not None
+                if not _same_optional_root(rec.resolved_path, cur_rec.resolved_path):
+                    drifts.append(
+                        f"{domain_lbl}基线文件路径已替换 ({rel})：分析时={rec.resolved_path}，当前={cur_rec.resolved_path}"
+                    )
+                elif cur_rec.sha256 != rec.sha256:
+                    drifts.append(f"{domain_lbl}基线文件内容已变更 ({rel})：{cur_rec.resolved_path}")
 
     return drifts
 
@@ -3188,6 +3294,440 @@ def _analyze_face_file(
     )
 
 
+def _load_icon_companion_bins_for_analysis(
+    rel_posix: str,
+    van_base: Path,
+    van_gd: Path,
+    van_index: _VanillaPathIndex,
+    mod_a_root: Path,
+    a_files: dict[str, FileDigest],
+    mod_b_root: Path,
+    b_files: dict[str, FileDigest],
+    vanilla_files: dict[str, FileDigest],
+    absent_companions_out: set[str],
+) -> tuple[list[tuple[str, str, str, bool, gb.BinFile]], list[str], list[tuple[str, str]]]:
+    """Load available companion BINs for icon reference association, drift digests & anomaly blockers."""
+    side_bin_sources: list[tuple[str, str, str, bool, gb.BinFile]] = []
+    notes: list[str] = []
+    dep_blockers: list[tuple[str, str]] = []
+    pack_kind = mmi.icon_pack_kind(rel_posix)
+    a_by_low = {k.lower(): k for k in a_files}
+    b_by_low = {k.lower(): k for k in b_files}
+    for comp_rel, table_name, is_dlc in mmi.icon_companion_bins_for_rel(rel_posix):
+        van_bf: gb.BinFile | None = None
+        vp, dep_err = _resolve_icon_companion_vanilla_strict(van_base, van_gd, comp_rel)
+        if dep_err is not None:
+            dep_blockers.append((comp_rel, dep_err))
+            notes.append(dep_err)
+            vanilla_files[comp_rel] = FileDigest(
+                rel_path=comp_rel, size=-1, sha256="__READ_ERROR__", disk_rel=comp_rel
+            )
+        elif vp is not None and vp.is_file():
+            if comp_rel not in vanilla_files:
+                try:
+                    vanilla_files[comp_rel] = _digest_file(vp, comp_rel)
+                except OSError as exc:
+                    vanilla_files[comp_rel] = FileDigest(
+                        rel_path=comp_rel, size=-1, sha256="__READ_ERROR__", disk_rel=comp_rel
+                    )
+                    dep_blockers.append((comp_rel, f"无法读取原版依赖文件 {comp_rel}：{exc}"))
+            try:
+                van_bf = gb.read_bin(vp)
+                vtbl_c = van_bf.table(table_name)
+                if vtbl_c is None:
+                    notes.append(f"依赖表 {comp_rel} 缺少目标表「{table_name}」（导出校验将拦截）")
+                else:
+                    s_errs = mmi.validate_icon_table_schema(
+                        pack_kind, vtbl_c, comp_rel, is_dlc=is_dlc, stage_label="原版"
+                    )
+                    if s_errs:
+                        notes.append(f"{s_errs[0]}（导出校验将拦截）")
+                    else:
+                        side_bin_sources.append(("原版", comp_rel, table_name, is_dlc, van_bf))
+            except Exception as exc:
+                notes.append(f"依赖表 {comp_rel} 读取失败（导出校验将拦截）：{exc}")
+                dep_blockers.append((comp_rel, f"无法解析原版依赖表 {comp_rel}：{exc}"))
+        else:
+            absent_companions_out.add(comp_rel)
+        # Resolve effective BIN for Mod A and Mod B (explicit mod override, or inherit vanilla BIN)
+        for side_lbl, mroot, fmap, low_map in (
+            ("Mod A", mod_a_root, a_files, a_by_low),
+            ("Mod B", mod_b_root, b_files, b_by_low),
+        ):
+            mkey = low_map.get(comp_rel.lower())
+            if mkey is not None:
+                mp_p = _mod_disk_path(mroot, fmap, mkey)
+                if mp_p.is_file():
+                    try:
+                        mbf = gb.read_bin(mp_p)
+                        mtbl_c = mbf.table(table_name)
+                        if mtbl_c is None:
+                            notes.append(f"{side_lbl} 的 {comp_rel} 缺少目标表「{table_name}」（导出校验将拦截）")
+                        else:
+                            ms_errs = mmi.validate_icon_table_schema(
+                                pack_kind, mtbl_c, comp_rel, is_dlc=is_dlc, stage_label=side_lbl
+                            )
+                            if ms_errs:
+                                notes.append(f"{ms_errs[0]}（导出校验将拦截）")
+                            else:
+                                side_bin_sources.append((side_lbl, comp_rel, table_name, is_dlc, mbf))
+                    except Exception:
+                        pass
+            elif van_bf is not None:
+                vtbl_c2 = van_bf.table(table_name)
+                if vtbl_c2 is not None and not mmi.validate_icon_table_schema(
+                    pack_kind, vtbl_c2, comp_rel, is_dlc=is_dlc, stage_label="原版"
+                ):
+                    side_bin_sources.append((side_lbl, comp_rel, table_name, is_dlc, van_bf))
+    return side_bin_sources, notes, dep_blockers
+
+
+def _analyze_icon_file(
+    rel_posix: str,
+    base_rec: FaceBaselineRecord,
+    a_path: Path | None,
+    b_path: Path | None,
+    resolver: MergeNameResolver,
+    seen_cids: set[str],
+    seq_box: list[int],
+    *,
+    van_base: Path,
+    van_gd: Path,
+    van_index: _VanillaPathIndex,
+    mod_a_root: Path,
+    a_files: dict[str, FileDigest],
+    mod_b_root: Path,
+    b_files: dict[str, FileDigest],
+    vanilla_files: dict[str, FileDigest],
+    absent_companions_out: set[str],
+) -> tuple[FilePlan | None, bool, dict[str, Any], list[str], list[str]]:
+    """Analyze a `Layout/Textures/Icon_{Item,Skill,Job}.arc.zst` archive at per-texture granularity."""
+    def _next_seq() -> int:
+        seq_box[0] += 1
+        return seq_box[0]
+
+    pack_stem = mmi.icon_pack_stem(rel_posix)
+    pack_kind = mmi.icon_pack_kind(rel_posix)
+    pack_lbl = mmi.icon_pack_label(rel_posix)
+    if base_rec.tier == "error":
+        blk = _make_blocker_item(
+            rel_posix,
+            base_rec.error or f"解析 {rel_posix} 原版基线来源失败",
+            table="图标",
+            group=pack_stem,
+            row_key=Path(rel_posix).name,
+            row_display=Path(rel_posix).name,
+            field_name="texture",
+            field_display=f"{pack_lbl}基线",
+            base_val=base_rec.source_label,
+            a_val=f"Mod A {pack_lbl}包" if a_path is not None else mmi.ICON_ABSENT_SIDE_DISPLAY,
+            b_val=f"Mod B {pack_lbl}包" if b_path is not None else mmi.ICON_ABSENT_SIDE_DISPLAY,
+            seq=_next_seq(),
+        )
+        return (
+            FilePlan(
+                rel_path=rel_posix,
+                category="icon",
+                in_vanilla=base_rec.exists,
+                in_a=a_path is not None,
+                in_b=b_path is not None,
+                strategy="blocked",
+                blocker_count=1,
+                items=[blk],
+                notes=[f"基线来源：{base_rec.source_label}"],
+            ),
+            False,
+            {},
+            [],
+            [],
+        )
+
+    van_bytes = base_rec.resolved_path.read_bytes() if (base_rec.exists and base_rec.resolved_path is not None) else None
+    a_bytes = a_path.read_bytes() if a_path is not None else None
+    b_bytes = b_path.read_bytes() if b_path is not None else None
+
+    ana = mmi.analyze_icon_merge(rel_posix, van_bytes, a_bytes, b_bytes)
+    if ana.unchanged:
+        return None, True, {}, [], []
+
+    bin_sources, dep_notes, dep_blockers = _load_icon_companion_bins_for_analysis(
+        rel_posix,
+        van_base,
+        van_gd,
+        van_index,
+        mod_a_root,
+        a_files,
+        mod_b_root,
+        b_files,
+        vanilla_files,
+        absent_companions_out,
+    )
+    # Build deduplicated 3-way association map: each side resolves against its OWN effective texture set
+    all_lookup_names = ana.vanilla_tex_names | ana.a_tex_names | ana.b_tex_names
+    eff_a_names = ana.a_tex_names if ana.in_a else ana.vanilla_tex_names
+    eff_b_names = ana.b_tex_names if ana.in_b else ana.vanilla_tex_names
+    refs_by_tex: dict[str, list[mmi.IconRefTarget]] = {}
+    if bin_sources and all_lookup_names:
+        refs_by_tex = mmi.merge_icon_refs_three_way(
+            pack_kind,
+            ana.vanilla_tex_names,
+            eff_a_names,
+            eff_b_names,
+            bin_sources,
+            zh_lookup=resolver.resolve_id_zh,
+        )
+
+    items: list[MergeItem] = []
+    warn_msgs: list[str] = []
+    warn_dets: list[str] = []
+
+    for rec in ana.records:
+        tname = rec.texture_name
+        t_refs = refs_by_tex.get(tname)
+        # For job _Clr layer, also show parent base sprite's associated jobs
+        if not t_refs and pack_kind == "job" and mmi.is_job_clr_texture_name(tname):
+            t_refs = refs_by_tex.get(mmi.job_pair_base_name(tname))
+        # Deduplicate refs by (base source bin without side tag? No, keep per-source distinct!)
+        ref_tuple = tuple(t_refs) if t_refs else ()
+        role = ""
+        partner_name = ""
+        if pack_kind == "job" and rec.field == "texture" and tname:
+            partner_name = mmi.job_pair_partner_name(tname)
+            p_exists = partner_name in all_lookup_names
+            role = mmi.job_layer_role(tname, partner_exists=p_exists)
+        row_disp = (
+            mmi.format_icon_row_display(tname, pack_kind, list(ref_tuple))
+            if (rec.field == "texture" and tname)
+            else (rec.row_display or Path(rel_posix).name)
+        )
+        field_disp = rec.field_display
+        if pack_kind == "job" and rec.field == "texture" and role:
+            field_disp = f"贴图 · {mmi.job_layer_role_label(role)}"
+        elif rec.field == "texture":
+            field_disp = f"{pack_lbl}贴图"
+
+        imeta: dict[str, Any] = {
+            "sarc_entry": rec.sarc_entry,
+            "texture_name": tname,
+            "pack_stem": pack_stem,
+            "pack_kind": pack_kind,
+            "pack_label": pack_lbl,
+            "base_summary": rec.base_summary,
+            "a_summary": rec.a_summary,
+            "b_summary": rec.b_summary,
+            "diff_attrs": rec.diff_attrs,
+            "baseline_tier": base_rec.tier,
+            "baseline_source_label": base_rec.source_label,
+            "baseline_path": base_rec.resolved_path,
+            "baseline_sha256": base_rec.sha256,
+            "refs": ref_tuple,
+            "refs_summary": mmi.format_icon_refs_summary(list(ref_tuple)) if rec.field == "texture" else "",
+            "layer_role": role,
+            "partner_name": partner_name,
+        }
+        if rec.kind == "blocker":
+            blk = _make_blocker_item(
+                rel_posix,
+                rec.reason,
+                table="图标",
+                group=pack_stem,
+                row_key=rec.row_key,
+                row_display=row_disp,
+                field_name=rec.field,
+                field_display=field_disp,
+                base_val=rec.base_display,
+                a_val=rec.a_display,
+                b_val=rec.b_display,
+                seq=_next_seq(),
+            )
+            blk.icon_meta = imeta
+            items.append(blk)
+            continue
+
+        if rec.kind == "conflict":
+            cid = rec.conflict_id or make_conflict_id(
+                rel_posix,
+                "Icon",
+                rec.sarc_entry,
+                tname,
+                "texture",
+            )
+            if cid in seen_cids:
+                blk = _make_blocker_item(
+                    rel_posix,
+                    f"检测到无法唯一定位的重复图标冲突标识：{rel_posix}::{rec.sarc_entry}::{tname}",
+                    table="图标",
+                    group=pack_stem,
+                    row_key=rec.row_key,
+                    row_display=row_disp,
+                    field_name=rec.field,
+                    field_display=field_disp,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    seq=_next_seq(),
+                )
+                blk.icon_meta = imeta
+                items.append(blk)
+                continue
+            seen_cids.add(cid)
+            sfp = _get_plan_fp_mod().compute_icon_semantic_fp(
+                rel_posix,
+                rec.sarc_entry,
+                tname,
+                base_summary=rec.base_summary,
+                a_summary=rec.a_summary,
+                b_summary=rec.b_summary,
+            )
+            items.append(
+                MergeItem(
+                    item_id=cid,
+                    kind="conflict",
+                    rel_path=rel_posix,
+                    table="图标",
+                    group=pack_stem,
+                    row_id=rec.row_id,
+                    row_key=rec.row_key,
+                    row_display=row_disp,
+                    field=rec.field,
+                    field_display=field_disp,
+                    base_val=rec.base_display,
+                    a_val=rec.a_display,
+                    b_val=rec.b_display,
+                    auto_result=None,
+                    status="conflict",
+                    status_label=_STATUS_LABELS["conflict"],
+                    reason=rec.reason,
+                    conflict_id=cid,
+                    base_absent=rec.base_absent,
+                    icon_meta=imeta,
+                    semantic_fp=sfp,
+                )
+            )
+            continue
+
+        iid = json.dumps(
+            ["icon_auto", rel_posix, rec.sarc_entry, rec.row_id, rec.field, _next_seq()],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        items.append(
+            MergeItem(
+                item_id=iid,
+                kind="auto",
+                rel_path=rel_posix,
+                table="图标",
+                group=pack_stem,
+                row_id=rec.row_id,
+                row_key=rec.row_key,
+                row_display=row_disp,
+                field=rec.field,
+                field_display=field_disp,
+                base_val=rec.base_display,
+                a_val=rec.a_display,
+                b_val=rec.b_display,
+                auto_result=rec.auto_result_display,
+                status=rec.status,
+                status_label=_STATUS_LABELS.get(rec.status, rec.status),
+                reason=rec.reason,
+                conflict_id=None,
+                base_absent=rec.base_absent,
+                icon_meta=imeta,
+            )
+        )
+
+    # Surface Job layer issues (non-resolvable blockers block at analysis; warnings & resolvable issues notify)
+    for jissue in ana.job_issues:
+        if jissue.severity == "blocker" and not jissue.resolvable_by_choice:
+            blk = _make_blocker_item(
+                rel_posix,
+                jissue.message,
+                table="图标",
+                group=pack_stem,
+                row_key=jissue.base_name,
+                row_display=f"{jissue.base_name} / {jissue.clr_name}",
+                field_name="job_layer",
+                field_display="兵种分层校验",
+                base_val="原版分层",
+                a_val="见子项",
+                b_val="见子项",
+                seq=_next_seq(),
+            )
+            blk.icon_meta = {
+                "sarc_entry": mmi.TARGET_BNTX_ENTRY,
+                "texture_name": jissue.base_name,
+                "pack_stem": pack_stem,
+                "pack_kind": pack_kind,
+                "pack_label": pack_lbl,
+                "layer_role": "pair_issue",
+                "partner_name": jissue.clr_name,
+                "baseline_tier": base_rec.tier,
+                "baseline_source_label": base_rec.source_label,
+                "baseline_path": base_rec.resolved_path,
+                "baseline_sha256": base_rec.sha256,
+            }
+            items.append(blk)
+        else:
+            warn_msgs.append(jissue.message)
+            warn_dets.append(jissue.message)
+
+    # Surface companion BIN path/read anomalies as explicit blockers
+    for dep_rel, dep_msg in dep_blockers:
+        blk = _make_blocker_item(
+            rel_posix,
+            dep_msg,
+            table="图标",
+            group=pack_stem,
+            row_key=Path(dep_rel).name,
+            row_display=dep_rel,
+            field_name="companion_bin",
+            field_display="依赖表校验",
+            base_val="异常/不可读",
+            a_val="—",
+            b_val="—",
+            seq=_next_seq(),
+        )
+        blk.icon_meta = {
+            "sarc_entry": mmi.TARGET_BNTX_ENTRY,
+            "texture_name": "",
+            "pack_stem": pack_stem,
+            "pack_kind": pack_kind,
+            "pack_label": pack_lbl,
+            "baseline_tier": base_rec.tier,
+            "baseline_source_label": base_rec.source_label,
+            "baseline_path": base_rec.resolved_path,
+            "baseline_sha256": base_rec.sha256,
+        }
+        items.append(blk)
+
+    auto_cnt = sum(1 for it in items if it.kind == "auto")
+    conf_cnt = sum(1 for it in items if it.kind == "conflict")
+    blk_cnt = sum(1 for it in items if it.kind == "blocker")
+    strat = "blocked" if blk_cnt else ana.strategy
+    notes = [f"基线来源：{base_rec.source_label}", *dep_notes, *ana.notes]
+    if pack_kind == "job" and ana.in_vanilla:
+        notes.append(f"原版兵种分层：{ana.job_pair_count_vanilla} 组配对 + {ana.job_standalone_count_vanilla} 张独立图")
+    return (
+        FilePlan(
+            rel_path=rel_posix,
+            category="icon",
+            in_vanilla=ana.in_vanilla,
+            in_a=ana.in_a,
+            in_b=ana.in_b,
+            strategy=strat,
+            auto_count=auto_cnt,
+            conflict_count=conf_cnt,
+            blocker_count=blk_cnt,
+            items=items,
+            notes=notes,
+        ),
+        False,
+        ana.job_pairs,
+        warn_msgs,
+        warn_dets,
+    )
+
+
 def _analyze_resource_file(
     rel_posix: str,
     van_path: Path | None,
@@ -3376,6 +3916,11 @@ def analyze_merge(
     resolver = MergeNameResolver(van_base, van_gd)
     vanilla_files: dict[str, FileDigest] = {}
     face_baseline_records: dict[str, FaceBaselineRecord] = {}
+    icon_baseline_records: dict[str, FaceBaselineRecord] = {}
+    icon_job_pairs: dict[str, Any] = {}
+    icon_absent_companions: set[str] = set()
+    icon_extra_warnings: list[str] = []
+    icon_extra_warning_details: list[str] = []
     file_plans: dict[str, FilePlan] = {}
     unchanged_files: list[str] = []
     seen_cids: set[str] = set()
@@ -3640,6 +4185,41 @@ def analyze_merge(
                 seen_cids,
                 seq_box,
             )
+        elif mmi.is_icon_arc_rel_path(rel_posix):
+            base_rec = resolve_icon_baseline_pack(
+                rel_posix,
+                van_base,
+                van_gd,
+                romfs_path,
+                vanilla_raw=van_raw,
+                mod_a_root=mod_a_root,
+                mod_b_root=mod_b_root,
+                mod_a_disk_path=a_path,
+                mod_b_disk_path=b_path,
+            )
+            icon_baseline_records[rel_posix] = base_rec
+            fp, is_unch, jp_map, iw_msgs, iw_dets = _analyze_icon_file(
+                rel_posix,
+                base_rec,
+                a_path,
+                b_path,
+                resolver,
+                seen_cids,
+                seq_box,
+                van_base=van_base,
+                van_gd=van_gd,
+                van_index=van_index,
+                mod_a_root=mod_a_root,
+                a_files=a_files,
+                mod_b_root=mod_b_root,
+                b_files=b_files,
+                vanilla_files=vanilla_files,
+                absent_companions_out=icon_absent_companions,
+            )
+            if jp_map:
+                icon_job_pairs.update(jp_map)
+            icon_extra_warnings.extend(iw_msgs)
+            icon_extra_warning_details.extend(iw_dets)
         else:
             fp, is_unch = _analyze_resource_file(
                 rel_posix,
@@ -3675,8 +4255,53 @@ def analyze_merge(
             for rel, rec in sorted(face_baseline_records.items())
         ]
         baseline_notices.append("头像包原版来源：" + "；".join(src_parts))
-    warnings: list[str] = []
-    warning_details: list[str] = []
+    # If an icon companion BIN changed icon-relevant fields/rows without touching the icon pack itself,
+    # track the corresponding baseline icon pack so export validates explicit refs and detects drift.
+    _icon_field_names = frozenset({"アイコン名", "表示アイコン", "状態アイコン", "性別"})
+    _icon_struct_statuses = frozenset({
+        "row_add_a", "row_add_b", "row_add_same",
+        "row_del_a", "row_del_b", "row_del_same",
+    })
+    _bin_to_icon_rel = {
+        "gamedata/item.bin": mmi.ICON_ITEM_ARC_REL,
+        "gamedata/item_p0.bin": mmi.ICON_ITEM_ARC_REL,
+        "gamedata/item_p1.bin": mmi.ICON_ITEM_ARC_REL,
+        "gamedata/skill.bin": mmi.ICON_SKILL_ARC_REL,
+        "gamedata/skill_p0.bin": mmi.ICON_SKILL_ARC_REL,
+        "gamedata/skill_p1.bin": mmi.ICON_SKILL_ARC_REL,
+        "gamedata/job.bin": mmi.ICON_JOB_ARC_REL,
+    }
+    for rel_k, fp_k in sorted_files.items():
+        irel = _bin_to_icon_rel.get(rel_k.lower())
+        if irel is None or irel in icon_baseline_records:
+            continue
+        touched_icon_field = (not fp_k.in_vanilla) or any(
+            (it.field in _icon_field_names)
+            or (it.struct_meta is not None)
+            or (it.status in _icon_struct_statuses)
+            for it in fp_k.items
+        )
+        if not touched_icon_field:
+            continue
+        brec = resolve_icon_baseline_pack(
+            irel,
+            van_base,
+            van_gd,
+            romfs_path,
+            vanilla_raw=van_raw,
+            mod_a_root=mod_a_root,
+            mod_b_root=mod_b_root,
+        )
+        # Always record baseline state including tier="none" so newly appearing packs trigger drift
+        icon_baseline_records[irel] = brec
+    if icon_baseline_records:
+        src_parts = [
+            f"{mmi.icon_pack_stem(rel)}={rec.source_label}"
+            for rel, rec in sorted(icon_baseline_records.items())
+        ]
+        baseline_notices.append("图标包原版来源：" + "；".join(src_parts))
+    warnings: list[str] = list(icon_extra_warnings)
+    warning_details: list[str] = list(icon_extra_warning_details)
     if msb.same_fs_entry(mod_a_root, mod_b_root):
         warnings.append("Mod A 与 Mod B 指向同一目录，所有差异项将按两侧一致处理。")
     if not a_files and not b_files:
@@ -3772,7 +4397,7 @@ def analyze_merge(
 
     # Track absent companion bins ONLY when directly relevant to files in this batch (derived from unified ref registry)
     _comp_dep_map = _build_companion_dep_map()
-    relevant_absent_companions: set[str] = set()
+    relevant_absent_companions: set[str] = set(icon_absent_companions)
     for rel_k in sorted_files:
         for dep in _comp_dep_map.get(rel_k.lower(), ()):
             if dep in absent_companion_candidates:
@@ -3808,6 +4433,8 @@ def analyze_merge(
         vanilla_dispos_scan_errors=tuple(vanilla_dispos_scan_errors),
         tracked_absent_companions=tuple(sorted(relevant_absent_companions)),
         face_baseline_records=face_baseline_records,
+        icon_baseline_records=icon_baseline_records,
+        icon_job_pairs=icon_job_pairs,
         vanilla_raw=van_raw,
     )
 
@@ -3828,6 +4455,7 @@ def _collect_protected_inodes_merge(
     *,
     vanilla_raw: Path | None = None,
     face_baseline_records: dict[str, FaceBaselineRecord] | None = None,
+    icon_baseline_records: dict[str, FaceBaselineRecord] | None = None,
 ) -> set[tuple[int, int]]:
     roots = list(
         msb.protected_roots(
@@ -3843,12 +4471,13 @@ def _collect_protected_inodes_merge(
             cand = base_dir / sub
             if cand.is_dir():
                 roots.append(cand)
-    if face_baseline_records:
-        for rec in face_baseline_records.values():
-            if rec.exists and rec.resolved_path is not None:
-                fdir = rec.resolved_path.parent
-                if fdir.is_dir():
-                    roots.append(fdir)
+    for rec_map in (face_baseline_records, icon_baseline_records):
+        if rec_map:
+            for rec in rec_map.values():
+                if rec.exists and rec.resolved_path is not None:
+                    fdir = rec.resolved_path.parent
+                    if fdir.is_dir():
+                        roots.append(fdir)
     return msb.collect_file_inodes(roots)
 
 
@@ -3891,18 +4520,22 @@ def validate_merge_export_target(
                 bdir = base_dir / sub
                 if bdir.is_dir() and _paths_overlap(cand, bdir):
                     raise MergePathError(f"导出目录不能与原版基线子目录重叠：{cand} <-> {bdir}")
-        for rec in plan.face_baseline_records.values():
-            if rec.exists and rec.resolved_path is not None:
-                face_dir = rec.resolved_path.parent
-                if _paths_overlap(cand, face_dir):
-                    raise MergePathError(
-                        f"导出目录不能与已解析的原版头像资源目录重叠：{cand} <-> {face_dir}"
-                    )
-                if face_dir.name.lower() == "textures" and face_dir.parent.name.lower() == "layout":
-                    if _paths_overlap(cand, face_dir.parent):
+        for domain_lbl, rec_map in (
+            ("头像", plan.face_baseline_records),
+            ("图标", plan.icon_baseline_records),
+        ):
+            for rec in rec_map.values():
+                if rec.exists and rec.resolved_path is not None:
+                    res_dir = rec.resolved_path.parent
+                    if _paths_overlap(cand, res_dir):
                         raise MergePathError(
-                            f"导出目录不能与已解析的原版头像资源目录重叠：{cand} <-> {face_dir.parent}"
+                            f"导出目录不能与已解析的原版{domain_lbl}资源目录重叠：{cand} <-> {res_dir}"
                         )
+                    if res_dir.name.lower() == "textures" and res_dir.parent.name.lower() == "layout":
+                        if _paths_overlap(cand, res_dir.parent):
+                            raise MergePathError(
+                                f"导出目录不能与已解析的原版{domain_lbl}资源目录重叠：{cand} <-> {res_dir.parent}"
+                            )
 
     # Reject overlap with Mod A and Mod B (including raw path, resolved root, and parent of romfs/)
     forbidden_sources: list[tuple[str, Path]] = []
@@ -4545,6 +5178,7 @@ def validate_merged_outputs_standalone(
     final_bins: dict[str, tuple[bytes, gb.BinFile]],
     *,
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] | None = None,
+    staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]] | None = None,
     warning_details_out: list[str] | None = None,
     vanilla_bins: dict[str, gb.BinFile] | None = None,
     choices: dict[str, str] | None = None,
@@ -5105,6 +5739,107 @@ def validate_merged_outputs_standalone(
                 vrefs = mmt.collect_terrain_tid_references(mmt._parsed_to_expected(vdoc))
                 _record_deleted_tid_refs(rel_path, vrefs)
 
+    # 4. Icon pack post-choice validation: Job `_Clr` layer integrity & final effective BIN reference integrity
+    icon_targets: set[str] = set()
+    if staged_icons:
+        icon_targets.update(staged_icons.keys())
+    if plan.icon_baseline_records:
+        icon_targets.update(plan.icon_baseline_records.keys())
+
+    if plan.icon_job_pairs and any(mmi.icon_pack_kind(r) == "job" for r in icon_targets):
+        j_issues = mmi.evaluate_job_layer_integrity(plan.icon_job_pairs, choices or {})
+        for ji in j_issues:
+            if ji.severity == "blocker":
+                errors.append(ji.message)
+            else:
+                warnings.append(ji.message)
+                if warning_details_out is not None:
+                    warning_details_out.append(ji.message)
+
+    def _icon_conflict_hint(key_lbl: str) -> str:
+        if not key_lbl:
+            return ""
+        hits: list[str] = []
+        for cid, citem in plan.conflicts.items():
+            if citem.table != "图标":
+                continue
+            rk = citem.row_key or ""
+            if rk == key_lbl or key_lbl in rk or rk.endswith(key_lbl):
+                ch = (choices or {}).get(cid)
+                hits.append(f"当前「{rk}」选了 {ch}" if ch else f"冲突「{rk}」待选")
+                if len(hits) >= 2:
+                    break
+        return "，".join(hits)
+
+    for irel in sorted(icon_targets):
+        pkind = mmi.icon_pack_kind(irel)
+        if not pkind:
+            continue
+        van_tex_names: frozenset[str] | None = None
+        fin_tex_names: frozenset[str] | None = None
+        if staged_icons and irel in staged_icons:
+            i_res, vp = staged_icons[irel]
+            fin_tex_names = frozenset(i_res.expected_arc.textures.keys())
+            if vp is not None:
+                try:
+                    van_arc = mmi.parse_icon_arc_strict(
+                        vp.read_bytes(), rel_path=irel, side_label="原版图标校验"
+                    )
+                    van_tex_names = frozenset(van_arc.bntx.texture_by_name.keys())
+                except Exception as exc:
+                    errors.append(f"{irel} 原版基线图标包读取失败，无法完成引用核验：{exc}")
+                    continue
+        else:
+            rec = plan.icon_baseline_records.get(irel)
+            if rec is None:
+                continue
+            if rec.tier == "error":
+                errors.append(rec.error or f"{irel} 图标基线来源异常")
+                continue
+            if not rec.exists or rec.resolved_path is None:
+                continue
+            try:
+                van_arc = mmi.parse_icon_arc_strict(
+                    rec.resolved_path.read_bytes(), rel_path=irel, side_label="原版图标校验"
+                )
+                van_tex_names = frozenset(van_arc.bntx.texture_by_name.keys())
+                fin_tex_names = van_tex_names
+            except Exception as exc:
+                errors.append(f"{irel} 原版基线图标包读取失败，无法完成引用核验：{exc}")
+                continue
+
+        if fin_tex_names is None:
+            continue
+
+        bin_pairs: list[tuple[str, str, bool, gb.BinFile | None, gb.BinFile | None]] = []
+        for comp_rel, tbl_name, is_dlc in mmi.icon_companion_bins_for_rel(irel):
+            gd_name = Path(comp_rel).name
+            _vp_chk, dep_err = _resolve_icon_companion_vanilla_strict(
+                plan.vanilla_root, plan.vanilla_gamedata, comp_rel
+            )
+            if dep_err is not None:
+                errors.append(dep_err)
+                continue
+            van_bf = _resolve_vanilla_strict(gd_name, context=f"核验 {irel} 依赖表 {comp_rel}")
+            fin_key = _find_rel_by_lower(parsed_map, comp_rel.lower())
+            fin_bf = parsed_map.get(fin_key) if fin_key is not None else van_bf
+            if van_bf is not None or fin_bf is not None:
+                bin_pairs.append((comp_rel, tbl_name, is_dlc, van_bf, fin_bf))
+
+        if bin_pairs:
+            i_errs, i_warns, i_wdets = mmi.validate_icon_bin_references(
+                pkind,
+                irel,
+                van_tex_names,
+                fin_tex_names,
+                bin_pairs,
+                conflict_hint_fn=_icon_conflict_hint,
+            )
+            errors.extend(i_errs)
+            warnings.extend(i_warns)
+            if warning_details_out is not None:
+                warning_details_out.extend(i_wdets)
+
     if errors:
         # Select representative errors across distinct referencing files/tables first so one noisy table cannot mask others
         selected: list[str] = []
@@ -5458,6 +6193,7 @@ def export_merge(
         eff_romfs,
         vanilla_raw=plan.vanilla_raw,
         face_baseline_records=plan.face_baseline_records,
+        icon_baseline_records=plan.icon_baseline_records,
     )
     van_index = _VanillaPathIndex(plan.vanilla_root, plan.vanilla_gamedata)
 
@@ -5465,7 +6201,7 @@ def export_merge(
     expected_bin_cids = {
         cid
         for cid, citem in plan.conflicts.items()
-        if citem.table not in ("MSBT", "地形", "头像")
+        if citem.table not in ("MSBT", "地形", "头像", "图标")
     }
 
     def _make_resolver(rel_path: str) -> Callable[[dict[str, Any]], str | None]:
@@ -5529,6 +6265,7 @@ def export_merge(
     staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]] = {}
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] = {}
     staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]] = {}
+    staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]] = {}
     reverted_paths: list[str] = []
     actual_person_slot_remaps: dict[str, dict[str, int]] = {}
 
@@ -5704,6 +6441,38 @@ def export_merge(
                 staged_bytes[rel_posix] = f_res.zst_bytes
             continue
 
+        if fp.category == "icon":
+            base_rec = plan.icon_baseline_records.get(rel_posix)
+            if base_rec is None:
+                raise MergeStaleInputError(f"缺少图标包 {rel_posix} 的分析基线记录，请重新点击「分析」后再导出")
+            if base_rec.tier == "error":
+                raise MergeBlockedError(base_rec.error or f"图标包 {rel_posix} 基线来源异常")
+            vp = base_rec.resolved_path if base_rec.exists else None
+            van_bytes = vp.read_bytes() if vp is not None else None
+            a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else None
+            b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else None
+            try:
+                i_res = mmi.build_merged_icon_arc(
+                    rel_posix,
+                    van_bytes,
+                    a_bytes,
+                    b_bytes,
+                    choices,
+                )
+            except mmi.IconUnresolvedConflictError as exc:
+                raise MergeConflictUnresolvedError(str(exc)) from exc
+            except mmi.IconBlockError as exc:
+                raise MergeBlockedError(str(exc)) from exc
+            except Exception as exc:
+                raise MergeValidationError(f"构建合并图标包失败 ({rel_posix})：{exc}") from exc
+            staged_icons[rel_posix] = (i_res, vp)
+            if i_res.omitted:
+                reverted_paths.append(rel_posix)
+            else:
+                assert i_res.zst_bytes is not None
+                staged_bytes[rel_posix] = i_res.zst_bytes
+            continue
+
         if fp.category == "resource":
             if fp.strategy in ("copy_a", "copy_same"):
                 blob = a_disk_p.read_bytes()
@@ -5832,6 +6601,7 @@ def export_merge(
         plan,
         staged_bins,
         staged_terrains=staged_terrains,
+        staged_icons=staged_icons,
         warning_details_out=val_warning_details,
         vanilla_bins=staged_vanilla_bins,
         choices=choices,
@@ -5916,6 +6686,13 @@ def export_merge(
             except Exception as exc:
                 raise MergeValidationError(str(exc)) from exc
 
+        for rel_posix, (i_res, vp) in sorted(staged_icons.items()):
+            staged_p = stage_romfs / rel_posix
+            try:
+                mmi.verify_icon_arc_readback(rel_posix, staged_p, i_res, van_path=vp)
+            except Exception as exc:
+                raise MergeValidationError(str(exc)) from exc
+
         # Independent structural-choice readback verification directly against analysis-time frozen 3-way snapshots (P2-02)
         def _load_van_bin_for_readback(rel_p: str) -> gb.BinFile | None:
             vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel_p, van_index=van_index)
@@ -5935,7 +6712,7 @@ def export_merge(
             raise MergeValidationError(str(exc)) from exc
 
         for cid, citem in plan.conflicts.items():
-            if citem.table in ("MSBT", "地形", "头像") or citem.struct_meta is not None:
+            if citem.table in ("MSBT", "地形", "头像", "图标") or citem.struct_meta is not None:
                 continue
             ch = choices[cid]
             expected_val = (
@@ -5993,6 +6770,8 @@ def export_merge(
             fmt_parts.append("地形")
         if staged_faces:
             fmt_parts.append("头像")
+        if staged_icons:
+            fmt_parts.append("图标")
         fmt_label = "/".join(fmt_parts) + "格式"
 
         eff_items_export, _eff_f_export, _eff_r_export = build_effective_items_for_choices(plan, choices)

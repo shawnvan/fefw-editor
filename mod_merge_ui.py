@@ -13,6 +13,7 @@ from typing import Any, Callable
 import mod_merge as mm
 import mod_merge_bin_structure as mmbs
 import mod_merge_face as mmf
+import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
 import mod_merge_plan as mmp
 import mod_merge_terrain as mmt
@@ -393,11 +394,16 @@ class ModMergeFrame(ttk.Frame):
         self.item_tree.bind("<<TreeviewSelect>>", self._on_item_select)
         self.item_tree.bind("<Double-1>", lambda _e: self._open_full_value_dialog())
 
-        # Face portrait three-way visual comparison panel (shown only when a face texture item is selected)
+        # Face / Icon portrait three-way visual comparison panel
         self._face_preview_frame = ttk.Frame(right, style="Section.TFrame", padding=(8, 6))
         fp_hdr = ttk.Frame(self._face_preview_frame, style="Card.TFrame")
         fp_hdr.pack(fill="x", pady=(0, 4))
-        ttk.Label(fp_hdr, text="头像贴图三图对比（点击缩略图可放大）", style="SectionTitle.TLabel").pack(side="left")
+        self._face_preview_title_lbl = ttk.Label(
+            fp_hdr,
+            text="头像贴图三图对比（点击缩略图可放大）",
+            style="SectionTitle.TLabel",
+        )
+        self._face_preview_title_lbl.pack(side="left")
         self._face_zoom_all_btn = ttk.Button(
             fp_hdr,
             text="放大对比查看…",
@@ -405,6 +411,14 @@ class ModMergeFrame(ttk.Frame):
             command=lambda: self.open_face_zoom_dialog(None),
         )
         self._face_zoom_all_btn.pack(side="right")
+        self._preview_checker_var = tk.BooleanVar(value=True)
+        self._preview_checker_chk = ttk.Checkbutton(
+            fp_hdr,
+            text="透明棋盘格",
+            variable=self._preview_checker_var,
+            command=self._on_toggle_preview_checker,
+        )
+        self._preview_checker_chk.pack(side="right", padx=(0, 8))
 
         self._face_result_lbl = ttk.Label(
             self._face_preview_frame,
@@ -414,6 +428,26 @@ class ModMergeFrame(ttk.Frame):
             justify="left",
         )
         self._face_result_lbl.pack(fill="x", anchor="w", pady=(0, 4))
+
+        self._job_comp_frame = ttk.Frame(self._face_preview_frame, style="Card.TFrame", padding=(4, 2))
+        self._job_comp_img_lbl = tk.Label(
+            self._job_comp_frame,
+            text="",
+            width=12,
+            height=4,
+            relief="solid",
+            borderwidth=1,
+        )
+        self._job_comp_img_lbl.pack(side="left", padx=(0, 8))
+        self._job_comp_info_lbl = ttk.Label(
+            self._job_comp_frame,
+            text="",
+            style="Muted.TLabel",
+            wraplength=760,
+            justify="left",
+        )
+        self._job_comp_info_lbl.pack(side="left", fill="x", expand=True)
+        self._job_comp_photo: tk.PhotoImage | None = None
 
         fp_cards = ttk.Frame(self._face_preview_frame, style="Card.TFrame")
         fp_cards.pack(fill="x")
@@ -500,6 +534,7 @@ class ModMergeFrame(ttk.Frame):
         img_fg = self.palette.get("muted", self.palette.get("fg", "#cccccc"))
         for slot in self._face_slots.values():
             slot["image"].configure(bg=img_bg, fg=img_fg)
+        self._job_comp_img_lbl.configure(bg=img_bg, fg=img_fg)
 
     def _cancel_face_preview_poll(self) -> None:
         if self._face_preview_poll_after_id is not None:
@@ -533,6 +568,9 @@ class ModMergeFrame(ttk.Frame):
         for k in ("base", "a", "b"):
             self._face_preview_results[k] = None
             self._face_preview_photos[k] = None
+        for jk in ("job_base", "job_clr"):
+            self._face_preview_results.pop(jk, None)
+        self._hide_job_composite_strip()
         if clear_cache:
             self._face_preview_cache.clear()
         if close_zooms:
@@ -569,14 +607,19 @@ class ModMergeFrame(ttk.Frame):
             gen, req_seq, iid, rel_path, sarc_entry, tex_name, side_jobs = job
             out: dict[str, tuple[tuple[Any, ...] | None, mmf.DecodedFacePreview | None]] = {}
             aborted = False
-            for side, (ckey, arc_p, slbl, exp_sha) in side_jobs.items():
+            for side, job_spec in side_jobs.items():
                 if self._face_preview_stop or gen != self._analysis_gen or req_seq != self._face_preview_req_seq:
                     aborted = True
                     break
+                if len(job_spec) == 5:
+                    ckey, arc_p, slbl, exp_sha, j_tex_name = job_spec
+                else:
+                    ckey, arc_p, slbl, exp_sha = job_spec
+                    j_tex_name = tex_name
                 res = mmf.decode_face_texture_from_disk(
                     arc_p,
                     sarc_entry,
-                    tex_name,
+                    j_tex_name,
                     rel_path=rel_path,
                     side_label=slbl,
                     expected_file_sha256=exp_sha or None,
@@ -1282,6 +1325,8 @@ class ModMergeFrame(ttk.Frame):
                 return mmt.TERRAIN_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
             if item.table == "头像" and item.base_absent:
                 return mmf.FACE_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
+            if item.table == "图标" and item.base_absent:
+                return mmi.ICON_DROP_ADDED_DISPLAY, "已恢复原版", "resolved"
             return mm.format_value_short(item.base_val), "已恢复原版", "resolved"
         if self._reuse_report is not None and cid is not None:
             rep_entry = self._reuse_report.get_entry(cid)
@@ -1417,6 +1462,10 @@ class ModMergeFrame(ttk.Frame):
             )
             fp_auto = sum(1 for it in fp_items if it.kind == "auto")
             parts: list[str] = []
+            if fp.category == "icon":
+                parts.append(mmi.icon_pack_label(rel))
+            elif fp.category == "face":
+                parts.append("头像")
             if fp.blocker_count:
                 parts.append(f"阻断 {fp.blocker_count}")
             if fp.conflict_count:
@@ -1479,6 +1528,14 @@ class ModMergeFrame(ttk.Frame):
                     for df in item.struct_meta.get("diff_fields") or ():
                         extra_terms.append(str(df.get("field") or ""))
                         extra_terms.append(str(df.get("field_display") or ""))
+                if isinstance(item.icon_meta, dict):
+                    extra_terms.extend(
+                        mmi.icon_search_terms(
+                            item.rel_path,
+                            str(item.icon_meta.get("texture_name") or item.row_key),
+                            list(item.icon_meta.get("refs") or ()),
+                        )
+                    )
                 hay = " ".join([
                     item.rel_path,
                     item.table,
@@ -1566,6 +1623,8 @@ class ModMergeFrame(ttk.Frame):
                     res_full = mmt.TERRAIN_DROP_ADDED_DISPLAY
                 elif item.table == "头像" and item.base_absent:
                     res_full = mmf.FACE_DROP_ADDED_DISPLAY
+                elif item.table == "图标" and item.base_absent:
+                    res_full = mmi.ICON_DROP_ADDED_DISPLAY
                 else:
                     res_full = mm.format_value_full(item.base_val)
             else:
@@ -1580,6 +1639,7 @@ class ModMergeFrame(ttk.Frame):
             f"定位：表={item.table or '—'}  |  分组={item.group or '—'}  |  对象={item.row_display or item.row_key or '—'}  |  字段={item.field_display or item.field or '—'}",
         ]
         fmeta = item.face_meta if item.table == "头像" else None
+        imeta = item.icon_meta if item.table == "图标" else None
         if fmeta and (fmeta.get("base_summary") or fmeta.get("a_summary") or fmeta.get("b_summary")):
             b_src_lbl = str(fmeta.get("baseline_source_label") or "无原版头像包")
             lines.append(f"基线来源：{b_src_lbl}  |  内部条目：{fmeta.get('sarc_entry') or mmf.TARGET_BNTX_ENTRY}")
@@ -1596,6 +1656,35 @@ class ModMergeFrame(ttk.Frame):
             lines.append(f"结果：{res_full}")
             if mmf.FACE_DELETED_DISPLAY in res_full or item.status in ("face_del_a", "face_del_b", "face_del_same"):
                 lines.append("删除提示：删除仅从此指定头像包移除该贴图，不承诺游戏中的显示或回退结果。")
+        elif imeta and (imeta.get("base_summary") or imeta.get("a_summary") or imeta.get("b_summary")):
+            b_src_lbl = str(imeta.get("baseline_source_label") or "无原版图标包")
+            pack_lbl = str(imeta.get("pack_label") or "图标")
+            lines.append(
+                f"分类：{pack_lbl}  |  基线来源：{b_src_lbl}  |  内部条目：{imeta.get('sarc_entry') or mmi.TARGET_BNTX_ENTRY}"
+            )
+            role = str(imeta.get("layer_role") or "")
+            partner_name = str(imeta.get("partner_name") or "")
+            if role:
+                lines.append(f"兵种分层：{mmi.job_layer_role_label(role)}  |  对应层：{partner_name or '无'}")
+            diff_attrs = imeta.get("diff_attrs") or ()
+            if diff_attrs:
+                lines.append(f"差异属性：{'、'.join(diff_attrs)}")
+            for lbl, key in (("原版", "base_summary"), ("Mod A", "a_summary"), ("Mod B", "b_summary")):
+                sm = imeta.get(key)
+                if isinstance(sm, mmf.FaceTextureSummary):
+                    lines.append(f"【{lbl}】{sm.full_display()}")
+                else:
+                    raw_v = item.base_val if key == "base_summary" else (item.a_val if key == "a_summary" else item.b_val)
+                    lines.append(f"【{lbl}】{mm.format_value_full(raw_v)}")
+            lines.append(f"结果：{res_full}")
+            if mmi.ICON_DELETED_DISPLAY in res_full or item.status in ("icon_del_a", "icon_del_b", "icon_del_same"):
+                lines.append("删除提示：删除仅从此指定图标包移除该贴图，不承诺游戏中的显示或回退结果。")
+            lines.extend(
+                mmi.format_icon_refs_detail(
+                    list(imeta.get("refs") or ()),
+                    max_items=(None if include_full_snapshot else 80),
+                )
+            )
         else:
             lines.extend([
                 f"原版：{mm.format_value_full(item.base_val)}",
@@ -1612,6 +1701,7 @@ class ModMergeFrame(ttk.Frame):
 
     # ------------------------------------------------------------------ Face portrait visual preview & zoom
     def _hide_face_preview_panel(self) -> None:
+        self._hide_job_composite_strip()
         if self._face_preview_frame.winfo_manager():
             self._face_preview_frame.pack_forget()
 
@@ -1619,7 +1709,15 @@ class ModMergeFrame(ttk.Frame):
         if not self._face_preview_frame.winfo_manager():
             self._face_preview_frame.pack(fill="x", pady=(6, 0), before=self._det_hdr_frame)
 
-    def _pil_to_tk_photo_main(self, pil_img: Any, max_w: int, max_h: int) -> tk.PhotoImage:
+    def _pil_to_tk_photo_main(
+        self,
+        pil_img: Any,
+        max_w: int,
+        max_h: int,
+        *,
+        upscale_icon: bool = False,
+        checkerboard: bool = False,
+    ) -> tk.PhotoImage:
         from PIL import Image as _PILImage
 
         img = pil_img
@@ -1627,14 +1725,45 @@ class ModMergeFrame(ttk.Frame):
             img = img.convert("RGBA")
         w, h = img.size
         if max_w > 0 and max_h > 0:
-            scale = min(max_w / max(1, w), max_h / max(1, h), 1.0)
-            nw = max(1, int(round(w * scale)))
-            nh = max(1, int(round(h * scale)))
-            if (nw, nh) != (w, h):
-                img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+            if upscale_icon and w <= 64 and h <= 64:
+                scale = max(1, min(max_w // max(1, w), max_h // max(1, h)))
+                nw = max(1, w * scale)
+                nh = max(1, h * scale)
+                if (nw, nh) != (w, h):
+                    img = img.resize((nw, nh), _PILImage.Resampling.NEAREST)
+            else:
+                scale = min(max_w / max(1, w), max_h / max(1, h), 1.0)
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h * scale)))
+                if (nw, nh) != (w, h):
+                    img = img.resize((nw, nh), _PILImage.Resampling.LANCZOS)
+        if checkerboard:
+            cw, ch = img.size
+            bg = _PILImage.new("RGBA", (cw, ch), (225, 225, 225, 255))
+            cell = 8
+            dark = (182, 182, 182, 255)
+            for yy in range(0, ch, cell):
+                for xx in range(0, cw, cell):
+                    if ((xx // cell) + (yy // cell)) % 2 == 1:
+                        bg.paste(dark, (xx, yy, min(cw, xx + cell), min(ch, yy + cell)))
+            img = _PILImage.alpha_composite(bg, img)
         buf = io.BytesIO()
         img.save(buf, format="PNG", compress_level=1)
         return tk.PhotoImage(data=buf.getvalue())
+
+    def _on_toggle_preview_checker(self) -> None:
+        iid = self._face_preview_item_iid
+        item = self._item_by_iid.get(iid) if iid is not None else None
+        if item is not None and self._plan is not None:
+            self._update_face_preview_for_item(iid, item)
+
+    @staticmethod
+    def _preview_meta_for_item(item: mm.MergeItem) -> tuple[dict[str, Any] | None, str, bool]:
+        if item.table == "头像" and isinstance(item.face_meta, dict):
+            return item.face_meta, "头像", False
+        if item.table == "图标" and isinstance(item.icon_meta, dict):
+            return item.icon_meta, str(item.icon_meta.get("pack_label") or "图标"), True
+        return None, "", False
 
     def _put_face_cache(self, key: tuple[Any, ...], val: mmf.DecodedFacePreview) -> None:
         self._face_preview_cache[key] = val
@@ -1649,7 +1778,8 @@ class ModMergeFrame(ttk.Frame):
     ) -> tuple[str, mmf.FaceTextureSummary | None, Path | None, str]:
         """Return `(source_badge, summary, arc_disk_path_to_decode, file_sha256)` for one side."""
         plan = self._plan
-        fmeta = item.face_meta or {}
+        pmeta, _plbl, _is_icon = self._preview_meta_for_item(item)
+        fmeta = pmeta or {}
         if side == "base":
             sm = fmeta.get("base_summary")
             tier = str(fmeta.get("baseline_tier") or "none")
@@ -1678,6 +1808,111 @@ class ModMergeFrame(ttk.Frame):
             return f"来源：{mlbl}（未提供包）", sm, None, ""
         return f"来源：{mlbl}（{dig.source_rel}）", sm, (mroot / dig.source_rel), dig.sha256
 
+    def _resolve_job_layer_disk_source(
+        self,
+        item: mm.MergeItem,
+        src_tag: str,
+    ) -> tuple[Path | None, str]:
+        """Return `(arc_disk_path, sha256)` for one decided job layer source (`van`/`a`/`b`/`same`)."""
+        plan = self._plan
+        if plan is None:
+            return None, ""
+        pmeta = item.icon_meta or {}
+        if src_tag == "van":
+            bp = pmeta.get("baseline_path")
+            bsha = str(pmeta.get("baseline_sha256") or "")
+            return (Path(bp) if bp is not None else None), bsha
+        is_a = src_tag in ("a", "same")
+        fmap = plan.mod_a_files if is_a else plan.mod_b_files
+        mroot = plan.mod_a_root if is_a else plan.mod_b_root
+        dig = fmap.get(item.rel_path)
+        if dig is None:
+            # Whole-pack absent side inherits vanilla
+            bp = pmeta.get("baseline_path")
+            bsha = str(pmeta.get("baseline_sha256") or "")
+            return (Path(bp) if bp is not None else None), bsha
+        return mroot / dig.source_rel, dig.sha256
+
+    def _hide_job_composite_strip(self) -> None:
+        self._job_comp_photo = None
+        if self._job_comp_frame.winfo_manager():
+            self._job_comp_frame.pack_forget()
+
+    def _update_job_composite_strip(self, item: mm.MergeItem, *, loading: bool = False) -> None:
+        plan = self._plan
+        imeta = item.icon_meta if item.table == "图标" else None
+        if (
+            plan is None
+            or not isinstance(imeta, dict)
+            or imeta.get("pack_kind") != "job"
+            or not imeta.get("texture_name")
+        ):
+            self._hide_job_composite_strip()
+            return
+        tname = str(imeta["texture_name"])
+        base_name = mmi.job_pair_base_name(tname)
+        snap = plan.icon_job_pairs.get(base_name)
+        if snap is None:
+            self._hide_job_composite_strip()
+            return
+        if not self._job_comp_frame.winfo_manager():
+            self._job_comp_frame.pack(fill="x", pady=(0, 4))
+
+        b_eff, b_src, b_unres = mmi._pick_summary_for_decision(
+            snap.base_decision_kind, snap.base_conflict_id,
+            snap.base_vanilla, snap.base_a, snap.base_b, self._choices,
+        )
+        c_eff, c_src, c_unres = mmi._pick_summary_for_decision(
+            snap.clr_decision_kind, snap.clr_conflict_id,
+            snap.clr_vanilla, snap.clr_a, snap.clr_b, self._choices,
+        )
+        src_lbl = {"van": "原版", "a": "Mod A", "b": "Mod B", "same": "两侧一致", "del": "已删除", "unresolved": "待选"}
+        info = f"当前决策合成预览（tint=(82,160,255)）｜ 主图 {base_name}：{src_lbl.get(b_src, b_src)}  |  着色层 {snap.clr_name}：{src_lbl.get(c_src, c_src)}"
+        if b_unres or c_unres:
+            self._job_comp_photo = None
+            self._job_comp_img_lbl.configure(image="", text=mmi.ICON_PENDING_LAYER_DISPLAY, width=14, height=4)
+            self._job_comp_info_lbl.configure(text=info + "  （未解决关联层，暂不合成）")
+            return
+        if b_eff is None or not b_eff.has_texture:
+            self._job_comp_photo = None
+            lbl_txt = mmi.ICON_MISSING_LAYER_DISPLAY if (c_eff is not None and c_eff.has_texture) else mmi.ICON_DELETED_DISPLAY
+            self._job_comp_img_lbl.configure(image="", text=lbl_txt, width=14, height=4)
+            self._job_comp_info_lbl.configure(text=info)
+            return
+        if loading:
+            self._job_comp_photo = None
+            self._job_comp_img_lbl.configure(image="", text="正在合成…", width=14, height=4)
+            self._job_comp_info_lbl.configure(text=info)
+            return
+        b_dec = self._face_preview_results.get("job_base")
+        c_dec = self._face_preview_results.get("job_clr")
+        if b_dec is None or not b_dec.ok or b_dec.pil_image is None:
+            self._job_comp_photo = None
+            self._job_comp_img_lbl.configure(image="", text=mmi.ICON_UNDECODABLE_DISPLAY, width=14, height=4)
+            self._job_comp_info_lbl.configure(text=info + (f"  （{b_dec.error_reason}）" if b_dec else ""))
+            return
+        clr_pil = (c_dec.pil_image if (c_eff and c_eff.has_texture and c_dec and c_dec.ok) else None)
+        if c_eff and c_eff.has_texture and clr_pil is None:
+            self._job_comp_photo = None
+            self._job_comp_img_lbl.configure(image="", text=mmi.ICON_UNDECODABLE_DISPLAY, width=14, height=4)
+            self._job_comp_info_lbl.configure(text=info + "  （着色层解码失败，无法合成）")
+            return
+        try:
+            comp_img = mmi.composite_job_icon_preview(b_dec.pil_image, clr_pil, tint_rgb=(82, 160, 255))
+            photo = self._pil_to_tk_photo_main(
+                comp_img, 96, 96, upscale_icon=True, checkerboard=self._preview_checker_var.get()
+            )
+            self._job_comp_photo = photo
+            self._job_comp_img_lbl.configure(image=photo, text="", width=100, height=100)
+            note = "（无着色层，仅显示主图）" if clr_pil is None else ""
+            if {b_src, c_src} == {"a", "b"}:
+                note = "（跨来源混合）"
+            self._job_comp_info_lbl.configure(text=f"{info} {note}".strip())
+        except Exception as exc:
+            self._job_comp_photo = None
+            self._job_comp_img_lbl.configure(image="", text=f"{mmi.ICON_UNDECODABLE_DISPLAY}\n{exc}", width=14, height=4)
+            self._job_comp_info_lbl.configure(text=info)
+
     def _render_face_slot(
         self,
         side: str,
@@ -1686,6 +1921,7 @@ class ModMergeFrame(ttk.Frame):
         decoded: mmf.DecodedFacePreview | None,
         *,
         loading: bool = False,
+        is_icon: bool = False,
     ) -> None:
         slot = self._face_slots[side]
         slot["source"].configure(text=badge)
@@ -1733,7 +1969,13 @@ class ModMergeFrame(ttk.Frame):
 
         if decoded.ok and decoded.pil_image is not None:
             try:
-                photo = self._pil_to_tk_photo_main(decoded.pil_image, 112, 112)
+                photo = self._pil_to_tk_photo_main(
+                    decoded.pil_image,
+                    112,
+                    112,
+                    upscale_icon=is_icon,
+                    checkerboard=self._preview_checker_var.get() if is_icon else False,
+                )
                 self._face_preview_photos[side] = photo
                 img_lbl.configure(image=photo, text="", width=116, height=116)
                 zoom_btn.configure(state="normal")
@@ -1765,7 +2007,8 @@ class ModMergeFrame(ttk.Frame):
 
     def _update_face_result_banner(self, item: mm.MergeItem) -> None:
         res_txt, status_txt, _tag = self._effective_item_result_and_status(item)
-        fmeta = item.face_meta or {}
+        pmeta, plbl, is_icon = self._preview_meta_for_item(item)
+        fmeta = pmeta or {}
         diffs = fmeta.get("diff_attrs") or ()
         diff_note = f"  |  差异属性：{'、'.join(diffs)}" if diffs else ""
         extra_note = ""
@@ -1776,33 +2019,36 @@ class ModMergeFrame(ttk.Frame):
             elif ch == mm.CHOICE_B:
                 adopt = "当前结果：采用 Mod B"
             elif ch == mm.CHOICE_BASE:
-                adopt = (
-                    f"当前结果：恢复原版（{mmf.FACE_DROP_ADDED_DISPLAY}）"
-                    if item.base_absent
-                    else "当前结果：恢复原版"
-                )
+                drop_lbl = mmi.ICON_DROP_ADDED_DISPLAY if is_icon else mmf.FACE_DROP_ADDED_DISPLAY
+                adopt = f"当前结果：恢复原版（{drop_lbl}）" if item.base_absent else "当前结果：恢复原版"
             else:
                 adopt = "当前结果：待选择（请在上方选择 采用 A / 采用 B / 恢复原版）"
         else:
             adopt = f"当前结果：{status_txt}（{res_txt}）"
-        if mmf.FACE_DELETED_DISPLAY in res_txt or item.status in ("face_del_a", "face_del_b", "face_del_same"):
+        if (
+            mmf.FACE_DELETED_DISPLAY in res_txt
+            or item.status in ("face_del_a", "face_del_b", "face_del_same", "icon_del_a", "icon_del_b", "icon_del_same")
+        ):
             extra_note = "  |  提示：删除仅从本包移除，不承诺游戏内回退效果"
+        if is_icon and fmeta.get("refs_summary"):
+            extra_note += f"  |  {fmeta['refs_summary']}"
         self._face_result_lbl.configure(text=f"{adopt}{diff_note}{extra_note}")
 
     def _update_face_preview_for_item(self, iid: str, item: mm.MergeItem) -> None:
-        fmeta = item.face_meta
+        pmeta, plbl, is_icon = self._preview_meta_for_item(item)
         if (
             self._plan is None
-            or item.table != "头像"
-            or not fmeta
-            or fmeta.get("sarc_entry") != mmf.TARGET_BNTX_ENTRY
-            or not fmeta.get("texture_name")
-            or (fmeta.get("base_summary") is None and fmeta.get("a_summary") is None and fmeta.get("b_summary") is None)
+            or not pmeta
+            or pmeta.get("sarc_entry") != mmf.TARGET_BNTX_ENTRY
+            or not pmeta.get("texture_name")
+            or (pmeta.get("base_summary") is None and pmeta.get("a_summary") is None and pmeta.get("b_summary") is None)
         ):
             self._clear_face_preview_state(clear_cache=False, close_zooms=False)
+            self._hide_job_composite_strip()
             self._hide_face_preview_panel()
             return
 
+        self._face_preview_title_lbl.configure(text=f"{plbl}贴图三图对比（点击缩略图可放大）")
         self._show_face_preview_panel()
         self._update_face_result_banner(item)
 
@@ -1812,33 +2058,63 @@ class ModMergeFrame(ttk.Frame):
         self._face_preview_item_iid = iid
         self._cancel_face_preview_poll()
 
-        sarc_entry = str(fmeta.get("sarc_entry") or mmf.TARGET_BNTX_ENTRY)
-        tex_name = str(fmeta.get("texture_name") or "")
+        sarc_entry = str(pmeta.get("sarc_entry") or mmf.TARGET_BNTX_ENTRY)
+        tex_name = str(pmeta.get("texture_name") or "")
         rel_path = item.rel_path
 
-        jobs: dict[str, tuple[tuple[Any, ...], Path, str, str]] = {}
+        jobs: dict[str, tuple[Any, ...]] = {}
         side_specs: dict[str, tuple[str, mmf.FaceTextureSummary | None, Path | None, str]] = {}
         for side in ("base", "a", "b"):
             badge, sm, arc_p, fsha = self._resolve_face_side_spec(item, side)
             side_specs[side] = (badge, sm, arc_p, fsha)
             if sm is None or not sm.has_texture or arc_p is None:
                 self._face_preview_results[side] = None
-                self._render_face_slot(side, badge, sm, None, loading=False)
+                self._render_face_slot(side, badge, sm, None, loading=False, is_icon=is_icon)
                 continue
             cache_key = (gen, side, str(arc_p), fsha, sarc_entry, tex_name)
             cached = self._face_preview_cache.get(cache_key)
             if cached is not None:
                 self._face_preview_cache.move_to_end(cache_key)
                 self._face_preview_results[side] = cached
-                self._render_face_slot(side, badge, sm, cached, loading=False)
+                self._render_face_slot(side, badge, sm, cached, loading=False, is_icon=is_icon)
             else:
                 self._face_preview_results[side] = None
-                self._render_face_slot(side, badge, sm, None, loading=True)
-                jobs[side] = (cache_key, arc_p, f"{side}:{rel_path}", fsha)
+                self._render_face_slot(side, badge, sm, None, loading=True, is_icon=is_icon)
+                jobs[side] = (cache_key, arc_p, f"{side}:{rel_path}", fsha, tex_name)
+
+        # For Job icons, also queue decided base + _Clr layers for composite preview
+        comp_loading = False
+        if is_icon and pmeta.get("pack_kind") == "job" and self._plan is not None:
+            base_name = mmi.job_pair_base_name(tex_name)
+            snap = self._plan.icon_job_pairs.get(base_name)
+            if snap is not None:
+                for slot_k, l_name, dk, l_cid, sv, sa, sb in (
+                    ("job_base", base_name, snap.base_decision_kind, snap.base_conflict_id, snap.base_vanilla, snap.base_a, snap.base_b),
+                    ("job_clr", snap.clr_name, snap.clr_decision_kind, snap.clr_conflict_id, snap.clr_vanilla, snap.clr_a, snap.clr_b),
+                ):
+                    eff_sm, eff_src, is_unres = mmi._pick_summary_for_decision(dk, l_cid, sv, sa, sb, self._choices)
+                    if is_unres or eff_sm is None or not eff_sm.has_texture:
+                        self._face_preview_results.pop(slot_k, None)
+                        continue
+                    arc_p, fsha = self._resolve_job_layer_disk_source(item, eff_src)
+                    if arc_p is None:
+                        self._face_preview_results.pop(slot_k, None)
+                        continue
+                    ck = (gen, eff_src, str(arc_p), fsha, sarc_entry, l_name)
+                    cached = self._face_preview_cache.get(ck)
+                    if cached is not None:
+                        self._face_preview_cache.move_to_end(ck)
+                        self._face_preview_results[slot_k] = cached
+                    else:
+                        self._face_preview_results.pop(slot_k, None)
+                        jobs[slot_k] = (ck, arc_p, f"{eff_src}:{rel_path}", fsha, l_name)
+                        comp_loading = True
+        self._update_job_composite_strip(item, loading=comp_loading)
 
         has_any_ok = any(
             res is not None and res.ok and res.pil_image is not None
-            for res in self._face_preview_results.values()
+            for s_k, res in self._face_preview_results.items()
+            if s_k in ("base", "a", "b")
         )
         self._face_zoom_all_btn.configure(state="normal" if has_any_ok else "disabled")
 
@@ -1889,25 +2165,31 @@ class ModMergeFrame(ttk.Frame):
         item = self._item_by_iid.get(iid)
         if item is None or self._plan is None:
             return
+        _pmeta, _plbl, is_icon = self._preview_meta_for_item(item)
 
         for side, (ckey, res) in out.items():
             if ckey is not None and res is not None and not res.stale:
                 self._put_face_cache(ckey, res)
             self._face_preview_results[side] = res
-            badge, sm, _arc_p, _fsha = self._resolve_face_side_spec(item, side)
-            self._render_face_slot(side, badge, sm, res, loading=False)
+            if side in ("base", "a", "b"):
+                badge, sm, _arc_p, _fsha = self._resolve_face_side_spec(item, side)
+                self._render_face_slot(side, badge, sm, res, loading=False, is_icon=is_icon)
+        if is_icon:
+            self._update_job_composite_strip(item, loading=False)
 
         has_any_ok = any(
             res is not None and res.ok and res.pil_image is not None
-            for res in self._face_preview_results.values()
+            for s_k, res in self._face_preview_results.items()
+            if s_k in ("base", "a", "b")
         )
         self._face_zoom_all_btn.configure(state="normal" if has_any_ok else "disabled")
 
     def open_face_zoom_dialog(self, side: str | None = None) -> tk.Toplevel | None:
-        """Open a large-size portrait comparison/inspection window for one side or all available sides."""
+        """Open a large-size portrait/icon comparison/inspection window for one side or all available sides."""
         iid = self._face_preview_item_iid
         item = self._item_by_iid.get(iid) if iid is not None else None
-        if item is None or self._plan is None or item.table != "头像":
+        pmeta, plbl, is_icon = self._preview_meta_for_item(item) if item is not None else (None, "", False)
+        if item is None or self._plan is None or pmeta is None:
             return None
 
         sides = [side] if side in ("base", "a", "b") else ["base", "a", "b"]
@@ -1921,7 +2203,7 @@ class ModMergeFrame(ttk.Frame):
             return None
 
         win = tk.Toplevel(self)
-        win.title(f"头像放大预览 · {item.group} / {item.row_display or item.row_key}")
+        win.title(f"{plbl}放大预览 · {item.group} / {item.row_display or item.row_key}")
         win.transient(self.winfo_toplevel())
         self._face_zoom_windows.append(win)
 
@@ -1948,7 +2230,13 @@ class ModMergeFrame(ttk.Frame):
             col_f = ttk.Frame(body, style="Card.TFrame", padding=6)
             col_f.grid(row=0, column=col_i, sticky="n", padx=(0 if col_i == 0 else 8, 0))
             ttk.Label(col_f, text=f"{titles[s]} · {badge}", style="SectionTitle.TLabel").pack(anchor="w")
-            photo = self._pil_to_tk_photo_main(res.pil_image, max_dim, max_dim)
+            photo = self._pil_to_tk_photo_main(
+                res.pil_image,
+                max_dim,
+                max_dim,
+                upscale_icon=is_icon,
+                checkerboard=self._preview_checker_var.get() if is_icon else False,
+            )
             photos.append(photo)
             tk.Label(col_f, image=photo, relief="solid", borderwidth=1).pack(pady=6)
             if sm is not None:
