@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import mod_merge as mm
 import mod_merge_bin_structure as mmbs
+import mod_merge_dispos as mmd
 import mod_merge_face as mmf
 import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
@@ -1299,6 +1300,21 @@ class ModMergeFrame(ttk.Frame):
             return "阻断导出", item.status_label, "blocker"
         cid = item.conflict_id
         choice = self._choices.get(cid) if cid is not None else None
+        if isinstance(item.dispos_meta, dict):
+            res_s, st_s, tg_s = mmd.effective_dispos_result_and_status(
+                item.dispos_meta,
+                choice,
+                a_val=item.a_val,
+                b_val=item.b_val,
+                base_val=item.base_val,
+            )
+            if choice not in mm.VALID_CHOICES and self._reuse_report is not None and cid is not None:
+                rep_entry = self._reuse_report.get_entry(cid)
+                if rep_entry is not None and rep_entry.status == mmp.REUSE_CHANGED and rep_entry.historical_choice:
+                    return f"（待确认 · 曾选 {rep_entry.historical_choice}）", "内容变化/待确认", "conflict"
+                if rep_entry is not None and rep_entry.status == mmp.REUSE_ADDED:
+                    return "（新增 · 待选择）", "新增冲突", "conflict"
+            return res_s, st_s, tg_s
         if isinstance(item.struct_meta, dict):
             res_s, st_s, tg_s = mmbs.effective_struct_result_and_status(
                 item.struct_meta,
@@ -1522,6 +1538,8 @@ class ModMergeFrame(ttk.Frame):
             res_txt, status_txt, tag = self._effective_item_result_and_status(item)
             if kw:
                 extra_terms: list[str] = []
+                if isinstance(item.dispos_meta, dict):
+                    extra_terms.extend(mmd.dispos_search_terms(item.dispos_meta))
                 if isinstance(item.struct_meta, dict):
                     extra_terms.append(str(item.struct_meta.get("conflict_type_label") or ""))
                     extra_terms.append(str(item.struct_meta.get("raw_key") or ""))
@@ -1557,6 +1575,23 @@ class ModMergeFrame(ttk.Frame):
 
             iid = item.conflict_id if item.conflict_id is not None else (item.item_id or f"I:{idx}")
             self._item_by_iid[iid] = item
+            if isinstance(item.dispos_meta, dict):
+                dm = item.dispos_meta
+                uk = str(dm.get("unit_kind") or mmd.DISPOS_UNIT_SCALAR)
+                mf = tuple(dm.get("member_fields") or ())
+                b_short = mmd._format_dispos_unit_from_values_dict(
+                    uk, mf, dm.get("base_values"), str(dm.get("base_state") or "present"), compact=True
+                )
+                a_short = mmd._format_dispos_unit_from_values_dict(
+                    uk, mf, dm.get("a_values"), str(dm.get("a_state") or "present"), compact=True
+                )
+                b__short = mmd._format_dispos_unit_from_values_dict(
+                    uk, mf, dm.get("b_values"), str(dm.get("b_state") or "present"), compact=True
+                )
+            else:
+                b_short = mm.format_value_short(item.base_val)
+                a_short = mm.format_value_short(item.a_val)
+                b__short = mm.format_value_short(item.b_val)
             self.item_tree.insert(
                 "",
                 "end",
@@ -1567,9 +1602,9 @@ class ModMergeFrame(ttk.Frame):
                     item.group or "—",
                     item.row_display or item.row_key or "—",
                     item.field_display or item.field or "—",
-                    mm.format_value_short(item.base_val),
-                    mm.format_value_short(item.a_val),
-                    mm.format_value_short(item.b_val),
+                    b_short,
+                    a_short,
+                    b__short,
                     res_txt,
                     status_txt,
                 ),
@@ -1591,6 +1626,20 @@ class ModMergeFrame(ttk.Frame):
         self.detail_text.configure(state="disabled")
 
     def _format_item_detail(self, item: mm.MergeItem, *, include_full_snapshot: bool = False) -> str:
+        if isinstance(item.dispos_meta, dict):
+            ch = self._choices.get(item.conflict_id) if item.conflict_id else None
+            txt = mmd.format_dispos_detail(
+                rel_path=item.rel_path,
+                group=item.group,
+                row_display=item.row_display or item.row_key,
+                field_display=item.field_display or item.field,
+                dispos_meta=item.dispos_meta,
+                choice=ch,
+                reason=item.reason,
+                include_full_snapshot=include_full_snapshot,
+            )
+            extra_reuse = self._format_item_reuse_lines(item)
+            return f"{txt}\n{extra_reuse}" if extra_reuse else txt
         if isinstance(item.struct_meta, dict):
             ch = self._choices.get(item.conflict_id) if item.conflict_id else None
             txt = mmbs.format_struct_detail(

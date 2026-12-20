@@ -23,6 +23,7 @@ import map_config as mc
 import merge_adapters as ma
 import mod_global_save as mgs
 import mod_merge_bin_structure as mmbs
+import mod_merge_dispos as mmd
 import mod_merge_face as mmf
 import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
@@ -259,6 +260,7 @@ class MergeItem:
     face_meta: dict[str, Any] | None = None
     icon_meta: dict[str, Any] | None = None
     struct_meta: dict[str, Any] | None = None
+    dispos_meta: dict[str, Any] | None = None
     semantic_fp: dict[str, Any] | None = None
 
 
@@ -1207,12 +1209,31 @@ def resolve_icon_baseline_pack(
     )
 
 
-def _resolve_icon_companion_vanilla_strict(
+_DISPOS_COMPANION_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("GameData/Person.bin", ("個人",)),
+    ("GameData/Item.bin", ("アイテム",)),
+    ("GameData/Item_P0.bin", ("アイテム",)),
+    ("GameData/Item_P1.bin", ("アイテム",)),
+    ("GameData/Skill.bin", ("スキル",)),
+    ("GameData/Skill_P0.bin", ("スキル",)),
+    ("GameData/Skill_P1.bin", ("スキル",)),
+    ("GameData/Job.bin", ("兵種", "乗り物")),
+    ("GameData/Legion.bin", ("軍団兵",)),
+)
+_ALL_DISPOS_COMPANION_BINS_LOW: frozenset[str] = frozenset(
+    rel.lower() for rel, _tbls in _DISPOS_COMPANION_SPECS
+)
+_STRICT_COMPANION_BINS_LOW: frozenset[str] = (
+    mmi.ALL_ICON_COMPANION_BINS_LOW | _ALL_DISPOS_COMPANION_BINS_LOW
+)
+
+
+def _resolve_companion_vanilla_strict(
     van_base: Path,
     van_gd: Path,
     comp_rel: str,
 ) -> tuple[Path | None, str | None]:
-    """Strictly inspect a vanilla icon companion BIN (`GameData/<name>.bin`).
+    """Strictly inspect a vanilla companion BIN (`GameData/<name>.bin`).
 
     Distinguishes genuinely absent optional files (`(None, None)`) from abnormal paths
     that cannot be safely verified (same-name directory, dangling/live symlink, case
@@ -1249,6 +1270,15 @@ def _resolve_icon_companion_vanilla_strict(
     if len(regular_matches) == 1:
         return regular_matches[0], None
     return None, None
+
+
+def _resolve_icon_companion_vanilla_strict(
+    van_base: Path,
+    van_gd: Path,
+    comp_rel: str,
+) -> tuple[Path | None, str | None]:
+    """Alias for shared strict vanilla companion BIN inspection (Phase 3F/3G)."""
+    return _resolve_companion_vanilla_strict(van_base, van_gd, comp_rel)
 
 
 def _mod_disk_path(mod_root: Path, files_map: dict[str, FileDigest], canon_rel: str) -> Path:
@@ -1403,12 +1433,12 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
     checked_van: set[str] = set()
     for rel, expected_dig in sorted(plan.vanilla_files.items()):
         checked_van.add(rel)
-        if rel.lower() in mmi.ALL_ICON_COMPANION_BINS_LOW:
-            vp, icon_dep_err = _resolve_icon_companion_vanilla_strict(
+        if rel.lower() in _STRICT_COMPANION_BINS_LOW:
+            vp, comp_dep_err = _resolve_companion_vanilla_strict(
                 plan.vanilla_root, plan.vanilla_gamedata, rel
             )
-            if icon_dep_err is not None:
-                drifts.append(f"原版基线依赖路径异常：{icon_dep_err}")
+            if comp_dep_err is not None:
+                drifts.append(f"原版基线依赖路径异常：{comp_dep_err}")
                 continue
         else:
             vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
@@ -1453,12 +1483,12 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
     for abs_comp in plan.tracked_absent_companions:
         if abs_comp in checked_van:
             continue
-        if abs_comp.lower() in mmi.ALL_ICON_COMPANION_BINS_LOW:
-            vp, icon_dep_err = _resolve_icon_companion_vanilla_strict(
+        if abs_comp.lower() in _STRICT_COMPANION_BINS_LOW:
+            vp, comp_dep_err = _resolve_companion_vanilla_strict(
                 plan.vanilla_root, plan.vanilla_gamedata, abs_comp
             )
-            if icon_dep_err is not None:
-                drifts.append(f"原版基线依赖路径异常：{icon_dep_err}")
+            if comp_dep_err is not None:
+                drifts.append(f"原版基线依赖路径异常：{comp_dep_err}")
                 continue
         else:
             vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, abs_comp, van_index=van_index)
@@ -1714,6 +1744,71 @@ def _conflict_dict_to_merge_item(
             conflict_id=cid,
             base_absent=bool(c.get("base_absent", False)),
             struct_meta=smeta,
+            semantic_fp=sfp,
+        )
+
+    # Explicit Phase 3G Dispos unit / composite / whole-row conflict branch
+    if c.get("conflict_kind") == "dispos":
+        dmeta = c.get("dispos_meta")
+        cid = str(c.get("conflict_id") or "")
+        if not bool(c.get("resolvable")) or not cid or not isinstance(dmeta, dict):
+            return _make_blocker_item(
+                rel_path,
+                reason,
+                table=table,
+                group=group,
+                row_key=row_key,
+                row_display=row_key or group,
+                field_name=fname,
+                field_display=str(c.get("field_display") or fname),
+                base_val=c.get("base"),
+                a_val=c.get("incoming"),
+                b_val=c.get("ours"),
+                seq=seq,
+            )
+        if cid in seen_cids:
+            return _make_blocker_item(
+                rel_path,
+                f"检测到无法唯一定位的重复 Dispos 冲突标识：{group}/行{dmeta.get('excel_row')}",
+                table=table,
+                group=group,
+                row_key=row_key,
+                row_display=row_key or group,
+                field_name=fname,
+                field_display=str(c.get("field_display") or fname),
+                base_val=c.get("base"),
+                a_val=c.get("incoming"),
+                b_val=c.get("ours"),
+                seq=seq,
+            )
+        seen_cids.add(cid)
+        row_disp = mmd.format_dispos_row_display_from_meta(
+            dmeta, person_name_fn=resolver.resolve_id_zh
+        )
+        field_disp = str(c.get("field_display") or dmeta.get("unit_label") or fname)
+        type_lbl = str(dmeta.get("conflict_type_label") or "配置冲突")
+        sfp = _get_plan_fp_mod().compute_dispos_semantic_fp(rel_path, group, dmeta)
+        return MergeItem(
+            item_id=cid,
+            kind="conflict",
+            rel_path=rel_path,
+            table=table,
+            group=group,
+            row_id=row_id or f"er:{int(dmeta.get('excel_row') or 0)}",
+            row_key=row_key or row_disp,
+            row_display=row_disp,
+            field=fname,
+            field_display=field_disp,
+            base_val=c.get("base"),
+            a_val=c.get("incoming"),
+            b_val=c.get("ours"),
+            auto_result=None,
+            status="conflict",
+            status_label=f"待解决：{type_lbl}",
+            reason=reason,
+            conflict_id=cid,
+            base_absent=bool(c.get("base_absent", False)),
+            dispos_meta=dmeta,
             semantic_fp=sfp,
         )
 
@@ -2584,7 +2679,7 @@ def _analyze_regular_bin(
         assert chosen_bytes is not None
         try:
             mt.verify_raw_bin_bytes(chosen_bytes)
-            gb.read_bin(chosen_bytes)
+            new_bf = gb.read_bin(chosen_bytes)
         except Exception as exc:
             blk = _make_blocker_item(
                 rel_posix,
@@ -2607,6 +2702,39 @@ def _analyze_regular_bin(
                 ),
                 False,
             )
+        if mmd.is_dispos_rel_path(rel_posix):
+            disp_tbl, disp_blks = mmd.validate_dispos_bin_structure(new_bf, "新增文件", rel_posix)
+            blk_items: list[MergeItem] = []
+            for db in disp_blks:
+                blk_items.append(_make_blocker_item(
+                    rel_posix,
+                    str(db.get("reason") or "新增 Dispos 文件结构无效"),
+                    table=mmd.DISPOS_TABLE_NAME,
+                    group=str(db.get("group") or ""),
+                    row_key=str(db.get("row") or ""),
+                    seq=_next_seq(),
+                ))
+            if disp_tbl is not None and not disp_blks and not mmd.dispos_indices_valid(new_bf):
+                blk_items.append(_make_blocker_item(
+                    rel_posix,
+                    f"新增 Dispos 文件 {rel_posix} 存在非法或重复的分组/行容器索引 idx，已阻断",
+                    table=mmd.DISPOS_TABLE_NAME,
+                    seq=_next_seq(),
+                ))
+            if blk_items:
+                return (
+                    FilePlan(
+                        rel_path=rel_posix,
+                        category="special",
+                        in_vanilla=False,
+                        in_a=in_a,
+                        in_b=in_b,
+                        strategy="blocked",
+                        blocker_count=len(blk_items),
+                        items=blk_items,
+                    ),
+                    False,
+                )
         if a_bytes is not None and b_bytes is not None:
             st, strat = "auto_same", "copy_same"
         elif a_bytes is not None:
@@ -2694,18 +2822,30 @@ def _analyze_regular_bin(
 
     events: list[dict[str, Any]] = []
     try:
-        merged_bytes, info = ma.merge_bin_three_way(
-            van_bf,
-            a_bf if a_bf is not None else van_bf,
-            b_bf if b_bf is not None else van_bf,
-            events=events,
-            strict_identity=True,
-            enable_structural_conflicts=True,
-            rel_path=rel_posix,
-            format_field_fn=resolver.format_field,
-            a_file_present=in_a,
-            b_file_present=in_b,
-        )
+        if mmd.is_dispos_rel_path(rel_posix):
+            merged_bytes, info = mmd.merge_dispos_three_way(
+                van_bf,
+                a_bf if a_bf is not None else van_bf,
+                b_bf if b_bf is not None else van_bf,
+                rel_path=rel_posix,
+                a_file_present=in_a,
+                b_file_present=in_b,
+                events=events,
+                person_name_fn=resolver.resolve_id_zh,
+            )
+        else:
+            merged_bytes, info = ma.merge_bin_three_way(
+                van_bf,
+                a_bf if a_bf is not None else van_bf,
+                b_bf if b_bf is not None else van_bf,
+                events=events,
+                strict_identity=True,
+                enable_structural_conflicts=True,
+                rel_path=rel_posix,
+                format_field_fn=resolver.format_field,
+                a_file_present=in_a,
+                b_file_present=in_b,
+            )
     except Exception as exc:
         blk = _make_blocker_item(rel_posix, f"合并 {rel_posix} 失败（结构不兼容或解析异常）：{exc}", seq=_next_seq())
         return (
@@ -4398,6 +4538,76 @@ def analyze_merge(
     # Track absent companion bins ONLY when directly relevant to files in this batch (derived from unified ref registry)
     _comp_dep_map = _build_companion_dep_map()
     relevant_absent_companions: set[str] = set(icon_absent_companions)
+    dispos_plan_rels = [rel_k for rel_k in sorted_files if mmd.is_dispos_rel_path(rel_k)]
+    if dispos_plan_rels:
+        anchor_disp_fp = sorted_files[dispos_plan_rels[0]]
+        for comp_rel, req_tbls in _DISPOS_COMPANION_SPECS:
+            vp_c, dep_err = _resolve_companion_vanilla_strict(van_base, van_gd, comp_rel)
+            if dep_err is not None:
+                vanilla_files[comp_rel] = FileDigest(
+                    rel_path=comp_rel, size=-1, sha256="__READ_ERROR__", disk_rel=comp_rel
+                )
+                blk_c = _make_blocker_item(
+                    anchor_disp_fp.rel_path,
+                    f"核验 Dispos 引用依赖失败：{dep_err}",
+                    row_key=Path(comp_rel).name,
+                    seq=_next_seq(),
+                )
+                anchor_disp_fp.items.append(blk_c)
+                anchor_disp_fp.blocker_count += 1
+                anchor_disp_fp.strategy = "blocked"
+                blockers_list.append(blk_c)
+                all_items.append(blk_c)
+            elif vp_c is not None:
+                if comp_rel not in vanilla_files:
+                    try:
+                        vanilla_files[comp_rel] = _digest_file(vp_c, comp_rel)
+                    except OSError as exc:
+                        vanilla_files[comp_rel] = FileDigest(
+                            rel_path=comp_rel, size=-1, sha256="__READ_ERROR__", disk_rel=comp_rel
+                        )
+                        blk_c = _make_blocker_item(
+                            anchor_disp_fp.rel_path,
+                            f"无法读取原版 Dispos 引用依赖 {comp_rel}：{exc}",
+                            row_key=Path(comp_rel).name,
+                            seq=_next_seq(),
+                        )
+                        anchor_disp_fp.items.append(blk_c)
+                        anchor_disp_fp.blocker_count += 1
+                        anchor_disp_fp.strategy = "blocked"
+                        blockers_list.append(blk_c)
+                        all_items.append(blk_c)
+                        continue
+                try:
+                    c_bf = gb.read_bin(vp_c)
+                except Exception as exc:
+                    blk_c = _make_blocker_item(
+                        anchor_disp_fp.rel_path,
+                        f"原版 Dispos 引用依赖 {comp_rel} 无法解析：{exc}",
+                        row_key=Path(comp_rel).name,
+                        seq=_next_seq(),
+                    )
+                    anchor_disp_fp.items.append(blk_c)
+                    anchor_disp_fp.blocker_count += 1
+                    anchor_disp_fp.strategy = "blocked"
+                    blockers_list.append(blk_c)
+                    all_items.append(blk_c)
+                else:
+                    missing_tbls = [tn for tn in req_tbls if c_bf.table(tn) is None]
+                    if missing_tbls:
+                        blk_c = _make_blocker_item(
+                            anchor_disp_fp.rel_path,
+                            f"原版 Dispos 引用依赖 {comp_rel} 缺少必要定义表：{missing_tbls}",
+                            row_key=Path(comp_rel).name,
+                            seq=_next_seq(),
+                        )
+                        anchor_disp_fp.items.append(blk_c)
+                        anchor_disp_fp.blocker_count += 1
+                        anchor_disp_fp.strategy = "blocked"
+                        blockers_list.append(blk_c)
+                        all_items.append(blk_c)
+            else:
+                relevant_absent_companions.add(comp_rel)
     for rel_k in sorted_files:
         for dep in _comp_dep_map.get(rel_k.lower(), ()):
             if dep in absent_companion_candidates:
@@ -4917,14 +5127,46 @@ def _conflict_hint_for_id(
             matched = True
         elif isinstance(citem.struct_meta, dict) and citem.struct_meta.get("raw_key") == target_id:
             matched = True
+        elif isinstance(citem.dispos_meta, dict):
+            dmeta = citem.dispos_meta
+            for vdict in (dmeta.get("base_values"), dmeta.get("a_values"), dmeta.get("b_values")):
+                if not isinstance(vdict, dict):
+                    continue
+                for fv in vdict.values():
+                    if fv == target_id:
+                        matched = True
+                        break
+                    if isinstance(fv, str) and target_id in [p.strip() for p in fv.split(",")]:
+                        matched = True
+                        break
+                if matched:
+                    break
+            if not matched and dmeta.get("unit_kind") == mmd.DISPOS_UNIT_ROW:
+                for skey in ("base_snapshot", "a_snapshot", "b_snapshot"):
+                    snap = dmeta.get(skey)
+                    if not isinstance(snap, dict):
+                        continue
+                    for fv in (snap.get("values") or {}).values():
+                        if fv == target_id or (
+                            isinstance(fv, str) and target_id in [p.strip() for p in fv.split(",")]
+                        ):
+                            matched = True
+                            break
+                    if matched:
+                        break
         else:
             for v in (citem.base_val, citem.a_val, citem.b_val):
-                if v == target_id or (isinstance(v, list) and target_id in v):
+                if v == target_id or (isinstance(v, (list, tuple)) and target_id in v):
+                    matched = True
+                    break
+                if isinstance(v, str) and target_id in [p.strip() for p in v.split(",")]:
                     matched = True
                     break
         if matched:
             cur = ch_map.get(cid, "未选")
             loc = f"{citem.rel_path} [{citem.table}/{citem.group or citem.row_key}]"
+            if isinstance(citem.dispos_meta, dict):
+                loc = f"{citem.rel_path} [{citem.table}/{citem.group}/行{citem.dispos_meta.get('excel_row')}]"
             if citem.field_display:
                 loc += f"({citem.field_display})"
             hits.append(f"{loc}, 当前选择={cur}")
@@ -5058,9 +5300,9 @@ _DISPOS_AI_ARG_SPECS: dict[tuple[str, str, str], tuple[str, int]] = {
 }
 
 
-def _iter_dispos_ai_arg_refs(row: gb.Row) -> list[tuple[str, str, str]]:
-    """Extract confirmed `(arg_field, target_kind, token)` refs from a `Dispos/*.bin::配置` row."""
-    out: list[tuple[str, str, str]] = []
+def _iter_dispos_ai_arg_refs_detailed(row: gb.Row) -> list[tuple[str, str, str, int, str, str]]:
+    """Extract confirmed `(action_field, behavior_name, arg_field, slot_idx, target_kind, token)` refs."""
+    out: list[tuple[str, str, str, int, str, str]] = []
     for act_f, arg_f in (("攻撃", "攻撃引数"), ("移動", "移動引数")):
         act = str(row.values.get(act_f, "") or "").strip()
         arg = str(row.values.get(arg_f, "") or "").strip()
@@ -5081,8 +5323,13 @@ def _iter_dispos_ai_arg_refs(row: gb.Row) -> list[tuple[str, str, str]]:
                 continue
             if target_kind == "SID" and tok in mgs._SKILL_SENTINELS:
                 continue
-            out.append((arg_f, target_kind, tok))
+            out.append((act_f, act, arg_f, slot_idx, target_kind, tok))
     return out
+
+
+def _iter_dispos_ai_arg_refs(row: gb.Row) -> list[tuple[str, str, str]]:
+    """Extract confirmed `(arg_field, target_kind, token)` refs from a `Dispos/*.bin::配置` row."""
+    return [(arg_f, tk, tok) for _af, _an, arg_f, _si, tk, tok in _iter_dispos_ai_arg_refs_detailed(row)]
 
 
 def _build_companion_dep_map() -> dict[str, tuple[str, ...]]:
@@ -5306,11 +5553,33 @@ def validate_merged_outputs_standalone(
     plan_lower = {k.lower() for k in plan.files}
     parsed_lower_init = {k.lower() for k in parsed_map}
     touched_lower = plan_lower | parsed_lower_init
-    dispos_touched = any(k.startswith("gamedata/dispos/") for k in touched_lower)
+    dispos_touched = any(mmd.is_dispos_rel_path(k) for k in touched_lower)
+    dispos_ref_touched = any(_is_dispos_bin(k) for k in touched_lower)
 
-    need_sids = bool(touched_lower & _target_kind_touched_files("SID")) or dispos_touched or bool(abandoned.get("SID"))
-    need_iids = bool(touched_lower & _target_kind_touched_files("IID")) or dispos_touched or bool(abandoned.get("IID"))
-    need_pids = bool(touched_lower & _target_kind_touched_files("PID")) or dispos_touched or bool(abandoned.get("PID"))
+    if dispos_touched:
+        for comp_rel, req_tbls in _DISPOS_COMPANION_SPECS:
+            vp_chk, dep_err = _resolve_companion_vanilla_strict(
+                plan.vanilla_root, plan.vanilla_gamedata, comp_rel
+            )
+            if dep_err is not None:
+                errors.append(f"核验 Dispos 引用依赖失败：{dep_err}")
+                continue
+            comp_name = Path(comp_rel).name
+            eff_c_bf = _resolve_effective_strict(comp_name, context=f"校验 Dispos 有效依赖 {comp_rel}")
+            if eff_c_bf is not None:
+                miss_eff = [tn for tn in req_tbls if eff_c_bf.table(tn) is None]
+                if miss_eff:
+                    errors.append(f"Dispos 有效依赖 {comp_rel} 缺少必要定义表：{miss_eff}")
+            if vp_chk is not None:
+                van_c_bf = _resolve_vanilla_strict(comp_name, context=f"校验 Dispos 原版依赖 {comp_rel}")
+                if van_c_bf is not None:
+                    miss_van = [tn for tn in req_tbls if van_c_bf.table(tn) is None]
+                    if miss_van:
+                        errors.append(f"Dispos 原版依赖 {comp_rel} 缺少必要定义表：{miss_van}")
+
+    need_sids = bool(touched_lower & _target_kind_touched_files("SID")) or dispos_ref_touched or bool(abandoned.get("SID"))
+    need_iids = bool(touched_lower & _target_kind_touched_files("IID")) or dispos_ref_touched or bool(abandoned.get("IID"))
+    need_pids = bool(touched_lower & _target_kind_touched_files("PID")) or dispos_ref_touched or bool(abandoned.get("PID"))
     need_jids = bool(touched_lower & _target_kind_touched_files("JID")) or bool(abandoned.get("JID")) or bool(abandoned.get("SUPPORT"))
 
     final_sids = _resolve_table_ids_strict(
@@ -5341,10 +5610,18 @@ def validate_merged_outputs_standalone(
         _DEF_CATALOG_FILES["JID"], "兵種", vanilla_only=True, context="读取原版兵种定义"
     ) if need_jids else view.resolve_table_ids(_DEF_CATALOG_FILES["JID"], "兵種", vanilla_only=True)
 
-    final_rids = view.resolve_table_ids(("Job.bin",), "乗り物")
-    van_rids = view.resolve_table_ids(("Job.bin",), "乗り物", vanilla_only=True)
-    final_legion_ids = view.resolve_table_ids(("Legion.bin",), "軍団兵")
-    van_legion_ids = view.resolve_table_ids(("Legion.bin",), "軍団兵", vanilla_only=True)
+    final_rids = _resolve_table_ids_strict(
+        ("Job.bin",), "乗り物", context="读取有效坐骑定义"
+    ) if dispos_touched else view.resolve_table_ids(("Job.bin",), "乗り物")
+    van_rids = _resolve_table_ids_strict(
+        ("Job.bin",), "乗り物", vanilla_only=True, context="读取原版坐骑定义"
+    ) if dispos_touched else view.resolve_table_ids(("Job.bin",), "乗り物", vanilla_only=True)
+    final_legion_ids = _resolve_table_ids_strict(
+        ("Legion.bin",), "軍団兵", context="读取有效军团兵定义"
+    ) if dispos_touched else view.resolve_table_ids(("Legion.bin",), "軍団兵")
+    van_legion_ids = _resolve_table_ids_strict(
+        ("Legion.bin",), "軍団兵", vanilla_only=True, context="读取原版军团兵定义"
+    ) if dispos_touched else view.resolve_table_ids(("Legion.bin",), "軍団兵", vanilla_only=True)
     final_rel_rids = view.resolve_table_ids(("Reliance.bin",), "支援一覧")
     van_rel_rids = view.resolve_table_ids(("Reliance.bin",), "支援一覧", vanilla_only=True)
 
@@ -5490,7 +5767,7 @@ def validate_merged_outputs_standalone(
         or final_sids is not None
     ):
         for rel_path, bf in sorted(parsed_map.items()):
-            if not rel_path.lower().startswith("gamedata/dispos/"):
+            if not _is_dispos_bin(rel_path):
                 continue
             dt = bf.table("配置")
             if dt is None:
@@ -5500,66 +5777,65 @@ def validate_merged_outputs_standalone(
             van_gmap = {g.name: g for g in vdt.groups} if vdt is not None else {}
             for grp in dt.groups:
                 vgrp = van_gmap.get(grp.name)
-                # Build per-group multiset / excel_row historical invalid allowance for confirmed AI arg refs
+                # Build reliable excel_row -> vanilla row mapping so historical invalid-ref allowances
+                # strictly follow the original row identity and NEVER shift by `idx` or leak to new rows.
                 vgrp_rows = vgrp.rows if vgrp is not None else []
                 v_erows = [int(getattr(vr, "excel_row", 0) or 0) for vr in vgrp_rows]
                 g_erows = [int(getattr(gr, "excel_row", 0) or 0) for gr in grp.rows]
-                use_ai_erow = (
+                use_erow_identity = (
                     bool(v_erows) and all(e > 0 for e in v_erows) and len(set(v_erows)) == len(v_erows)
                     and bool(g_erows) and all(e > 0 for e in g_erows) and len(set(g_erows)) == len(g_erows)
                 )
-                van_ai_erow_allow: collections.Counter[tuple[int, str, str, str]] = collections.Counter()
-                van_ai_grp_allow: collections.Counter[tuple[str, str, str]] = collections.Counter()
-                for vr in vgrp_rows:
-                    for v_af, v_tk, v_tok in _iter_dispos_ai_arg_refs(vr):
-                        v_cat = _catalog_by_kind[v_tk][1]
-                        if v_cat is None or v_tok not in v_cat:
-                            van_ai_grp_allow[(v_af, v_tk, v_tok)] += 1
-                            if use_ai_erow:
-                                van_ai_erow_allow[(int(vr.excel_row), v_af, v_tk, v_tok)] += 1
+                vrow_by_erow: dict[int, gb.Row] | None = (
+                    {int(vr.excel_row): vr for vr in vgrp_rows} if use_erow_identity else None
+                )
                 for idx, row in enumerate(grp.rows):
-                    vrow = vgrp.rows[idx] if (vgrp is not None and idx < len(vgrp.rows)) else None
-                    obj = f"配置/{grp.name}[#{idx}]"
+                    if vrow_by_erow is not None:
+                        vrow = vrow_by_erow.get(int(row.excel_row))
+                    else:
+                        vrow = None
+                    er_num = int(getattr(row, "excel_row", 0) or 0)
+                    obj = f"配置/{grp.name}[行{er_num}]" if er_num > 0 else f"配置/{grp.name}[#{idx}]"
                     if final_pids is not None:
                         cur_pid = str(row.values.get("個人", "") or "")
                         van_pid = str(vrow.values.get("個人", "") or "") if vrow is not None else ""
                         if cur_pid and cur_pid not in _PERSON_SENTINELS and cur_pid not in final_pids:
-                            if not (cur_pid == van_pid and (van_pids is None or cur_pid not in van_pids)):
+                            if not (vrow is not None and cur_pid == van_pid and (van_pids is None or cur_pid not in van_pids)):
                                 errors.append(f"{rel_path} [{obj}] 字段「個人」引用了不存在的角色 PID：{cur_pid}{_hint(cur_pid)}")
                     if final_iids is not None:
                         for ik, _dk in mc.ITEM_SLOTS:
                             cur_it = str(row.values.get(ik, "") or "")
                             van_it = str(vrow.values.get(ik, "") or "") if vrow is not None else ""
                             if cur_it and cur_it not in mgs._ITEM_SENTINELS and cur_it not in final_iids:
-                                if not (cur_it == van_it and (van_iids is None or cur_it not in van_iids)):
+                                if not (vrow is not None and cur_it == van_it and (van_iids is None or cur_it not in van_iids)):
                                     errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了不存在的道具 IID：{cur_it}{_hint(cur_it)}")
                     if final_rids is not None:
                         cur_rid = str(row.values.get("乗り物", "") or "")
                         van_rid = str(vrow.values.get("乗り物", "") or "") if vrow is not None else ""
                         if cur_rid and cur_rid not in mgs._RIDE_SENTINELS and cur_rid not in final_rids:
-                            if not (cur_rid == van_rid and (van_rids is None or cur_rid not in van_rids)):
+                            if not (vrow is not None and cur_rid == van_rid and (van_rids is None or cur_rid not in van_rids)):
                                 errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了不存在的坐骑 RID：{cur_rid}{_hint(cur_rid)}")
                     if final_legion_ids is not None:
                         cur_lid = str(row.values.get("軍団兵", "") or "")
                         van_lid = str(vrow.values.get("軍団兵", "") or "") if vrow is not None else ""
                         if cur_lid and cur_lid not in mgs._LEGION_SENTINELS and cur_lid not in final_legion_ids:
-                            if not (cur_lid == van_lid and (van_legion_ids is None or cur_lid not in van_legion_ids)):
+                            if not (vrow is not None and cur_lid == van_lid and (van_legion_ids is None or cur_lid not in van_legion_ids)):
                                 errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了不存在的军团兵 LID：{cur_lid}{_hint(cur_lid)}")
-                    for arg_f, tk, tok in _iter_dispos_ai_arg_refs(row):
+                    vrow_ai_allow: collections.Counter[tuple[str, str, str, int, str, str]] = collections.Counter()
+                    if vrow is not None:
+                        for v_actf, v_actn, v_af, v_si, v_tk, v_tok in _iter_dispos_ai_arg_refs_detailed(vrow):
+                            v_cat = _catalog_by_kind[v_tk][1]
+                            if v_cat is None or v_tok not in v_cat:
+                                vrow_ai_allow[(v_actf, v_actn, v_af, v_si, v_tk, v_tok)] += 1
+                    for act_f, act_n, arg_f, slot_i, tk, tok in _iter_dispos_ai_arg_refs_detailed(row):
                         valid_ids, van_ids, _del, _sent, tgt_label = _catalog_by_kind[tk]
                         if valid_ids is None or tok in valid_ids:
                             continue
                         if van_ids is None or tok not in van_ids:
-                            if use_ai_erow:
-                                ek = (int(row.excel_row), arg_f, tk, tok)
-                                if van_ai_erow_allow[ek] > 0:
-                                    van_ai_erow_allow[ek] -= 1
-                                    continue
-                            else:
-                                gk = (arg_f, tk, tok)
-                                if van_ai_grp_allow[gk] > 0:
-                                    van_ai_grp_allow[gk] -= 1
-                                    continue
+                            allow_key = (act_f, act_n, arg_f, slot_i, tk, tok)
+                            if vrow_ai_allow[allow_key] > 0:
+                                vrow_ai_allow[allow_key] -= 1
+                                continue
                         errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了不存在的{tgt_label}：{tok}{_hint(tok)}")
 
         # 9b. When vanilla PIDs / IIDs / RIDs / LIDs / SIDs were deleted, strictly verify ALL unmodified vanilla Dispos/*.bin
@@ -5594,7 +5870,8 @@ def validate_merged_outputs_standalone(
                     continue
                 for grp in vdt.groups:
                     for idx, row in enumerate(grp.rows):
-                        obj = f"配置/{grp.name}[#{idx}]"
+                        er_num = int(getattr(row, "excel_row", 0) or 0)
+                        obj = f"配置/{grp.name}[行{er_num}]" if er_num > 0 else f"配置/{grp.name}[#{idx}]"
                         if deleted_pids:
                             pid = str(row.values.get("個人", "") or "")
                             if pid in deleted_pids:
@@ -6011,8 +6288,42 @@ def _build_merged_bin_for_export(
     conflict_resolver: Callable[[dict[str, Any]], str | None],
     a_file_present: bool,
     b_file_present: bool,
+    dispos_absent_out: dict[str, set[int]] | None = None,
 ) -> tuple[bytes, gb.BinFile, mmbs.BinBuildManifest, str | None]:
     """Recompute a single merged BIN from original 3-way inputs and return `(blob, bf, manifest, write_err)`."""
+    if mmd.is_dispos_rel_path(rel_posix):
+        blob_opt, m_info = mmd.merge_dispos_three_way(
+            van_bf,
+            a_bf,
+            b_bf,
+            rel_path=rel_posix,
+            a_file_present=a_file_present,
+            b_file_present=b_file_present,
+            conflict_resolver=conflict_resolver,
+            return_bin_file=True,
+        )
+        if m_info.get("conflicts"):
+            raise MergeConflictUnresolvedError(
+                f"{rel_posix} 仍存在未解决冲突：{m_info['conflicts'][:3]}"
+            )
+        out_bf = m_info["bin_file"]
+        write_err = m_info.get("write_error")
+        if dispos_absent_out is not None:
+            for gn, ers in (m_info.get("absent_dispos_rows") or {}).items():
+                dispos_absent_out.setdefault(gn, set()).update(ers)
+        omitted = (write_err is None) and _bins_structurally_equal(van_bf, out_bf)
+        manifest = mmbs.BinBuildManifest(
+            rel_path=rel_posix,
+            omitted=omitted,
+            expected_bf=copy.deepcopy(out_bf),
+            structural_tables={mmd.DISPOS_TABLE_NAME},
+        )
+        if write_err is None and blob_opt is not None:
+            mt.verify_raw_bin_bytes(blob_opt)
+            bf = gb.read_bin(blob_opt)
+            return blob_opt, bf, manifest, None
+        return b"", out_bf, manifest, (write_err or "Dispos 二进制序列化失败")
+
     blob, m_info = ma.merge_bin_three_way(
         van_bf,
         a_bf,
@@ -6206,7 +6517,9 @@ def export_merge(
 
     def _make_resolver(rel_path: str) -> Callable[[dict[str, Any]], str | None]:
         def _resolve(cdict: dict[str, Any]) -> str | None:
-            if cdict.get("conflict_kind") == "bin_struct":
+            if cdict.get("conflict_kind") == "dispos":
+                cid = str(cdict.get("conflict_id") or "")
+            elif cdict.get("conflict_kind") == "bin_struct":
                 obj_kind = str(cdict.get("object_kind") or "row")
                 raw_key = str(cdict.get("row", "") or cdict.get("group", ""))
                 cid = mmbs.make_struct_conflict_id(
@@ -6261,6 +6574,9 @@ def export_merge(
     staged_bins: dict[str, tuple[bytes, gb.BinFile]] = {}
     unserializable_bins: dict[str, tuple[gb.BinFile, str]] = {}
     staged_bin_manifests: dict[str, tuple[mmbs.BinBuildManifest, Path | None]] = {}
+    staged_dispos_absent: dict[str, dict[str, set[int]]] = {}
+    staged_dispos_three_way: dict[str, tuple[bytes, bytes, bytes, bool, bool]] = {}
+    staged_new_dispos_bytes: dict[str, bytes] = {}
     staged_vanilla_bins: dict[str, gb.BinFile] = {}
     staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]] = {}
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] = {}
@@ -6497,6 +6813,16 @@ def export_merge(
                 raise MergeBlockedError(f"无原版数据表 {rel_posix} 无法导出（策略：{fp.strategy}）")
             mt.verify_raw_bin_bytes(blob)
             bf = gb.read_bin(blob)
+            if mmd.is_dispos_rel_path(rel_posix):
+                d_tbl, d_blks = mmd.validate_dispos_bin_structure(bf, "新增文件", rel_posix)
+                if d_tbl is None or d_blks:
+                    reason_txt = str(d_blks[0]["reason"]) if d_blks else "缺少「配置」表"
+                    raise MergeBlockedError(reason_txt)
+                if not mmd.dispos_indices_valid(bf):
+                    raise MergeBlockedError(
+                        f"新增 Dispos 文件 {rel_posix} 存在非法或重复的分组/行容器索引 idx，已阻断"
+                    )
+                staged_new_dispos_bytes[rel_posix] = blob
             staged_bytes[rel_posix] = blob
             staged_bins[rel_posix] = (blob, bf)
             continue
@@ -6517,7 +6843,10 @@ def export_merge(
             mt.verify_raw_bin_bytes(fast_blob)
             fast_bf = gb.read_bin(fast_blob)
             # Only allow raw-copy fast-path when container indices already satisfy sequential rules (P2-03)
-            use_copy_fastpath = mmbs.bin_structural_indices_valid(rel_posix, fast_bf)
+            if mmd.is_dispos_rel_path(rel_posix):
+                use_copy_fastpath = mmd.dispos_indices_valid(fast_bf)
+            else:
+                use_copy_fastpath = mmbs.bin_structural_indices_valid(rel_posix, fast_bf)
 
         if use_copy_fastpath and fast_blob is not None and fast_bf is not None:
             blob = fast_blob
@@ -6525,6 +6854,26 @@ def export_merge(
             abs_rows: dict[str, set[str]] = {}
             abs_grps: dict[str, set[str]] = {}
             s_tbls: set[str] = set()
+            if mmd.is_dispos_rel_path(rel_posix):
+                s_tbls.add(mmd.DISPOS_TABLE_NAME)
+                vt_d = van_bf.table(mmd.DISPOS_TABLE_NAME)
+                mt_d = bf.table(mmd.DISPOS_TABLE_NAME)
+                disp_abs: dict[str, set[int]] = {}
+                if vt_d is not None and mt_d is not None:
+                    mt_gmap = {g.name: g for g in mt_d.groups}
+                    for vg in vt_d.groups:
+                        mg = mt_gmap.get(vg.name)
+                        v_ers = {int(r.excel_row) for r in vg.rows}
+                        m_ers = {int(r.excel_row) for r in mg.rows} if mg is not None else set()
+                        gone = v_ers - m_ers
+                        if gone:
+                            disp_abs[vg.name] = gone
+                staged_dispos_absent[rel_posix] = disp_abs
+                raw_a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else van_bytes
+                raw_b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else van_bytes
+                staged_dispos_three_way[rel_posix] = (
+                    van_bytes, raw_a_bytes, raw_b_bytes, rel_posix in plan.mod_a_files, rel_posix in plan.mod_b_files
+                )
             for vt in van_bf.tables:
                 mt_t = bf.table(vt.name)
                 if mt_t is None:
@@ -6556,21 +6905,33 @@ def export_merge(
                 staged_bytes[rel_posix] = blob
                 staged_bins[rel_posix] = (blob, bf)
         else:
-            a_bf = gb.read_bin(a_disk_p) if rel_posix in plan.mod_a_files else van_bf
-            b_bf = gb.read_bin(b_disk_p) if rel_posix in plan.mod_b_files else van_bf
+            raw_a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else van_bytes
+            raw_b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else van_bytes
+            # Parse distinct mutable BinFile instances for builder so builder mutations can never alias
+            # the frozen immutable bytes kept in `staged_dispos_three_way` for independent readback.
+            builder_van_bf = gb.read_bin(van_bytes)
+            a_bf = gb.read_bin(raw_a_bytes)
+            b_bf = gb.read_bin(raw_b_bytes)
+            disp_abs_out: dict[str, set[int]] = {}
             blob, bf, b_manifest, write_err = _build_merged_bin_for_export(
                 rel_posix,
-                van_bf,
+                builder_van_bf,
                 a_bf,
                 b_bf,
                 conflict_resolver=_make_resolver(rel_posix),
                 a_file_present=(rel_posix in plan.mod_a_files),
                 b_file_present=(rel_posix in plan.mod_b_files),
+                dispos_absent_out=disp_abs_out if mmd.is_dispos_rel_path(rel_posix) else None,
             )
             if write_err is not None:
                 unserializable_bins[rel_posix] = (bf, write_err)
             else:
                 staged_bin_manifests[rel_posix] = (b_manifest, vp)
+                if mmd.is_dispos_rel_path(rel_posix):
+                    staged_dispos_absent[rel_posix] = disp_abs_out
+                    staged_dispos_three_way[rel_posix] = (
+                        van_bytes, raw_a_bytes, raw_b_bytes, rel_posix in plan.mod_a_files, rel_posix in plan.mod_b_files
+                    )
                 if b_manifest.omitted:
                     reverted_paths.append(rel_posix)
                 else:
@@ -6664,6 +7025,53 @@ def export_merge(
                 raise MergeValidationError(str(exc)) from exc
             if rb_bf is not None:
                 readback_bins[rel_posix] = rb_bf
+                if rel_posix in staged_dispos_absent:
+                    try:
+                        mmd.verify_dispos_file_absent_rows(rel_posix, rb_bf, staged_dispos_absent[rel_posix])
+                    except Exception as exc:
+                        raise MergeValidationError(str(exc)) from exc
+
+        # Independent readback for no-baseline copied Dispos files
+        for rel_posix, src_bytes in sorted(staged_new_dispos_bytes.items()):
+            staged_p = stage_romfs / rel_posix
+            if not staged_p.is_file() or staged_p.is_symlink():
+                raise MergeValidationError(f"新增 Dispos 回读核对失败：暂存文件缺失 ({rel_posix})")
+            disk_b = staged_p.read_bytes()
+            if disk_b != src_bytes:
+                raise MergeValidationError(f"新增 Dispos 回读核对失败：暂存文件与源文件不一致 ({rel_posix})")
+            try:
+                mt.verify_raw_bin_bytes(disk_b)
+                nd_bf = gb.read_bin(disk_b)
+            except Exception as exc:
+                raise MergeValidationError(f"新增 Dispos 回读解析失败 ({rel_posix})：{exc}") from exc
+            nd_tbl, nd_blks = mmd.validate_dispos_bin_structure(nd_bf, "新增文件", rel_posix)
+            if nd_tbl is None or nd_blks:
+                raise MergeValidationError(
+                    f"新增 Dispos 回读结构核对失败 ({rel_posix})：{nd_blks[:2]}"
+                )
+            if not mmd.dispos_indices_valid(nd_bf):
+                raise MergeValidationError(f"新增 Dispos 回读索引核对失败 ({rel_posix})：idx 不连续或重复")
+            readback_bins[rel_posix] = nd_bf
+
+        # Independent 3-way Dispos disk readback verification from immutable raw bytes
+        # (never trusts builder output `bin_file`/`blob` and cannot alias mutated builder inputs!)
+        for rel_posix, (d_van_bytes, d_a_bytes, d_b_bytes, d_a_pres, d_b_pres) in sorted(staged_dispos_three_way.items()):
+            staged_p = stage_romfs / rel_posix
+            try:
+                rb_ind = mmd.verify_dispos_against_three_way_inputs(
+                    rel_posix,
+                    staged_p,
+                    gb.read_bin(d_van_bytes),
+                    gb.read_bin(d_a_bytes),
+                    gb.read_bin(d_b_bytes),
+                    choices,
+                    a_file_present=d_a_pres,
+                    b_file_present=d_b_pres,
+                )
+            except Exception as exc:
+                raise MergeValidationError(str(exc)) from exc
+            if rb_ind is not None:
+                readback_bins[rel_posix] = rb_ind
 
         for rel_posix, (build_res, vp) in sorted(staged_msbt.items()):
             staged_p = stage_romfs / rel_posix
@@ -6708,11 +7116,17 @@ def export_merge(
                 _load_van_bin_for_readback,
                 allowed_person_slot_remaps=actual_person_slot_remaps,
             )
+            mmd.verify_dispos_choices_readback(
+                plan.conflicts,
+                choices,
+                readback_bins,
+                _load_van_bin_for_readback,
+            )
         except Exception as exc:
             raise MergeValidationError(str(exc)) from exc
 
         for cid, citem in plan.conflicts.items():
-            if citem.table in ("MSBT", "地形", "头像", "图标") or citem.struct_meta is not None:
+            if citem.table in ("MSBT", "地形", "头像", "图标") or citem.struct_meta is not None or citem.dispos_meta is not None:
                 continue
             ch = choices[cid]
             expected_val = (

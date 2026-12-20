@@ -25,6 +25,7 @@ from typing import Any, Mapping
 import mod_global_save as mgs
 import mod_merge as mm
 import mod_merge_bin_structure as mmbs
+import mod_merge_dispos as mmd
 import mod_merge_face as mmf
 import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
@@ -56,6 +57,7 @@ CONFLICT_KIND_MSBT = "msbt"
 CONFLICT_KIND_TERRAIN = "terrain"
 CONFLICT_KIND_FACE = "face"
 CONFLICT_KIND_ICON = "icon"
+CONFLICT_KIND_DISPOS = "dispos"
 
 VALID_CONFLICT_KINDS = frozenset({
     CONFLICT_KIND_BIN_FIELD,
@@ -65,6 +67,7 @@ VALID_CONFLICT_KINDS = frozenset({
     CONFLICT_KIND_TERRAIN,
     CONFLICT_KIND_FACE,
     CONFLICT_KIND_ICON,
+    CONFLICT_KIND_DISPOS,
 })
 
 DIRECTION_AUTO = "auto"
@@ -1239,6 +1242,134 @@ def _source_manifest_from_files(
     )
 
 
+def compute_dispos_semantic_fp(
+    rel_path: str,
+    group_name: str,
+    dispos_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute frozen 3-way semantic fingerprints for one Phase 3G Dispos decision unit.
+
+    Covers:
+    - Schema signature (all 42 field defs)
+    - Vanilla row identity anchor (excel_row, kind_flag, sub_flag, extra_q3, pid, pos_x, pos_z)
+    - Unit kind/id and full member typed values (or full row snapshot + effective metadata for row conflicts)
+    - Explicit presence/absent/deleted state
+    - Never depends on container `idx`, Chinese display names, or unrelated fields on the same/other rows.
+    """
+    er = int(dispos_meta.get("excel_row") or 0)
+    ukind = str(dispos_meta.get("unit_kind") or mmd.DISPOS_UNIT_SCALAR)
+    uid = str(dispos_meta.get("unit_id") or "")
+    mfields = tuple(dispos_meta.get("member_fields") or ())
+    mtypes = dict(dispos_meta.get("member_types") or ())
+    schema_sig = dispos_meta.get("schema_sig") or ()
+    base_state = str(dispos_meta.get("base_state") or "present")
+    base_anchor = dispos_meta.get("base_anchor")
+
+    def _side_fp(side_key: str) -> str:
+        h = _CanonicalHasher("dispos")
+        h.write_str(rel_path)
+        h.write_str(mmd.DISPOS_TABLE_NAME)
+        h.write_str(group_name)
+        h.write_int(er)
+        h.write_str(ukind)
+        h.write_str(uid)
+        h.write_int(len(schema_sig))
+        for fd in schema_sig:
+            h.write_str(str(fd[0]))
+            h.write_str(str(fd[1]))
+            h.write_str(str(fd[2]))
+            h.write_int(int(fd[3]))
+            h.write_int(int(fd[4]))
+            h.write_int(int(fd[5]))
+        if base_state == "absent" or not isinstance(base_anchor, dict):
+            h.write_str("anchor:added_slot")
+            h.write_int(er)
+            gap_anc = dispos_meta.get(f"{side_key}_gap_anchor")
+            if isinstance(gap_anc, dict):
+                h.write_str("gap:v1")
+                p_er = gap_anc.get("prev_er")
+                n_er = gap_anc.get("next_er")
+                h.write_int(-1 if p_er is None else int(p_er))
+                h.write_int(-1 if n_er is None else int(n_er))
+                del_bet = tuple(int(x) for x in (gap_anc.get("deleted_between") or ()))
+                h.write_int(len(del_bet))
+                for dx in del_bet:
+                    h.write_int(dx)
+            else:
+                h.write_str("gap:unknown")
+        else:
+            h.write_str("anchor:vanilla_row")
+            h.write_int(int(base_anchor.get("excel_row", -1)))
+            h.write_int(int(base_anchor.get("kind_flag", -1)))
+            h.write_int(int(base_anchor.get("sub_flag", -1)))
+            h.write_int(int(base_anchor.get("extra_q3", -1)))
+            h.write_str(str(base_anchor.get("pid", "")))
+            h.write_bin_value(base_anchor.get("pos_x"))
+            h.write_bin_value(base_anchor.get("pos_z"))
+
+        st = str(dispos_meta.get(f"{side_key}_state") or "present")
+        if st == "absent":
+            h.write_absent()
+            return h.hexdigest()
+        if st == "deleted":
+            h.write_deleted()
+            return h.hexdigest()
+        h.write_tag(b"P")
+        if ukind == mmd.DISPOS_UNIT_ROW:
+            snap = dispos_meta.get(f"{side_key}_snapshot")
+            if not isinstance(snap, dict):
+                h.write_absent()
+                return h.hexdigest()
+            meta = dict(snap.get("metadata") or {})
+            meta.pop("idx", None)
+            h.write_str(str(meta.get("key", "")))
+            h.write_int(int(meta.get("kind_flag", 0)))
+            h.write_int(int(meta.get("sub_flag", 0)))
+            h.write_int(int(meta.get("excel_row", 0)))
+            h.write_int(int(meta.get("extra_q3", 0)))
+            vals = snap.get("values") or {}
+            h.write_int(len(vals))
+            for fn in sorted(vals.keys()):
+                h.write_str(fn)
+                h.write_str(str(mtypes.get(fn, "")))
+                h.write_bin_value(vals.get(fn))
+        else:
+            side_pid = str(dispos_meta.get(f"{side_key}_pid") or "")
+            h.write_str(side_pid)
+            vdict = dispos_meta.get(f"{side_key}_values") or {}
+            h.write_int(len(mfields))
+            for fn in mfields:
+                h.write_str(fn)
+                h.write_str(str(mtypes.get(fn, "")))
+                h.write_bin_value(vdict.get(fn))
+        return h.hexdigest()
+
+    reliable = er > 0 and bool(group_name)
+    locator = {
+        "rel_path": _truncate_locator(rel_path, MAX_REL_PATH_LEN),
+        "table": _truncate_locator(mmd.DISPOS_TABLE_NAME),
+        "group": _truncate_locator(group_name),
+        "row_id": _truncate_locator(f"er:{er}"),
+        "row_key": _truncate_locator(
+            str(dispos_meta.get("base_pid") or dispos_meta.get("a_pid") or dispos_meta.get("b_pid") or mmd.DISPOS_EMPTY_SLOT_LABEL)
+        ),
+        "field": _truncate_locator(uid if ukind != mmd.DISPOS_UNIT_ROW else mmd.DISPOS_FIELD_ROW_DISPLAY),
+        "unit_kind": _truncate_locator(ukind),
+        "unit_label": _truncate_locator(str(dispos_meta.get("unit_label") or uid or mmd.DISPOS_FIELD_ROW_DISPLAY)),
+        "excel_row": str(er),
+    }
+    return {
+        "kind": CONFLICT_KIND_DISPOS,
+        "fp_version": FINGERPRINT_VERSION,
+        "base": _side_fp("base"),
+        "a": _side_fp("a"),
+        "b": _side_fp("b"),
+        "identity_reliable": reliable,
+        "identity_note": "" if reliable else "Dispos 行号身份不可靠，无法自动恢复",
+        "locator": locator,
+    }
+
+
 def _extract_item_semantic_fp(item: mm.MergeItem) -> dict[str, Any]:
     """Return frozen semantic fingerprint dict from `MergeItem`, failing closed if unavailable."""
     sfp = getattr(item, "semantic_fp", None)
@@ -1249,6 +1380,12 @@ def _extract_item_semantic_fp(item: mm.MergeItem) -> dict[str, Any]:
     # - `face` has complete `FaceTextureSummary` in `face_meta`
     # - `bin_field` has raw typed `base_val`/`a_val`/`b_val` (with strict identity check)
     # - `msbt` / `terrain` MUST come from raw analysis objects (never from display strings)
+    if isinstance(item.dispos_meta, dict):
+        return compute_dispos_semantic_fp(
+            item.rel_path,
+            item.group,
+            item.dispos_meta,
+        )
     if isinstance(item.struct_meta, dict):
         return compute_bin_struct_semantic_fp(
             item.rel_path,
@@ -1851,7 +1988,14 @@ def _validate_conflict_id_format(kind: str, cid: str) -> None:
     _validate_no_surrogates(parsed, loc="conflict_id")
     if any("\x00" in x for x in parsed):
         raise MergePlanFormatError("conflict_id 内部字段包含非法 NUL 字符")
-    if kind in (CONFLICT_KIND_BIN_STRUCT_ROW, CONFLICT_KIND_BIN_STRUCT_GROUP):
+    if kind == CONFLICT_KIND_DISPOS:
+        parsed_d = mmd.parse_dispos_conflict_id(cid)
+        if parsed_d is None:
+            raise MergePlanFormatError(f"Dispos conflict_id 格式非法：{cid!r}")
+        _validate_rel_path(parsed_d[0], field_name="conflict_id.rel_path")
+        if not mmd.is_dispos_rel_path(parsed_d[0]):
+            raise MergePlanFormatError(f"Dispos conflict_id 路径不在 GameData/Dispos/*.bin 范围内：{cid!r}")
+    elif kind in (CONFLICT_KIND_BIN_STRUCT_ROW, CONFLICT_KIND_BIN_STRUCT_GROUP):
         if len(parsed) != 6 or parsed[0] != "bin_struct":
             raise MergePlanFormatError(f"结构冲突 conflict_id 与类型 {kind} 不匹配：{cid!r}")
         expected_obj = "group" if kind == CONFLICT_KIND_BIN_STRUCT_GROUP else "row"
@@ -2361,6 +2505,11 @@ def _format_locator_object_and_field(loc: dict[str, str], kind: str) -> tuple[st
         sarc = loc.get("sarc_entry", "")
         tex = loc.get("texture_name") or rk
         return f"{sarc} / {tex}" if sarc else tex, fld or "texture"
+    if kind == CONFLICT_KIND_DISPOS:
+        er_s = loc.get("excel_row", "")
+        er_lbl = f"行{er_s}" if er_s else loc.get("row_id", "")
+        obj = " / ".join(p for p in (tbl, grp, er_lbl, rk) if p) or loc.get("rel_path", "")
+        return obj, loc.get("unit_label") or fld or mmd.DISPOS_FIELD_ROW_DISPLAY
     if kind == CONFLICT_KIND_ICON:
         sarc = loc.get("sarc_entry", "")
         tex = loc.get("texture_name") or rk
@@ -2399,6 +2548,8 @@ class _ObsoleteDiagIndex:
         self.auto_terrain: dict[tuple[str, str, str, str], str] = {}
         self.auto_face: dict[tuple[str, str], str] = {}
         self.auto_icon: dict[tuple[str, str], str] = {}
+        self.auto_dispos_unit: dict[tuple[str, str, str, str], str] = {}
+        self.auto_dispos_row: dict[tuple[str, str, str], str] = {}
 
         for rel, fp in current_plan.files.items():
             for it in fp.items:
@@ -2428,6 +2579,11 @@ class _ObsoleteDiagIndex:
                         self.auto_face.setdefault((rel, it.row_key), lbl)
                     elif it.table == "图标":
                         self.auto_icon.setdefault((rel, it.row_key), lbl)
+                    elif it.table == mmd.DISPOS_TABLE_NAME and it.row_id.startswith("er:"):
+                        if it.field:
+                            self.auto_dispos_unit.setdefault((rel, it.group, it.row_id, it.field), lbl)
+                        else:
+                            self.auto_dispos_row.setdefault((rel, it.group, it.row_id), lbl)
 
     def diagnose(self, saved_entry: SavedConflictEntry) -> str:
         rel = saved_entry.locator.get("rel_path", "")
@@ -2488,6 +2644,14 @@ class _ObsoleteDiagIndex:
             st = self.auto_face.get((rel, tex_k))
             if st is not None:
                 return f"原头像冲突已转为自动合并（{st}）"
+        elif kind == CONFLICT_KIND_DISPOS:
+            st = (
+                self.auto_dispos_unit.get((rel, s_grp, s_rid, s_fld))
+                if s_fld and s_fld != mmd.DISPOS_FIELD_ROW_DISPLAY
+                else self.auto_dispos_row.get((rel, s_grp, s_rid))
+            )
+            if st is not None:
+                return f"原出击配置冲突已转为自动合并（{st}）"
         elif kind == CONFLICT_KIND_ICON:
             tex_k = saved_entry.locator.get("texture_name", s_rk)
             st = self.auto_icon.get((rel, tex_k))
