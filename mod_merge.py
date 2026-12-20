@@ -14,8 +14,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 from typing import Any, Callable
+import unicodedata
 
 import gamedata_bin as gb
 import job_config as jc
@@ -27,6 +29,8 @@ import mod_merge_dispos as mmd
 import mod_merge_face as mmf
 import mod_merge_icon as mmi
 import mod_merge_msbt as mmm
+import mod_merge_preflight as mmpf
+from mod_merge_preflight import PreflightIssue, PreflightReport, preflight_merge
 import mod_merge_terrain as mmt
 import mod_project as mp
 import mod_session_base as msb
@@ -40,6 +44,11 @@ CHOICE_A = "A"
 CHOICE_B = "B"
 CHOICE_BASE = "BASE"
 VALID_CHOICES = frozenset({CHOICE_A, CHOICE_B, CHOICE_BASE})
+
+
+def _is_valid_choice(val: Any) -> bool:
+    """Safely check whether `val` is a valid choice string without raising TypeError on unhashable types."""
+    return isinstance(val, str) and val in VALID_CHOICES
 
 _FIELD_ZH_LABELS: dict[str, str] = {
     "HP": "HP",
@@ -352,7 +361,7 @@ class MergePlan:
         return [
             cid
             for cid in self.conflicts
-            if choices.get(cid) not in VALID_CHOICES
+            if not _is_valid_choice(choices.get(cid))
         ]
 
     def unresolved_count(self, choices: dict[str, str]) -> int:
@@ -1404,30 +1413,33 @@ def _scan_mod_root(
     return files, issues
 
 
-def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
-    """Re-scan Mod A, Mod B, and referenced vanilla files and return human-readable drift messages."""
-    drifts: list[str] = []
+def _verify_inputs_unchanged_structured(plan: MergePlan) -> list[mmpf.InputDriftRecord]:
+    """Re-scan Mod A, Mod B, and referenced vanilla files and return structured drift records."""
+    drifts: list[mmpf.InputDriftRecord] = []
 
-    for side_lbl, root, expected_map in (
-        ("Mod A", plan.mod_a_root, plan.mod_a_files),
-        ("Mod B", plan.mod_b_root, plan.mod_b_files),
+    def _add(source: str, rel_path: str, change_kind: str, message: str) -> None:
+        drifts.append(mmpf.InputDriftRecord(source=source, rel_path=rel_path, change_kind=change_kind, message=message))
+
+    for side_lbl, side_key, root, expected_map in (
+        ("Mod A", "mod_a", plan.mod_a_root, plan.mod_a_files),
+        ("Mod B", "mod_b", plan.mod_b_root, plan.mod_b_files),
     ):
         if not root.is_dir():
-            drifts.append(f"{side_lbl} 目录已不存在：{root}")
+            _add(side_key, "", "root_missing", f"{side_lbl} 目录已不存在：{root}")
             continue
         cur_map, scan_issues = _scan_mod_root(root, side_lbl)
-        for _rel, msg in scan_issues:
-            drifts.append(msg)
+        for rel_s, msg in scan_issues:
+            _add(side_key, rel_s, "scan_error", msg)
         expected_by_disk = {dig.source_rel: dig for dig in expected_map.values()}
         added = sorted(set(cur_map) - set(expected_by_disk))
         removed = sorted(set(expected_by_disk) - set(cur_map))
-        for r in added[:5]:
-            drifts.append(f"{side_lbl} 新增了文件：{r}")
-        for r in removed[:5]:
-            drifts.append(f"{side_lbl} 移除了文件：{r}")
+        for r in added:
+            _add(side_key, cur_map[r].rel_path, "added", f"{side_lbl} 新增了文件：{r}")
+        for r in removed:
+            _add(side_key, expected_by_disk[r].rel_path, "removed", f"{side_lbl} 移除了文件：{r}")
         for disk_rel in sorted(set(cur_map) & set(expected_by_disk)):
             if cur_map[disk_rel].sha256 != expected_by_disk[disk_rel].sha256:
-                drifts.append(f"{side_lbl} 文件内容已变更：{disk_rel}")
+                _add(side_key, expected_by_disk[disk_rel].rel_path, "modified", f"{side_lbl} 文件内容已变更：{disk_rel}")
 
     van_index = _VanillaPathIndex(plan.vanilla_root, plan.vanilla_gamedata)
     checked_van: set[str] = set()
@@ -1438,47 +1450,47 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
                 plan.vanilla_root, plan.vanilla_gamedata, rel
             )
             if comp_dep_err is not None:
-                drifts.append(f"原版基线依赖路径异常：{comp_dep_err}")
+                _add("vanilla", rel, "companion_dep_error", f"原版基线依赖路径异常：{comp_dep_err}")
                 continue
         else:
             vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
         if vp is None or not vp.is_file():
-            drifts.append(f"原版基线文件已缺失：{rel}")
+            _add("vanilla", rel, "removed", f"原版基线文件已缺失：{rel}")
             continue
         try:
             cur_dig = _digest_file(vp, rel)
         except OSError as exc:
             if expected_dig.sha256 != "__READ_ERROR__":
-                drifts.append(f"原版基线文件读取失败：{rel}（{exc}）")
+                _add("vanilla", rel, "read_error", f"原版基线文件读取失败：{rel}（{exc}）")
             continue
         if cur_dig.sha256 != expected_dig.sha256:
-            drifts.append(f"原版基线文件内容已变更：{rel}")
+            _add("vanilla", rel, "modified", f"原版基线文件内容已变更：{rel}")
 
     if plan.track_vanilla_terrains:
         cur_terr_rels = {canon for canon, _vp in van_index.iter_matching(mmt.is_terrain_rel_path)}
         prev_terr_rels = set(plan.vanilla_terrain_rels)
         for added_rel in sorted(cur_terr_rels - prev_terr_rels):
-            drifts.append(f"原版基线新增了地形文件：{added_rel}")
+            _add("vanilla", added_rel, "added", f"原版基线新增了地形文件：{added_rel}")
         for removed_rel in sorted(prev_terr_rels - cur_terr_rels):
             if removed_rel not in checked_van:
-                drifts.append(f"原版基线地形文件已缺失：{removed_rel}")
+                _add("vanilla", removed_rel, "removed", f"原版基线地形文件已缺失：{removed_rel}")
         prev_scan_errs = set(plan.vanilla_terrain_scan_errors)
         for scan_err in van_index.terrain_scan_issues():
             if scan_err not in prev_scan_errs:
-                drifts.append(scan_err)
+                _add("vanilla", "GameData/Terrains", "scan_error", scan_err)
 
     if plan.track_vanilla_dispos:
         cur_disp_rels = {canon for canon, _vp in van_index.iter_matching(_is_dispos_bin)}
         prev_disp_rels = set(plan.vanilla_dispos_rels)
         for added_rel in sorted(cur_disp_rels - prev_disp_rels):
-            drifts.append(f"原版基线新增了出击配置文件：{added_rel}")
+            _add("vanilla", added_rel, "added", f"原版基线新增了出击配置文件：{added_rel}")
         for removed_rel in sorted(prev_disp_rels - cur_disp_rels):
             if removed_rel not in checked_van:
-                drifts.append(f"原版基线出击配置文件已缺失：{removed_rel}")
+                _add("vanilla", removed_rel, "removed", f"原版基线出击配置文件已缺失：{removed_rel}")
         prev_disp_errs = set(plan.vanilla_dispos_scan_errors)
         for scan_err in van_index.dispos_scan_issues():
             if scan_err not in prev_disp_errs:
-                drifts.append(scan_err)
+                _add("vanilla", "GameData/Dispos", "scan_error", scan_err)
 
     for abs_comp in plan.tracked_absent_companions:
         if abs_comp in checked_van:
@@ -1488,24 +1500,24 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
                 plan.vanilla_root, plan.vanilla_gamedata, abs_comp
             )
             if comp_dep_err is not None:
-                drifts.append(f"原版基线依赖路径异常：{comp_dep_err}")
+                _add("vanilla", abs_comp, "companion_dep_error", f"原版基线依赖路径异常：{comp_dep_err}")
                 continue
         else:
             vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, abs_comp, van_index=van_index)
         if vp is not None and vp.is_file():
-            drifts.append(f"原版基线新增了引用校验依赖文件：{abs_comp}")
+            _add("vanilla", abs_comp, "companion_added", f"原版基线新增了引用校验依赖文件：{abs_comp}")
 
     for rel in sorted((set(plan.mod_a_files) | set(plan.mod_b_files)) - checked_van):
         if mmf.is_face_arc_rel_path(rel) or mmi.is_icon_arc_rel_path(rel):
             continue
         vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
         if vp is not None and vp.is_file():
-            drifts.append(f"原版基线新增了可比文件：{rel}")
+            _add("vanilla", rel, "added", f"原版基线新增了可比文件：{rel}")
 
     # Re-verify every Face*.arc.zst & Icon_*.arc.zst baseline source
-    for domain_lbl, recs, resolve_fn in (
-        ("头像", plan.face_baseline_records, resolve_face_baseline_pack),
-        ("图标", plan.icon_baseline_records, resolve_icon_baseline_pack),
+    for domain_lbl, src_key, recs, resolve_fn in (
+        ("头像", "face_baseline", plan.face_baseline_records, resolve_face_baseline_pack),
+        ("图标", "icon_baseline", plan.icon_baseline_records, resolve_icon_baseline_pack),
     ):
         for rel, rec in sorted(recs.items()):
             a_dp = _mod_disk_path(plan.mod_a_root, plan.mod_a_files, rel) if rel in plan.mod_a_files else None
@@ -1521,24 +1533,39 @@ def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
                 mod_a_disk_path=a_dp,
                 mod_b_disk_path=b_dp,
             )
+            eff_src = "romfs" if (rec.tier == "romfs" or cur_rec.tier == "romfs") else src_key
             if cur_rec.tier == "error":
-                drifts.append(f"{domain_lbl}基线来源校验异常 ({rel})：{cur_rec.error}")
+                _add(eff_src, rel, "baseline_error", f"{domain_lbl}基线来源校验异常 ({rel})：{cur_rec.error}")
                 continue
             if cur_rec.tier != rec.tier or cur_rec.exists != rec.exists:
-                drifts.append(
-                    f"{domain_lbl}基线来源已发生变化 ({rel})：分析时={rec.source_label}，当前={cur_rec.source_label}"
+                _add(
+                    eff_src,
+                    rel,
+                    "baseline_changed",
+                    f"{domain_lbl}基线来源已发生变化 ({rel})：分析时={rec.source_label}，当前={cur_rec.source_label}",
                 )
                 continue
             if rec.exists and cur_rec.exists:
                 assert rec.resolved_path is not None and cur_rec.resolved_path is not None
                 if not _same_optional_root(rec.resolved_path, cur_rec.resolved_path):
-                    drifts.append(
-                        f"{domain_lbl}基线文件路径已替换 ({rel})：分析时={rec.resolved_path}，当前={cur_rec.resolved_path}"
+                    _add(
+                        eff_src,
+                        rel,
+                        "baseline_replaced",
+                        f"{domain_lbl}基线文件路径已替换 ({rel})：分析时={rec.resolved_path}，当前={cur_rec.resolved_path}",
                     )
                 elif cur_rec.sha256 != rec.sha256:
-                    drifts.append(f"{domain_lbl}基线文件内容已变更 ({rel})：{cur_rec.resolved_path}")
+                    _add(eff_src, rel, "modified", f"{domain_lbl}基线文件内容已变更 ({rel})：{cur_rec.resolved_path}")
 
     return drifts
+
+
+def verify_inputs_unchanged(plan: MergePlan) -> list[str]:
+    """Re-scan Mod A, Mod B, and referenced vanilla files and return human-readable drift messages."""
+    return [rec.message for rec in _verify_inputs_unchanged_structured(plan)]
+
+
+_ORIG_VERIFY_INPUTS_UNCHANGED = verify_inputs_unchanged
 
 
 # ---------------------------------------------------------------------------
@@ -4953,25 +4980,109 @@ def _validate_job_bin_standalone(
     van_iids: set[str] | None,
     final_pids: set[str] | None,
     van_pids: set[str] | None,
+    diag_records_out: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Standalone session-free Job.bin structural and reference validation."""
     errors: list[str] = []
     warnings: list[str] = []
     rel = "GameData/Job.bin"
 
+    def _emit_job_err(
+        msg: str,
+        *,
+        category: str,
+        table: str = "",
+        group: str = "",
+        row_key: str = "",
+        excel_row: int = 0,
+        obj_display: str = "",
+        field: str = "",
+        token: str = "",
+        target_kind: str = "",
+        row_id: str = "",
+    ) -> None:
+        errors.append(msg)
+        if diag_records_out is not None:
+            diag_records_out.append({
+                "severity": mmpf.SEV_ERROR,
+                "category": category,
+                "rel_path": rel,
+                "table": table,
+                "group": group,
+                "row_key": row_key,
+                "excel_row": excel_row,
+                "obj_display": obj_display or row_key,
+                "field": field,
+                "token": token,
+                "target_kind": target_kind,
+                "row_id": row_id,
+                "message": msg,
+            })
+
+    def _emit_job_warn(
+        msg: str,
+        *,
+        table: str = "",
+        group: str = "",
+        row_key: str = "",
+        excel_row: int = 0,
+        obj_display: str = "",
+        field: str = "",
+        token: str = "",
+        target_kind: str = "",
+    ) -> None:
+        warnings.append(msg)
+        if diag_records_out is not None:
+            diag_records_out.append({
+                "severity": mmpf.SEV_WARNING,
+                "category": mmpf.CAT_HISTORICAL_WARNING,
+                "rel_path": rel,
+                "table": table,
+                "group": group,
+                "row_key": row_key,
+                "excel_row": excel_row,
+                "obj_display": obj_display or row_key,
+                "field": field,
+                "token": token,
+                "target_kind": target_kind,
+                "message": msg,
+            })
+
     jt = cand_bf.table("兵種")
     if jt is None:
-        return [f"{rel}: 缺少 '兵種' 表，无法验证结构"], warnings
+        _emit_job_err(
+            f"{rel}: 缺少 '兵種' 表，无法验证结构",
+            category=mmpf.CAT_JOB_STRUCTURE,
+            table="兵種",
+        )
+        return errors, warnings
     van_jt = van_bf.table("兵種") if van_bf is not None else None
     van_jmap = {r.key: r for r in van_jt.rows if r.key} if van_jt is not None else {}
 
     seen_jids: set[str] = set()
     valid_jids: set[str] = set()
     for idx, r in enumerate(jt.rows):
+        er = int(getattr(r, "excel_row", 0) or 0)
         if not r.key:
-            errors.append(f"{rel} [兵種/#{idx}] 缺少兵种 JID")
+            _emit_job_err(
+                f"{rel} [兵種/#{idx}] 缺少兵种 JID",
+                category=mmpf.CAT_JOB_STRUCTURE,
+                table="兵種",
+                row_key="",
+                excel_row=er,
+                obj_display=f"兵種/#{idx}",
+            )
         elif r.key in seen_jids:
-            errors.append(f"{rel} [兵種/{r.key}] 存在重复兵种 JID: {r.key}")
+            _emit_job_err(
+                f"{rel} [兵種/{r.key}] 存在重复兵种 JID: {r.key}",
+                category=mmpf.CAT_JOB_STRUCTURE,
+                table="兵種",
+                row_key=r.key,
+                excel_row=er,
+                obj_display=f"兵種/{r.key}",
+                token=r.key,
+                target_kind="JID",
+            )
         else:
             seen_jids.add(r.key)
             valid_jids.add(r.key)
@@ -4990,23 +5101,61 @@ def _validate_job_bin_standalone(
         lo16, hi16 = jc.SCALAR_TYPE_BOUNDS["s16"]
         for gi, g in enumerate(st.groups):
             if not g.name:
-                errors.append(f"{rel} [支援効果/#{gi}] 分组名称为空")
+                _emit_job_err(
+                    f"{rel} [支援効果/#{gi}] 分组名称为空",
+                    category=mmpf.CAT_JOB_STRUCTURE,
+                    table="支援効果",
+                    obj_display=f"支援効果/#{gi}",
+                )
                 continue
             if g.name in valid_supports:
-                errors.append(f"{rel} [支援効果/{g.name}] 存在重复分组名称")
+                _emit_job_err(
+                    f"{rel} [支援効果/{g.name}] 存在重复分组名称",
+                    category=mmpf.CAT_JOB_STRUCTURE,
+                    table="支援効果",
+                    group=g.name,
+                    row_key=g.name,
+                    obj_display=f"支援効果/{g.name}",
+                    token=g.name,
+                    target_kind="SUPPORT",
+                )
             valid_supports.add(g.name)
             if g.name == jc.SUPPORT_EMPTY_GROUP:
                 if len(g.rows) != 0:
-                    errors.append(f"{rel} [支援効果/{g.name}] 空占位分组应为 0 行，实际 {len(g.rows)} 行")
+                    _emit_job_err(
+                        f"{rel} [支援効果/{g.name}] 空占位分组应为 0 行，实际 {len(g.rows)} 行",
+                        category=mmpf.CAT_JOB_STRUCTURE,
+                        table="支援効果",
+                        group=g.name,
+                        row_key=g.name,
+                        obj_display=f"支援効果/{g.name}",
+                        target_kind="SUPPORT",
+                    )
             elif len(g.rows) != len(jc.SUPPORT_STAGE_LABELS):
-                errors.append(
-                    f"{rel} [支援効果/{g.name}] 应固定为 {len(jc.SUPPORT_STAGE_LABELS)} 个阶段行，实际 {len(g.rows)} 行"
+                _emit_job_err(
+                    f"{rel} [支援効果/{g.name}] 应固定为 {len(jc.SUPPORT_STAGE_LABELS)} 个阶段行，实际 {len(g.rows)} 行",
+                    category=mmpf.CAT_JOB_STRUCTURE,
+                    table="支援効果",
+                    group=g.name,
+                    row_key=g.name,
+                    obj_display=f"支援効果/{g.name}",
+                    target_kind="SUPPORT",
                 )
             for ri, sr in enumerate(g.rows):
                 for sk, _szh in jc.SUPPORT_STAT_FIELDS:
                     sv = sr.values.get(sk, 0)
                     if isinstance(sv, bool) or not isinstance(sv, int) or sv < lo16 or sv > hi16:
-                        errors.append(f"{rel} [支援効果/{g.name}[Lv{ri}]] 字段「{sk}」值 {sv!r} 超出 s16 范围")
+                        _emit_job_err(
+                            f"{rel} [支援効果/{g.name}[Lv{ri}]] 字段「{sk}」值 {sv!r} 超出 s16 范围",
+                            category=mmpf.CAT_JOB_STRUCTURE,
+                            table="支援効果",
+                            group=g.name,
+                            row_key=g.name,
+                            excel_row=int(getattr(sr, "excel_row", 0) or 0),
+                            obj_display=f"支援効果/{g.name}[Lv{ri}]",
+                            field=sk,
+                            row_id=f"stage:{ri}",
+                        )
 
     van_field_allow: dict[tuple[str, str], collections.Counter[str]] = {}
 
@@ -5027,11 +5176,15 @@ def _validate_job_bin_standalone(
         return van_field_allow[ck]
 
     def _check_ref(
+        table_name: str,
+        row_key: str,
+        excel_row: int,
         obj_lbl: str,
         van_row: gb.Row | None,
         field_name: str,
         token: str,
         kind_lbl: str,
+        target_kind: str,
         valid_set: set[str] | None,
         van_valid_set: set[str] | None,
         sentinels: frozenset[str] = frozenset({""}),
@@ -5045,49 +5198,79 @@ def _validate_job_bin_standalone(
             vcnt = _get_van_field_counter(obj_lbl, van_row, field_name)
             if vcnt[token] > 0:
                 vcnt[token] -= 1
-                warnings.append(f"[原版原有] {rel} [{obj_lbl}] 字段「{field_name}」缺少{kind_lbl} {token}")
+                _emit_job_warn(
+                    f"[原版原有] {rel} [{obj_lbl}] 字段「{field_name}」缺少{kind_lbl} {token}",
+                    table=table_name,
+                    row_key=row_key,
+                    excel_row=excel_row,
+                    obj_display=obj_lbl,
+                    field=field_name,
+                    token=token,
+                    target_kind=target_kind,
+                )
                 return
-        errors.append(f"{rel} [{obj_lbl}] 字段「{field_name}」引用了不存在的{kind_lbl}：{token}")
+        cat = mmpf.CAT_DELETED_REF if was_valid_in_van else mmpf.CAT_MISSING_REF
+        _emit_job_err(
+            f"{rel} [{obj_lbl}] 字段「{field_name}」引用了不存在的{kind_lbl}：{token}",
+            category=cat,
+            table=table_name,
+            row_key=row_key,
+            excel_row=excel_row,
+            obj_display=obj_lbl,
+            field=field_name,
+            token=token,
+            target_kind=target_kind,
+        )
 
     for r in jt.rows:
         if not r.key:
             continue
         vr = van_jmap.get(r.key)
+        er = int(getattr(r, "excel_row", 0) or 0)
         obj_lbl = f"兵種/{r.key}"
         for rf in jc.REF_FIELDS:
             val = r.values.get(rf)
             if not isinstance(val, str):
-                errors.append(f"{rel} [{obj_lbl}] 字段「{rf}」引用值必须为字符串（收到 {val!r}）")
+                _emit_job_err(
+                    f"{rel} [{obj_lbl}] 字段「{rf}」引用值必须为字符串（收到 {val!r}）",
+                    category=mmpf.CAT_JOB_STRUCTURE,
+                    table="兵種",
+                    row_key=r.key,
+                    excel_row=er,
+                    obj_display=obj_lbl,
+                    field=rf,
+                    target_kind="JID",
+                )
             else:
-                _check_ref(obj_lbl, vr, rf, val, "兵种 JID", valid_jids, van_jids, mgs._JOB_SENTINELS)
+                _check_ref("兵種", r.key, er, obj_lbl, vr, rf, val, "兵种 JID", "JID", valid_jids, van_jids, mgs._JOB_SENTINELS)
         _check_ref(
-            obj_lbl, vr, "乗り物", str(r.values.get("乗り物", "") or ""),
-            "坐骑 RID", valid_rids, van_rids, mgs._RIDE_SENTINELS,
+            "兵種", r.key, er, obj_lbl, vr, "乗り物", str(r.values.get("乗り物", "") or ""),
+            "坐骑 RID", "RID", valid_rids, van_rids, mgs._RIDE_SENTINELS,
         )
         _check_ref(
-            obj_lbl, vr, "支援効果", str(r.values.get("支援効果", "") or ""),
-            "支援效果分组", valid_supports, van_supports,
+            "兵種", r.key, er, obj_lbl, vr, "支援効果", str(r.values.get("支援効果", "") or ""),
+            "支援效果分组", "SUPPORT", valid_supports, van_supports,
         )
         for iid_f in ("CC必要アイテム", "CC表示武器"):
             _check_ref(
-                obj_lbl, vr, iid_f, str(r.values.get(iid_f, "") or ""),
-                "道具 IID", final_iids, van_iids, mgs._ITEM_SENTINELS,
+                "兵種", r.key, er, obj_lbl, vr, iid_f, str(r.values.get(iid_f, "") or ""),
+                "道具 IID", "IID", final_iids, van_iids, mgs._ITEM_SENTINELS,
             )
         for iid in (r.values.get("専用装備", []) or []):
             _check_ref(
-                obj_lbl, vr, "専用装備", str(iid or ""),
-                "专用装备 IID", final_iids, van_iids, mgs._ITEM_SENTINELS,
+                "兵種", r.key, er, obj_lbl, vr, "専用装備", str(iid or ""),
+                "专用装备 IID", "IID", final_iids, van_iids, mgs._ITEM_SENTINELS,
             )
         for sf, _slbl in jc.SKILL_ARRAY_FIELDS:
             for sid in (r.values.get(sf, []) or []):
                 _check_ref(
-                    obj_lbl, vr, sf, str(sid or ""),
-                    "特技 SID", final_sids, van_sids, mgs._SKILL_SENTINELS,
+                    "兵種", r.key, er, obj_lbl, vr, sf, str(sid or ""),
+                    "特技 SID", "SID", final_sids, van_sids, mgs._SKILL_SENTINELS,
                 )
         for pid in (r.values.get("CC禁止キャラ", []) or []):
             _check_ref(
-                obj_lbl, vr, "CC禁止キャラ", str(pid or ""),
-                "角色 PID", final_pids, van_pids,
+                "兵種", r.key, er, obj_lbl, vr, "CC禁止キャラ", str(pid or ""),
+                "角色 PID", "PID", final_pids, van_pids,
             )
 
     if rt is not None:
@@ -5096,16 +5279,17 @@ def _validate_job_bin_standalone(
             if not rr.key:
                 continue
             vrr = van_rmap.get(rr.key)
+            er = int(getattr(rr, "excel_row", 0) or 0)
             obj_lbl = f"乗り物/{rr.key}"
             _check_ref(
-                obj_lbl, vrr, "重複変換", str(rr.values.get("重複変換", "") or ""),
-                "坐骑 RID", valid_rids, van_rids, mgs._RIDE_SENTINELS,
+                "乗り物", rr.key, er, obj_lbl, vrr, "重複変換", str(rr.values.get("重複変換", "") or ""),
+                "坐骑 RID", "RID", valid_rids, van_rids, mgs._RIDE_SENTINELS,
             )
             for rsf, _rslbl in jc.RIDE_SKILL_ARRAY_FIELDS:
                 for sid in (rr.values.get(rsf, []) or []):
                     _check_ref(
-                        obj_lbl, vrr, rsf, str(sid or ""),
-                        "特技 SID", final_sids, van_sids, mgs._SKILL_SENTINELS,
+                        "乗り物", rr.key, er, obj_lbl, vrr, rsf, str(sid or ""),
+                        "特技 SID", "SID", final_sids, van_sids, mgs._SKILL_SENTINELS,
                     )
 
     return errors, warnings
@@ -5377,15 +5561,15 @@ def _iter_str_tokens(val: Any) -> list[str]:
     return out
 
 
-def _iter_table_row_ref_entries(
+def _iter_table_row_ref_entries_structured(
     tbl: gb.Table,
     fields: tuple[str, ...],
     sentinels: frozenset[str],
     *,
     ignore_self_key: bool = False,
-) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
-    """Return `[(obj_label, field, token, scope, allowance_key), ...]` for a flat or grouped table."""
-    out: list[tuple[str, str, str, str, tuple[str, ...]]] = []
+) -> list[tuple[str, str, str, int, str, str, str, str, tuple[str, ...]]]:
+    """Return `[(table_name, group_name, row_key, excel_row, obj_label, field, token, scope, allowance_key), ...]`."""
+    out: list[tuple[str, str, str, int, str, str, str, str, tuple[str, ...]]] = []
 
     def _rows_have_unique_keys(rows: list[gb.Row]) -> bool:
         keys = [r.key for r in rows]
@@ -5395,29 +5579,82 @@ def _iter_table_row_ref_entries(
         erows = [int(getattr(r, "excel_row", 0) or 0) for r in rows]
         return bool(erows) and all(e > 0 for e in erows) and len(set(erows)) == len(erows)
 
-    def _emit_rows(scope: str, rows: list[gb.Row], is_grouped: bool) -> None:
+    def _emit_rows(scope: str, group_name: str, rows: list[gb.Row], is_grouped: bool) -> None:
         use_key = (not is_grouped) and _rows_have_unique_keys(rows)
         use_erow = (not use_key) and _rows_have_unique_erows(rows)
         for idx, r in enumerate(rows):
             obj = f"{scope}[#{idx}]" if is_grouped else f"{scope}/{r.key or f'#{idx}'}"
+            er_val = int(getattr(r, "excel_row", 0) or 0)
             if use_key:
                 apfx: tuple[str, ...] = ("key", scope, r.key)
             elif use_erow:
-                apfx = ("erow", scope, str(r.excel_row))
+                apfx = ("erow", scope, str(er_val))
             else:
                 apfx = ("scope", scope)
             self_k = r.key if ignore_self_key else ""
             for fld in fields:
                 for tok_s in _iter_str_tokens(r.values.get(fld)):
                     if tok_s not in sentinels and (not self_k or tok_s != self_k):
-                        out.append((obj, fld, tok_s, scope, apfx + (fld, tok_s)))
+                        out.append((tbl.name, group_name, str(r.key or ""), er_val, obj, fld, tok_s, scope, apfx + (fld, tok_s)))
 
     if tbl.kind == 2:
         for grp in tbl.groups:
-            _emit_rows(f"{tbl.name}/{grp.name}", grp.rows, True)
+            _emit_rows(f"{tbl.name}/{grp.name}", grp.name, grp.rows, True)
     else:
-        _emit_rows(tbl.name, tbl.rows, False)
+        _emit_rows(tbl.name, "", tbl.rows, False)
     return out
+
+
+def _iter_table_row_ref_entries(
+    tbl: gb.Table,
+    fields: tuple[str, ...],
+    sentinels: frozenset[str],
+    *,
+    ignore_self_key: bool = False,
+) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
+    """Return `[(obj_label, field, token, scope, allowance_key), ...]` for a flat or grouped table."""
+    return [
+        (obj, fld, tok_s, scope, ak)
+        for _tn, _gn, _rk, _er, obj, fld, tok_s, scope, ak in _iter_table_row_ref_entries_structured(
+            tbl, fields, sentinels, ignore_self_key=ignore_self_key
+        )
+    ]
+
+
+def _collect_terrain_tid_refs_structured(
+    expected: mmt.ExpectedTerrain,
+    *,
+    modified_out_of_view_slots: tuple[tuple[str, int], ...] = (),
+    include_all_out_of_view: bool = False,
+) -> list[tuple[str, str, str, str, str]]:
+    """Return `[(scope_group_key, row_id, layer, location_label, tid), ...]` without regex parsing."""
+    refs: list[tuple[str, str, str, str, str]] = []
+    mod_oov_set = set(modified_out_of_view_slots)
+    w, h, stride = expected.width, expected.height, expected.stride
+
+    for layer in mmt._LAYERS:
+        layer_disp = mmt._LAYER_LABELS[layer]
+        arr = expected.layer_array(layer)
+        for idx, tid in enumerate(arr):
+            if not tid:
+                continue
+            if mmt._is_visible_index(idx, w, h, stride):
+                x, z = idx % stride, idx // stride
+                refs.append(("base", f"cell:{x},{z}", layer, f"基础图 ({x},{z}) {layer_disp}", tid))
+            elif include_all_out_of_view or (layer, idx) in mod_oov_set:
+                refs.append(("base", f"slot:{idx}", layer, f"基础图 显示区外槽位 #{idx} {layer_disp}", tid))
+
+    for sm_name in sorted(expected.submaps):
+        sm = expected.submaps[sm_name]
+        for layer in mmt._LAYERS:
+            layer_disp = mmt._LAYER_LABELS[layer]
+            lmap = sm.layer_map(layer)
+            for coord in sorted(lmap, key=lambda c: (c[1], c[0])):
+                tid = str(lmap[coord]["tid"])
+                if tid:
+                    x, z = coord[0], coord[1]
+                    refs.append((f"sub:{sm_name}", f"cell:{x},{z}", layer, f"子地图 {sm_name} ({x},{z}) {layer_disp}", tid))
+    return refs
 
 
 def validate_merged_outputs_standalone(
@@ -5431,15 +5668,85 @@ def validate_merged_outputs_standalone(
     choices: dict[str, str] | None = None,
     abandoned_ids: dict[str, set[str]] | None = None,
     unserializable_bins: dict[str, tuple[gb.BinFile, str]] | None = None,
+    diagnostics_out: list[mmpf.PreflightIssue] | None = None,
+    raise_on_error: bool = True,
 ) -> list[str]:
     """Validate final merged `.bin` files and cross-file references with zero open editor sessions."""
     errors: list[str] = []
     warnings: list[str] = []
     abandoned = abandoned_ids or {}
     unser_map = unserializable_bins or {}
+    ch_map = choices or {}
+    c_index = mmpf.PlanConflictIndex(plan)
+    diag_seq = [0]
+
+    def _emit_diag(
+        *,
+        category: str,
+        severity: str,
+        rel_path: str,
+        reason: str,
+        table: str = "",
+        group: str = "",
+        object_key: str = "",
+        object_display: str = "",
+        field: str = "",
+        field_display: str = "",
+        raw_ref_value: str = "",
+        target_kind: str = "",
+        suggestion: str = "",
+        candidate_conflict_ids: tuple[str, ...] = (),
+        locate_file_path: str = "",
+        inherited_source: bool = False,
+        inherited_note: str = "",
+        export_line: str = "",
+    ) -> None:
+        if diagnostics_out is None:
+            return
+        diag_seq[0] += 1
+        valid_cids = tuple(cid for cid in candidate_conflict_ids if cid in plan.conflicts)
+        diagnostics_out.append(
+            mmpf.PreflightIssue(
+                issue_id=f"val:{diag_seq[0]}:{category}",
+                category=category,
+                severity=severity,
+                stage=mmpf.STAGE_VALIDATION,
+                rel_path=rel_path,
+                reason=reason,
+                table=table,
+                group=group,
+                object_key=object_key,
+                object_display=object_display or object_key,
+                field=field,
+                field_display=field_display or _FIELD_ZH_LABELS.get(field, field),
+                raw_ref_value=raw_ref_value,
+                target_kind=target_kind,
+                suggestion=suggestion,
+                candidate_conflict_ids=valid_cids,
+                locate_file_path=locate_file_path or rel_path,
+                inherited_source=inherited_source,
+                inherited_note=inherited_note,
+                current_choices=c_index.choices_snapshot(valid_cids, ch_map),
+                export_line=export_line or reason,
+            )
+        )
+
+    def _hint_for_cids(cids: tuple[str, ...]) -> str:
+        return mmpf.format_conflict_hint(cids, plan, ch_map)
 
     def _hint(tid: str) -> str:
-        return _conflict_hint_for_id(plan, choices, tid)
+        return _conflict_hint_for_id(plan, ch_map, tid)
+
+    def _sugg_for_cids(cids: tuple[str, ...], *, inherited: bool = False, target_kind: str = "") -> str:
+        if cids:
+            if len(cids) > 1:
+                return f"存在 {len(cids)} 个可改选冲突候选，请在定位时逐一选择并核对。"
+            return "可点击「定位」跳回对应冲突改选其他来源或恢复原版后重检。"
+        if inherited:
+            return "此引用位于未在本批修改的原版继承文件中，请核对被删除/放弃定义的决策或源 Mod。"
+        if target_kind:
+            return f"请确认目标 {target_kind} 定义在最终合并结果中存在，或修正源 Mod 中的引用。"
+        return "请检查对应源文件或冲突决策后重新预检。"
 
     # 1. Binary container & scalar range verification
     parsed_map: dict[str, gb.BinFile] = {}
@@ -5448,12 +5755,29 @@ def validate_merged_outputs_standalone(
             mt.verify_raw_bin_bytes(blob)
             reparsed = gb.read_bin(blob)
         except Exception as exc:
-            errors.append(f"{rel_path} 二进制格式校验失败：{exc}")
+            line = f"{rel_path} 二进制格式校验失败：{exc}"
+            errors.append(line)
+            _emit_diag(
+                category=mmpf.CAT_BIN_FORMAT,
+                severity=mmpf.SEV_ERROR,
+                rel_path=rel_path,
+                reason=line,
+                suggestion="请检查源 Mod 对应 BIN 文件是否损坏或包含非法指针。",
+                export_line=line,
+            )
             continue
         parsed_map[rel_path] = reparsed
         r_viol = mgs._describe_bin_range_violation(reparsed, rel_path)
         if r_viol:
             errors.append(r_viol)
+            _emit_diag(
+                category=mmpf.CAT_BIN_RANGE,
+                severity=mmpf.SEV_ERROR,
+                rel_path=rel_path,
+                reason=r_viol,
+                suggestion="请检查数值字段是否超出二进制存储范围。",
+                export_line=r_viol,
+            )
 
     for rel_path, (cand_bf, _werr) in sorted(unser_map.items()):
         if rel_path not in parsed_map:
@@ -5462,11 +5786,30 @@ def validate_merged_outputs_standalone(
     # 2. Growth.bin duplicate category check (case-insensitive logical path match)
     growth_rel_key = _find_rel_by_lower(parsed_map, "gamedata/growth.bin")
     growth_bf = parsed_map.get(growth_rel_key) if growth_rel_key is not None else None
-    if growth_bf is not None:
+    if growth_bf is not None and growth_rel_key is not None:
         g_dups = ma.validate_growth_list_categories(growth_bf)
         for d in g_dups:
-            errors.append(
-                f"{growth_rel_key} [成長リスト/{d['group']}] 字段「カテゴリ」存在重复类别：{d['row']} (x{d['count']})"
+            grp_name = str(d.get("group") or "")
+            row_val = str(d.get("row") or "")
+            line = (
+                f"{growth_rel_key} [成長リスト/{grp_name}] 字段「カテゴリ」存在重复类别：{row_val} (x{d['count']})"
+            )
+            errors.append(line)
+            cids = c_index.find_bin_group_field_conflicts(growth_rel_key, "成長リスト", grp_name, "カテゴリ", cat_val=row_val)
+            _emit_diag(
+                category=mmpf.CAT_GROWTH_DUPLICATE,
+                severity=mmpf.SEV_ERROR,
+                rel_path=growth_rel_key,
+                table="成長リスト",
+                group=grp_name,
+                object_key=row_val,
+                object_display=f"成長リスト/{grp_name}",
+                field="カテゴリ",
+                raw_ref_value=row_val,
+                reason=line,
+                candidate_conflict_ids=cids,
+                suggestion=_sugg_for_cids(cids),
+                export_line=line,
             )
 
     # 3. Person.bin + Reliance.bin coordinated post-merge integrity (with all conflicts resolved)
@@ -5484,14 +5827,32 @@ def validate_merged_outputs_standalone(
         try:
             return view.resolve_vanilla_bin_strict(gd_rel)
         except MergeValidationError as exc:
-            errors.append(f"{context}失败：{exc}")
+            line = f"{context}失败：{exc}"
+            errors.append(line)
+            _emit_diag(
+                category=mmpf.CAT_COMPANION_DEP,
+                severity=mmpf.SEV_ERROR,
+                rel_path=f"GameData/{gd_rel}",
+                reason=line,
+                suggestion="请检查依赖 BIN 文件是否存在或可正常解析。",
+                export_line=line,
+            )
             return None
 
     def _resolve_vanilla_strict(gd_rel: str, *, context: str) -> gb.BinFile | None:
         try:
             return view.resolve_vanilla_bin_strict(gd_rel)
         except MergeValidationError as exc:
-            errors.append(f"{context}失败：{exc}")
+            line = f"{context}失败：{exc}"
+            errors.append(line)
+            _emit_diag(
+                category=mmpf.CAT_COMPANION_DEP,
+                severity=mmpf.SEV_ERROR,
+                rel_path=f"GameData/{gd_rel}",
+                reason=line,
+                suggestion="请检查原版基线依赖 BIN 文件是否完整。",
+                export_line=line,
+            )
             return None
 
     def _resolve_table_ids_strict(
@@ -5545,9 +5906,47 @@ def validate_merged_outputs_standalone(
                 person_conflict_fields=set(),
             )
             for rkey, reason in pb_list:
-                errors.append(f"{p_err_rel} [{rkey}] {reason}{_hint(rkey)}")
+                cids = c_index.find_bin_ref_conflicts(p_err_rel, "個人", "", rkey, 0, "", target_kind="PID", raw_ref=rkey)
+                if not cids:
+                    cids = c_index.find_def_catalog_conflicts("PID", rkey)
+                hint_s = _hint_for_cids(cids) if cids else _hint(rkey)
+                line = f"{p_err_rel} [{rkey}] {reason}{hint_s}"
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_PERSON_RELIANCE,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=p_err_rel,
+                    table="個人",
+                    object_key=rkey,
+                    object_display=f"個人/{rkey}",
+                    raw_ref_value=rkey,
+                    target_kind="PID",
+                    reason=reason,
+                    candidate_conflict_ids=cids,
+                    suggestion=_sugg_for_cids(cids),
+                    export_line=line,
+                )
             for rkey, reason in rb_list:
-                errors.append(f"{r_err_rel} [{rkey}] {reason}{_hint(rkey)}")
+                cids = c_index.find_bin_ref_conflicts(r_err_rel, "支援一覧", "", rkey, 0, "", target_kind="REL_RID", raw_ref=rkey)
+                if not cids:
+                    cids = c_index.find_def_catalog_conflicts("REL_RID", rkey)
+                hint_s = _hint_for_cids(cids) if cids else _hint(rkey)
+                line = f"{r_err_rel} [{rkey}] {reason}{hint_s}"
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_PERSON_RELIANCE,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=r_err_rel,
+                    table="支援一覧",
+                    object_key=rkey,
+                    object_display=f"支援一覧/{rkey}",
+                    raw_ref_value=rkey,
+                    target_kind="REL_RID",
+                    reason=reason,
+                    candidate_conflict_ids=cids,
+                    suggestion=_sugg_for_cids(cids),
+                    export_line=line,
+                )
 
     # 4. Layered final vs vanilla ID catalogs (derived from unified ref registry; strict on corrupt present files)
     plan_lower = {k.lower() for k in plan.files}
@@ -5562,20 +5961,47 @@ def validate_merged_outputs_standalone(
                 plan.vanilla_root, plan.vanilla_gamedata, comp_rel
             )
             if dep_err is not None:
-                errors.append(f"核验 Dispos 引用依赖失败：{dep_err}")
+                line = f"核验 Dispos 引用依赖失败：{dep_err}"
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_COMPANION_DEP,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=comp_rel,
+                    reason=line,
+                    suggestion="请确认原版基线中的 Dispos 伴随依赖文件完整且路径合法。",
+                    export_line=line,
+                )
                 continue
             comp_name = Path(comp_rel).name
             eff_c_bf = _resolve_effective_strict(comp_name, context=f"校验 Dispos 有效依赖 {comp_rel}")
             if eff_c_bf is not None:
                 miss_eff = [tn for tn in req_tbls if eff_c_bf.table(tn) is None]
                 if miss_eff:
-                    errors.append(f"Dispos 有效依赖 {comp_rel} 缺少必要定义表：{miss_eff}")
+                    line = f"Dispos 有效依赖 {comp_rel} 缺少必要定义表：{miss_eff}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=comp_rel,
+                        reason=line,
+                        suggestion="请检查合并结果或源 Mod 中对应依赖表的结构。",
+                        export_line=line,
+                    )
             if vp_chk is not None:
                 van_c_bf = _resolve_vanilla_strict(comp_name, context=f"校验 Dispos 原版依赖 {comp_rel}")
                 if van_c_bf is not None:
                     miss_van = [tn for tn in req_tbls if van_c_bf.table(tn) is None]
                     if miss_van:
-                        errors.append(f"Dispos 原版依赖 {comp_rel} 缺少必要定义表：{miss_van}")
+                        line = f"Dispos 原版依赖 {comp_rel} 缺少必要定义表：{miss_van}"
+                        errors.append(line)
+                        _emit_diag(
+                            category=mmpf.CAT_COMPANION_DEP,
+                            severity=mmpf.SEV_ERROR,
+                            rel_path=comp_rel,
+                            reason=line,
+                            suggestion="请检查原版基线中对应依赖表的结构。",
+                            export_line=line,
+                        )
 
     need_sids = bool(touched_lower & _target_kind_touched_files("SID")) or dispos_ref_touched or bool(abandoned.get("SID"))
     need_iids = bool(touched_lower & _target_kind_touched_files("IID")) or dispos_ref_touched or bool(abandoned.get("IID"))
@@ -5645,6 +6071,8 @@ def validate_merged_outputs_standalone(
         final_job_bf = _resolve_effective_strict("Job.bin", context="校验 Job.bin 引用完整性")
         van_job_bf = _resolve_vanilla_strict("Job.bin", context="读取原版 Job.bin")
         if final_job_bf is not None:
+            job_inherited = "gamedata/job.bin" not in parsed_lower_init
+            j_diags: list[dict[str, Any]] = []
             j_errs, j_warns = _validate_job_bin_standalone(
                 final_job_bf,
                 van_job_bf,
@@ -5654,19 +6082,80 @@ def validate_merged_outputs_standalone(
                 van_iids=van_iids,
                 final_pids=final_pids,
                 van_pids=van_pids,
+                diag_records_out=j_diags,
             )
-            for je in j_errs:
-                tok = je.rsplit("：", 1)[-1].strip() if "：" in je else ""
-                errors.append(f"{je}{_hint(tok)}")
+            for jd in j_diags:
+                je = str(jd["message"])
+                tok = str(jd["token"] or "")
+                tkind = str(jd["target_kind"] or "")
+                if jd["severity"] == mmpf.SEV_WARNING:
+                    _emit_diag(
+                        category=str(jd["category"]),
+                        severity=mmpf.SEV_WARNING,
+                        rel_path=str(jd["rel_path"]),
+                        table=str(jd["table"]),
+                        group=str(jd["group"]),
+                        object_key=str(jd["row_key"]),
+                        object_display=str(jd["obj_display"]),
+                        field=str(jd["field"]),
+                        raw_ref_value=tok,
+                        target_kind=tkind,
+                        reason=je,
+                        inherited_source=job_inherited,
+                        inherited_note="原版 Job.bin 已存在的历史缺失引用（不阻断导出）。",
+                        suggestion="原版原有缺失引用，仅作提示。",
+                        export_line=je,
+                    )
+                    continue
+                cids = c_index.find_bin_ref_conflicts(
+                    str(jd["rel_path"]),
+                    str(jd["table"]),
+                    str(jd["group"]),
+                    str(jd["row_key"]),
+                    int(jd["excel_row"] or 0),
+                    str(jd["field"]),
+                    row_id=str(jd.get("row_id") or ""),
+                    target_kind=tkind,
+                    raw_ref=tok,
+                )
+                hint_s = _hint_for_cids(cids) if cids else ""
+                line = f"{je}{hint_s}"
+                errors.append(line)
+                _emit_diag(
+                    category=str(jd["category"]),
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=str(jd["rel_path"]),
+                    table=str(jd["table"]),
+                    group=str(jd["group"]),
+                    object_key=str(jd["row_key"]),
+                    object_display=str(jd["obj_display"]),
+                    field=str(jd["field"]),
+                    raw_ref_value=tok,
+                    target_kind=tkind,
+                    reason=je,
+                    candidate_conflict_ids=cids,
+                    inherited_source=job_inherited,
+                    inherited_note=("引用来自未在本批修改的原版 Job.bin。" if job_inherited else ""),
+                    suggestion=_sugg_for_cids(cids, inherited=job_inherited, target_kind=tkind),
+                    export_line=line,
+                )
             warnings.extend(j_warns)
 
     # If a BIN failed write_bin due to unresolvable ref (e.g. Job.bin ref field), keep fallback error if none emitted
     for rel_path, (_cand_bf, werr) in sorted(unser_map.items()):
         if not any(rel_path in e for e in errors):
-            errors.append(f"{rel_path} 内部指针引用无效，无法序列化：{werr}")
+            line = f"{rel_path} 内部指针引用无效，无法序列化：{werr}"
+            errors.append(line)
+            _emit_diag(
+                category=mmpf.CAT_BIN_SERIALIZE,
+                severity=mmpf.SEV_ERROR,
+                rel_path=rel_path,
+                reason=line,
+                suggestion="请检查该文件内被删除或无效的内部引用。",
+                export_line=line,
+            )
 
     # 6. Unified confirmed cross-file reference validation (Item*, Person, Reliance, Skill*, Legion, Costume, Growth)
-    # Uses explicit field -> target type mapping & row-key / multiset Counter allowance (never matches plain text like 名前).
     _catalog_by_kind: dict[str, tuple[set[str] | None, set[str] | None, set[str], frozenset[str], str]] = {
         "SID": (final_sids, van_sids, deleted_sids, mgs._SKILL_SENTINELS, "特技 SID"),
         "IID": (final_iids, van_iids, deleted_iids, mgs._ITEM_SENTINELS, "道具 IID"),
@@ -5696,6 +6185,7 @@ def validate_merged_outputs_standalone(
         *,
         valid_ids: set[str] | None,
         van_ids: set[str] | None,
+        target_kind: str,
         sentinels: frozenset[str],
         target_label: str,
         ignore_self_key: bool = False,
@@ -5713,15 +6203,17 @@ def validate_merged_outputs_standalone(
         van_exact: collections.Counter[tuple[str, ...]] = collections.Counter()
         van_scope: collections.Counter[tuple[str, str, str]] = collections.Counter()
         if vtbl is not None:
-            for _o, vf, vtok, vscope, vak in _iter_table_row_ref_entries(
+            for _tn, _gn, _rk, _er, _o, vf, vtok, vscope, vak in _iter_table_row_ref_entries_structured(
                 vtbl, fields, sentinels, ignore_self_key=ignore_self_key
             ):
                 if van_ids is None or vtok not in van_ids:
                     van_exact[vak] += 1
                     van_scope[(vscope, vf, vtok)] += 1
         van_exact_scopes = {ak[1] for ak in van_exact if ak and ak[0] in ("key", "erow")}
-        err_rel = _find_rel_by_lower(parsed_map, f"gamedata/{fname}".lower()) or f"GameData/{fname}"
-        for obj, fn, tok, scope, ak in _iter_table_row_ref_entries(
+        parsed_match = _find_rel_by_lower(parsed_map, f"gamedata/{fname}".lower())
+        err_rel = parsed_match or f"GameData/{fname}"
+        is_inherited = parsed_match is None
+        for tn, gn, rkey, er_num, obj, fn, tok, scope, ak in _iter_table_row_ref_entries_structured(
             tbl, fields, sentinels, ignore_self_key=ignore_self_key
         ):
             if tok in valid_ids:
@@ -5734,7 +6226,40 @@ def validate_merged_outputs_standalone(
                 elif van_scope[(scope, fn, tok)] > 0:
                     van_scope[(scope, fn, tok)] -= 1
                     continue
-            errors.append(f"{err_rel} [{obj}] 字段「{fn}」引用了不存在的{target_label}：{tok}{_hint(tok)}")
+            was_in_van = bool(van_ids is not None and tok in van_ids)
+            is_anon_or_group_key = (not rkey) or rkey == ">" or rkey == gn
+            if is_anon_or_group_key and er_num > 0:
+                diag_obj_key = f"shop_er:{er_num}" if tn == "店" else f"er:{er_num}"
+                diag_row_id = diag_obj_key
+            else:
+                diag_obj_key = rkey or (f"er:{er_num}" if er_num > 0 else obj)
+                diag_row_id = ""
+            cids = c_index.find_bin_ref_conflicts(
+                err_rel, tn, gn, rkey, er_num, fn,
+                row_id=diag_row_id, target_kind=target_kind, raw_ref=tok,
+            )
+            hint_s = _hint_for_cids(cids) if cids else ""
+            base_msg = f"{err_rel} [{obj}] 字段「{fn}」引用了不存在的{target_label}：{tok}"
+            line = f"{base_msg}{hint_s}"
+            errors.append(line)
+            _emit_diag(
+                category=(mmpf.CAT_DELETED_REF if was_in_van else mmpf.CAT_MISSING_REF),
+                severity=mmpf.SEV_ERROR,
+                rel_path=err_rel,
+                table=tn,
+                group=gn,
+                object_key=diag_obj_key,
+                object_display=obj,
+                field=fn,
+                raw_ref_value=tok,
+                target_kind=target_kind,
+                reason=base_msg,
+                candidate_conflict_ids=cids,
+                inherited_source=is_inherited,
+                inherited_note=(f"引用来自未在本批修改的原版继承文件 {err_rel}。" if is_inherited else ""),
+                suggestion=_sugg_for_cids(cids, inherited=is_inherited, target_kind=target_kind),
+                export_line=line,
+            )
 
     for ref_fnames, tbl_name, ref_flds, target_kind, ign_self in _CONFIRMED_REF_SPECS:
         if "Job.bin" in ref_fnames:
@@ -5753,12 +6278,68 @@ def validate_merged_outputs_standalone(
                     ref_flds,
                     valid_ids=valid_ids,
                     van_ids=van_ids,
+                    target_kind=target_kind,
                     sentinels=sentinels,
                     target_label=tgt_label,
                     ignore_self_key=ign_self,
                 )
 
-    # 9. Dispos/*.bin newly-introduced missing Person / Item / Ride / Legion / AI-arg (PID/IID/SID) references
+    # 9. Dispos/*.bin (and GameData/Dispos/sub/*.bin generic ref check) newly-introduced missing refs
+    def _emit_dispos_ref_err(
+        rel_path: str,
+        grp_name: str,
+        er_num: int,
+        obj: str,
+        field_name: str,
+        tgt_kind: str,
+        tgt_label: str,
+        tok: str,
+        *,
+        is_ai: bool,
+        is_deleted: bool,
+        inherited: bool,
+        ai_behavior: str = "",
+        ai_slot: int = 0,
+    ) -> None:
+        is_direct = mmd.is_dispos_rel_path(rel_path)
+        if is_direct:
+            cids = c_index.find_dispos_conflicts(
+                rel_path, grp_name, er_num, field_name, target_kind=tgt_kind, raw_ref=tok
+            )
+        else:
+            cids = c_index.find_bin_ref_conflicts(
+                rel_path, "配置", grp_name, "", er_num, field_name, target_kind=tgt_kind, raw_ref=tok
+            )
+        hint_s = _hint_for_cids(cids) if cids else ""
+        verb = "已删除" if is_deleted else "不存在"
+        base_msg = f"{rel_path} [{obj}] 字段「{field_name}」引用了{verb}的{tgt_label}：{tok}"
+        line = f"{base_msg}{hint_s}"
+        errors.append(line)
+        extra_note = ""
+        if inherited:
+            extra_note = f"引用来自未在本批修改的原版继承文件 {rel_path}。"
+        if is_ai and ai_behavior:
+            ai_note = f"（AI 行为 {ai_behavior} 参数槽 #{ai_slot}）"
+            extra_note = f"{extra_note} {ai_note}".strip()
+        _emit_diag(
+            category=(mmpf.CAT_DISPOS_AI_REF if is_ai else (mmpf.CAT_DELETED_REF if is_deleted else mmpf.CAT_DISPOS_REF)),
+            severity=mmpf.SEV_ERROR,
+            rel_path=rel_path,
+            table="配置",
+            group=grp_name,
+            object_key=(f"er:{er_num}" if er_num > 0 else obj),
+            object_display=obj,
+            field=field_name,
+            raw_ref_value=tok,
+            target_kind=tgt_kind,
+            reason=f"{base_msg}{' ' + ai_note if (is_ai and ai_behavior) else ''}",
+            candidate_conflict_ids=cids,
+            inherited_source=inherited,
+            inherited_note=extra_note,
+            suggestion=_sugg_for_cids(cids, inherited=inherited, target_kind=tgt_kind),
+            export_line=line,
+        )
+
     if (
         final_pids is not None
         or final_iids is not None
@@ -5777,8 +6358,6 @@ def validate_merged_outputs_standalone(
             van_gmap = {g.name: g for g in vdt.groups} if vdt is not None else {}
             for grp in dt.groups:
                 vgrp = van_gmap.get(grp.name)
-                # Build reliable excel_row -> vanilla row mapping so historical invalid-ref allowances
-                # strictly follow the original row identity and NEVER shift by `idx` or leak to new rows.
                 vgrp_rows = vgrp.rows if vgrp is not None else []
                 v_erows = [int(getattr(vr, "excel_row", 0) or 0) for vr in vgrp_rows]
                 g_erows = [int(getattr(gr, "excel_row", 0) or 0) for gr in grp.rows]
@@ -5790,10 +6369,7 @@ def validate_merged_outputs_standalone(
                     {int(vr.excel_row): vr for vr in vgrp_rows} if use_erow_identity else None
                 )
                 for idx, row in enumerate(grp.rows):
-                    if vrow_by_erow is not None:
-                        vrow = vrow_by_erow.get(int(row.excel_row))
-                    else:
-                        vrow = None
+                    vrow = vrow_by_erow.get(int(row.excel_row)) if vrow_by_erow is not None else None
                     er_num = int(getattr(row, "excel_row", 0) or 0)
                     obj = f"配置/{grp.name}[行{er_num}]" if er_num > 0 else f"配置/{grp.name}[#{idx}]"
                     if final_pids is not None:
@@ -5801,26 +6377,26 @@ def validate_merged_outputs_standalone(
                         van_pid = str(vrow.values.get("個人", "") or "") if vrow is not None else ""
                         if cur_pid and cur_pid not in _PERSON_SENTINELS and cur_pid not in final_pids:
                             if not (vrow is not None and cur_pid == van_pid and (van_pids is None or cur_pid not in van_pids)):
-                                errors.append(f"{rel_path} [{obj}] 字段「個人」引用了不存在的角色 PID：{cur_pid}{_hint(cur_pid)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "個人", "PID", "角色 PID", cur_pid, is_ai=False, is_deleted=False, inherited=False)
                     if final_iids is not None:
                         for ik, _dk in mc.ITEM_SLOTS:
                             cur_it = str(row.values.get(ik, "") or "")
                             van_it = str(vrow.values.get(ik, "") or "") if vrow is not None else ""
                             if cur_it and cur_it not in mgs._ITEM_SENTINELS and cur_it not in final_iids:
                                 if not (vrow is not None and cur_it == van_it and (van_iids is None or cur_it not in van_iids)):
-                                    errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了不存在的道具 IID：{cur_it}{_hint(cur_it)}")
+                                    _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, ik, "IID", "道具 IID", cur_it, is_ai=False, is_deleted=False, inherited=False)
                     if final_rids is not None:
                         cur_rid = str(row.values.get("乗り物", "") or "")
                         van_rid = str(vrow.values.get("乗り物", "") or "") if vrow is not None else ""
                         if cur_rid and cur_rid not in mgs._RIDE_SENTINELS and cur_rid not in final_rids:
                             if not (vrow is not None and cur_rid == van_rid and (van_rids is None or cur_rid not in van_rids)):
-                                errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了不存在的坐骑 RID：{cur_rid}{_hint(cur_rid)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "乗り物", "RID", "坐骑 RID", cur_rid, is_ai=False, is_deleted=False, inherited=False)
                     if final_legion_ids is not None:
                         cur_lid = str(row.values.get("軍団兵", "") or "")
                         van_lid = str(vrow.values.get("軍団兵", "") or "") if vrow is not None else ""
                         if cur_lid and cur_lid not in mgs._LEGION_SENTINELS and cur_lid not in final_legion_ids:
                             if not (vrow is not None and cur_lid == van_lid and (van_legion_ids is None or cur_lid not in van_legion_ids)):
-                                errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了不存在的军团兵 LID：{cur_lid}{_hint(cur_lid)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "軍団兵", "LID", "军团兵 LID", cur_lid, is_ai=False, is_deleted=False, inherited=False)
                     vrow_ai_allow: collections.Counter[tuple[str, str, str, int, str, str]] = collections.Counter()
                     if vrow is not None:
                         for v_actf, v_actn, v_af, v_si, v_tk, v_tok in _iter_dispos_ai_arg_refs_detailed(vrow):
@@ -5836,7 +6412,11 @@ def validate_merged_outputs_standalone(
                             if vrow_ai_allow[allow_key] > 0:
                                 vrow_ai_allow[allow_key] -= 1
                                 continue
-                        errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了不存在的{tgt_label}：{tok}{_hint(tok)}")
+                        _emit_dispos_ref_err(
+                            rel_path, grp.name, er_num, obj, arg_f, tk, tgt_label, tok,
+                            is_ai=True, is_deleted=False, inherited=False,
+                            ai_behavior=act_n, ai_slot=slot_i,
+                        )
 
         # 9b. When vanilla PIDs / IIDs / RIDs / LIDs / SIDs were deleted, strictly verify ALL unmodified vanilla Dispos/*.bin
         if deleted_pids or deleted_iids or deleted_rids or deleted_lids or deleted_sids:
@@ -5845,7 +6425,16 @@ def validate_merged_outputs_standalone(
             for scan_err in list(plan.vanilla_dispos_scan_errors) + view._van_index.dispos_scan_issues():
                 if scan_err not in seen_d_scan_err:
                     seen_d_scan_err.add(scan_err)
-                    errors.append(f"核验已删除定义的出击配置反向引用失败：{scan_err}")
+                    line = f"核验已删除定义的出击配置反向引用失败：{scan_err}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path="GameData/Dispos",
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
+                    )
 
             live_dispos = dict(view._van_index.iter_matching(_is_dispos_bin))
             all_dispos_rels = sorted(set(live_dispos) | set(plan.vanilla_dispos_rels))
@@ -5858,12 +6447,30 @@ def validate_merged_outputs_standalone(
                         plan.vanilla_root, plan.vanilla_gamedata, rel_path, van_index=view._van_index
                     )
                 if dp is None or not dp.is_file():
-                    errors.append(f"{rel_path} 在核验已删除定义的反向引用时缺失或无法访问")
+                    line = f"{rel_path} 在核验已删除定义的反向引用时缺失或无法访问"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=rel_path,
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
+                    )
                     continue
                 try:
                     vbf = gb.read_bin(dp)
                 except Exception as exc:
-                    errors.append(f"{rel_path} 在核验已删除定义的反向引用时读取或解析失败：{exc}")
+                    line = f"{rel_path} 在核验已删除定义的反向引用时读取或解析失败：{exc}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_BIN_FORMAT,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=rel_path,
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
+                    )
                     continue
                 vdt = vbf.table("配置")
                 if vdt is None:
@@ -5875,27 +6482,27 @@ def validate_merged_outputs_standalone(
                         if deleted_pids:
                             pid = str(row.values.get("個人", "") or "")
                             if pid in deleted_pids:
-                                errors.append(f"{rel_path} [{obj}] 字段「個人」引用了已删除的角色 PID：{pid}{_hint(pid)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "個人", "PID", "角色 PID", pid, is_ai=False, is_deleted=True, inherited=True)
                         if deleted_iids:
                             for ik, _dk in mc.ITEM_SLOTS:
                                 it = str(row.values.get(ik, "") or "")
                                 if it in deleted_iids:
-                                    errors.append(f"{rel_path} [{obj}] 字段「{ik}」引用了已删除的道具 IID：{it}{_hint(it)}")
+                                    _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, ik, "IID", "道具 IID", it, is_ai=False, is_deleted=True, inherited=True)
                         if deleted_rids:
                             rid = str(row.values.get("乗り物", "") or "")
                             if rid in deleted_rids:
-                                errors.append(f"{rel_path} [{obj}] 字段「乗り物」引用了已删除的坐骑 RID：{rid}{_hint(rid)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "乗り物", "RID", "坐骑 RID", rid, is_ai=False, is_deleted=True, inherited=True)
                         if deleted_lids:
                             lid = str(row.values.get("軍団兵", "") or "")
                             if lid in deleted_lids:
-                                errors.append(f"{rel_path} [{obj}] 字段「軍団兵」引用了已删除的军团兵 LID：{lid}{_hint(lid)}")
-                        for arg_f, tk, tok in _iter_dispos_ai_arg_refs(row):
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "軍団兵", "LID", "军团兵 LID", lid, is_ai=False, is_deleted=True, inherited=True)
+                        for act_f, act_n, arg_f, slot_i, tk, tok in _iter_dispos_ai_arg_refs_detailed(row):
                             if tk == "PID" and tok in deleted_pids:
-                                errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了已删除的角色 PID：{tok}{_hint(tok)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, arg_f, "PID", "角色 PID", tok, is_ai=True, is_deleted=True, inherited=True, ai_behavior=act_n, ai_slot=slot_i)
                             elif tk == "IID" and tok in deleted_iids:
-                                errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了已删除的道具 IID：{tok}{_hint(tok)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, arg_f, "IID", "道具 IID", tok, is_ai=True, is_deleted=True, inherited=True, ai_behavior=act_n, ai_slot=slot_i)
                             elif tk == "SID" and tok in deleted_sids:
-                                errors.append(f"{rel_path} [{obj}] 字段「{arg_f}」引用了已删除的特技 SID：{tok}{_hint(tok)}")
+                                _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, arg_f, "SID", "特技 SID", tok, is_ai=True, is_deleted=True, inherited=True, ai_behavior=act_n, ai_slot=slot_i)
 
     # 10. Terrain TID reference validation against final effective Terrain.bin
     parsed_lower_all = {k.lower() for k in parsed_map}
@@ -5908,75 +6515,194 @@ def validate_merged_outputs_standalone(
             try:
                 van_tbin_bf = view.resolve_vanilla_bin_strict("Terrain.bin")
             except MergeValidationError as exc:
-                errors.append(str(exc))
+                line = str(exc)
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_COMPANION_DEP,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path="GameData/Terrain.bin",
+                    reason=line,
+                    export_line=line,
+                )
                 van_tbin_bf = None
             else:
                 if van_tbin_bf is not None:
                     vtbl = van_tbin_bf.table("地形属性")
                     van_tids = {r.key for r in vtbl.rows if r.key} if vtbl is not None else None
                     if vtbl is None:
-                        errors.append("原版 Terrain.bin 缺少「地形属性」定义表，无法确认地形定义是否被删除")
+                        line = "原版 Terrain.bin 缺少「地形属性」定义表，无法确认地形定义是否被删除"
+                        errors.append(line)
+                        _emit_diag(
+                            category=mmpf.CAT_COMPANION_DEP,
+                            severity=mmpf.SEV_ERROR,
+                            rel_path="GameData/Terrain.bin",
+                            table="地形属性",
+                            reason=line,
+                            export_line=line,
+                        )
                 elif tbin_plan is not None and tbin_plan.in_vanilla:
-                    errors.append("原版 Terrain.bin 已缺失或无法访问，无法确认地形定义是否被删除")
+                    line = "原版 Terrain.bin 已缺失或无法访问，无法确认地形定义是否被删除"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path="GameData/Terrain.bin",
+                        table="地形属性",
+                        reason=line,
+                        export_line=line,
+                    )
             if final_tids is None and (tbin_plan is not None and tbin_plan.in_vanilla):
-                errors.append("合并后的 Terrain.bin 缺少「地形属性」定义表，无法完成地形引用完整性校验")
+                line = "合并后的 Terrain.bin 缺少「地形属性」定义表，无法完成地形引用完整性校验"
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_COMPANION_DEP,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path="GameData/Terrain.bin",
+                    table="地形属性",
+                    reason=line,
+                    export_line=line,
+                )
         else:
             van_tids = view.resolve_table_ids(("Terrain.bin",), "地形属性", vanilla_only=True)
         deleted_tids = (van_tids - final_tids) if (van_tids is not None and final_tids is not None) else set()
 
-        def _record_deleted_tid_refs(rel_path: str, refs: list[tuple[str, str]]) -> None:
-            per_tid_first: dict[str, str] = {}
+        def _record_deleted_tid_refs(
+            rel_path: str,
+            refs_struct: list[tuple[str, str, str, str, str]],
+            *,
+            inherited: bool,
+        ) -> None:
+            per_tid_first: dict[str, tuple[str, str, str, str]] = {}
             per_tid_cnt: dict[str, int] = {}
-            for loc_str, tid in refs:
+            per_tid_cids: dict[str, list[str]] = {}
+            for scope_gk, row_id, layer, loc_str, tid in refs_struct:
                 if tid in deleted_tids:
-                    per_tid_first.setdefault(tid, loc_str)
+                    per_tid_first.setdefault(tid, (scope_gk, row_id, layer, loc_str))
                     per_tid_cnt[tid] = per_tid_cnt.get(tid, 0) + 1
+                    cell_cids = c_index.find_terrain_conflicts(rel_path, scope_gk, row_id, layer, tid=tid)
+                    if cell_cids:
+                        bucket = per_tid_cids.setdefault(tid, [])
+                        for cid in cell_cids:
+                            if cid not in bucket:
+                                bucket.append(cid)
             for tid in sorted(per_tid_first):
                 cnt = per_tid_cnt[tid]
-                first_loc = per_tid_first[tid]
+                scope_gk, row_id, layer, first_loc = per_tid_first[tid]
                 if cnt == 1:
-                    errors.append(
+                    line = (
                         f"{rel_path} [{first_loc}] 引用了已在 Terrain.bin「地形属性」表中删除的地形 ID：{tid}"
                     )
                 else:
-                    errors.append(
+                    line = (
                         f"{rel_path} [{first_loc}] 等共 {cnt} 处引用了已在 Terrain.bin「地形属性」表中删除的地形 ID：{tid}"
                     )
+                errors.append(line)
+                cids = tuple(per_tid_cids.get(tid, ()))
+                _emit_diag(
+                    category=mmpf.CAT_TERRAIN_DELETED_TID,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=rel_path,
+                    table="地形",
+                    group=scope_gk,
+                    object_key=row_id,
+                    object_display=first_loc,
+                    field=layer,
+                    field_display=mmt._LAYER_LABELS.get(layer, layer),
+                    raw_ref_value=tid,
+                    target_kind="TID",
+                    reason=line,
+                    candidate_conflict_ids=cids,
+                    inherited_source=inherited,
+                    inherited_note=(f"引用来自未在本批修改的原版地形文件 {rel_path}。" if inherited else ""),
+                    suggestion=_sugg_for_cids(cids, inherited=inherited, target_kind="TID"),
+                    export_line=line,
+                )
 
         unk_export_entries: list[tuple[str, str, str]] = []
+        unk_struct_locs: dict[tuple[str, str], list[tuple[str, str, str, str]]] = {}
         staged_terr_map = staged_terrains or {}
         for rel_path, (build_res, _vp) in sorted(staged_terr_map.items()):
+            refs_s_cached: list[tuple[str, str, str, str, str]] | None = None
             if deleted_tids:
-                refs = mmt.collect_terrain_tid_references(
+                refs_s_cached = _collect_terrain_tid_refs_structured(
                     build_res.expected_doc,
                     modified_out_of_view_slots=build_res.modified_out_of_view_slots,
                     include_all_out_of_view=build_res.is_new_file,
                 )
-                _record_deleted_tid_refs(rel_path, refs)
-            if final_tids is not None:
-                for loc_str, tid in build_res.introduced_tids:
-                    if not tid or tid in final_tids or tid in deleted_tids:
-                        continue
-                    unk_export_entries.append((rel_path, loc_str, tid))
+                _record_deleted_tid_refs(rel_path, refs_s_cached, inherited=False)
+            if final_tids is not None and build_res.introduced_tids:
+                intro_set = {
+                    (loc_s, tid) for loc_s, tid in build_res.introduced_tids
+                    if tid and tid not in final_tids and tid not in deleted_tids
+                }
+                if intro_set:
+                    if refs_s_cached is None:
+                        refs_s_cached = _collect_terrain_tid_refs_structured(
+                            build_res.expected_doc,
+                            modified_out_of_view_slots=build_res.modified_out_of_view_slots,
+                            include_all_out_of_view=build_res.is_new_file,
+                        )
+                    struct_by_loc_tid: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+                    for sgk, rid, lyr, ls, t_val in refs_s_cached:
+                        struct_by_loc_tid.setdefault((ls, t_val), (sgk, rid, lyr, ls))
+                    for loc_str, tid in build_res.introduced_tids:
+                        if not tid or tid in final_tids or tid in deleted_tids:
+                            continue
+                        unk_export_entries.append((rel_path, loc_str, tid))
+                        hit_s = struct_by_loc_tid.get((loc_str, tid))
+                        if hit_s is not None:
+                            unk_struct_locs.setdefault((rel_path, tid), []).append(hit_s)
 
         if unk_export_entries:
             agg_w, det_w, _by_f = _aggregate_unknown_tid_warnings(unk_export_entries, verb="使用了")
             warnings.extend(agg_w)
             if warning_details_out is not None:
                 warning_details_out.extend(det_w)
+            unk_keys_sorted = sorted({(rp, tid) for rp, _ls, tid in unk_export_entries})
+            for (rel_w, tid_w), aw in zip(unk_keys_sorted, agg_w):
+                locs_w = unk_struct_locs.get((rel_w, tid_w), ())
+                w_cids_list: list[str] = []
+                for sgk, rid, lyr, _ls in locs_w:
+                    for cid in c_index.find_terrain_conflicts(rel_w, sgk, rid, lyr, tid=tid_w):
+                        if cid not in w_cids_list:
+                            w_cids_list.append(cid)
+                first_sgk, first_rid, first_lyr, first_loc = locs_w[0] if locs_w else ("", "", "", "")
+                _emit_diag(
+                    category=mmpf.CAT_TERRAIN_UNKNOWN_TID,
+                    severity=mmpf.SEV_WARNING,
+                    rel_path=rel_w,
+                    table="地形",
+                    group=first_sgk,
+                    object_key=first_rid,
+                    object_display=first_loc,
+                    field=first_lyr,
+                    field_display=mmt._LAYER_LABELS.get(first_lyr, first_lyr) if first_lyr else "",
+                    raw_ref_value=tid_w,
+                    target_kind="TID",
+                    reason=aw,
+                    candidate_conflict_ids=tuple(w_cids_list),
+                    suggestion="如为自定义地形请确认已在 Terrain.bin 收录；若非预期可检查对应 Mod 地形修改。",
+                    export_line=aw,
+                )
 
         # 10b. When vanilla TIDs were deleted from Terrain.bin, strictly verify all unchanged & inherited vanilla terrains
         if deleted_tids:
             staged_lower = {k.lower() for k in staged_terr_map}
             del_preview = ", ".join(sorted(deleted_tids)[:3])
 
-            # Fail closed on any vanilla Terrains/ directory scan or symlink issue (analysis or export stage)
             seen_scan_err: set[str] = set()
             for scan_err in list(plan.vanilla_terrain_scan_errors) + view._van_index.terrain_scan_issues():
                 if scan_err not in seen_scan_err:
                     seen_scan_err.add(scan_err)
-                    errors.append(
-                        f"核验已删除地形定义（{del_preview}）的反向引用失败：{scan_err}"
+                    line = f"核验已删除地形定义（{del_preview}）的反向引用失败：{scan_err}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path="GameData/Terrains",
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
                     )
 
             live_vanilla_terrains = dict(view._van_index.iter_matching(mmt.is_terrain_rel_path))
@@ -5990,33 +6716,61 @@ def validate_merged_outputs_standalone(
                         plan.vanilla_root, plan.vanilla_gamedata, rel_path, van_index=view._van_index
                     )
                 if tp is None or not tp.is_file():
-                    errors.append(
-                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时缺失或无法访问"
+                    line = f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时缺失或无法访问"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=rel_path,
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
                     )
                     continue
                 try:
                     raw_bytes = tp.read_bytes()
                 except OSError as exc:
-                    errors.append(
-                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时读取失败：{exc}"
+                    line = f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时读取失败：{exc}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=rel_path,
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
                     )
                     continue
                 try:
                     vdoc = mmt.parse_terrain_strict(raw_bytes, rel_path=rel_path, side_label="原版地形")
                 except mmt.TerrainBlockError as exc:
-                    errors.append(
-                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时解析失败：{exc.reason}"
+                    line = f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时解析失败：{exc.reason}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=rel_path,
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
                     )
                     continue
                 except Exception as exc:
-                    errors.append(
-                        f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时校验失败：{exc}"
+                    line = f"{rel_path} 在核验已删除地形定义（{del_preview}）的反向引用时校验失败：{exc}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=rel_path,
+                        reason=line,
+                        inherited_source=True,
+                        export_line=line,
                     )
                     continue
-                vrefs = mmt.collect_terrain_tid_references(mmt._parsed_to_expected(vdoc))
-                _record_deleted_tid_refs(rel_path, vrefs)
+                vrefs_s = _collect_terrain_tid_refs_structured(mmt._parsed_to_expected(vdoc))
+                _record_deleted_tid_refs(rel_path, vrefs_s, inherited=True)
 
-    # 4. Icon pack post-choice validation: Job `_Clr` layer integrity & final effective BIN reference integrity
+    # 11. Icon pack post-choice validation: Job `_Clr` layer integrity & final effective BIN reference integrity
     icon_targets: set[str] = set()
     if staged_icons:
         icon_targets.update(staged_icons.keys())
@@ -6024,29 +6778,46 @@ def validate_merged_outputs_standalone(
         icon_targets.update(plan.icon_baseline_records.keys())
 
     if plan.icon_job_pairs and any(mmi.icon_pack_kind(r) == "job" for r in icon_targets):
-        j_issues = mmi.evaluate_job_layer_integrity(plan.icon_job_pairs, choices or {})
+        j_issues = mmi.evaluate_job_layer_integrity(plan.icon_job_pairs, ch_map)
+        job_arc_rel = next((r for r in sorted(icon_targets) if mmi.icon_pack_kind(r) == "job"), mmi.ICON_JOB_ARC_REL)
         for ji in j_issues:
+            valid_cids = tuple(cid for cid in ji.conflict_ids if cid in plan.conflicts)
             if ji.severity == "blocker":
                 errors.append(ji.message)
+                _emit_diag(
+                    category=mmpf.CAT_ICON_JOB_LAYER,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=job_arc_rel,
+                    table="图标",
+                    group="Icon_Job",
+                    object_key=ji.clr_name or ji.base_name,
+                    object_display=f"{ji.base_name} / {ji.clr_name}",
+                    field="texture",
+                    raw_ref_value=ji.clr_name or ji.base_name,
+                    reason=ji.message,
+                    candidate_conflict_ids=valid_cids,
+                    suggestion=_sugg_for_cids(valid_cids),
+                    export_line=ji.message,
+                )
             else:
                 warnings.append(ji.message)
                 if warning_details_out is not None:
                     warning_details_out.append(ji.message)
-
-    def _icon_conflict_hint(key_lbl: str) -> str:
-        if not key_lbl:
-            return ""
-        hits: list[str] = []
-        for cid, citem in plan.conflicts.items():
-            if citem.table != "图标":
-                continue
-            rk = citem.row_key or ""
-            if rk == key_lbl or key_lbl in rk or rk.endswith(key_lbl):
-                ch = (choices or {}).get(cid)
-                hits.append(f"当前「{rk}」选了 {ch}" if ch else f"冲突「{rk}」待选")
-                if len(hits) >= 2:
-                    break
-        return "，".join(hits)
+                _emit_diag(
+                    category=mmpf.CAT_ICON_WARNING,
+                    severity=mmpf.SEV_WARNING,
+                    rel_path=job_arc_rel,
+                    table="图标",
+                    group="Icon_Job",
+                    object_key=ji.clr_name or ji.base_name,
+                    object_display=f"{ji.base_name} / {ji.clr_name}",
+                    field="texture",
+                    raw_ref_value=ji.clr_name or ji.base_name,
+                    reason=ji.message,
+                    candidate_conflict_ids=valid_cids,
+                    suggestion="请在图标对比预览中确认合成效果。",
+                    export_line=ji.message,
+                )
 
     for irel in sorted(icon_targets):
         pkind = mmi.icon_pack_kind(irel)
@@ -6064,14 +6835,32 @@ def validate_merged_outputs_standalone(
                     )
                     van_tex_names = frozenset(van_arc.bntx.texture_by_name.keys())
                 except Exception as exc:
-                    errors.append(f"{irel} 原版基线图标包读取失败，无法完成引用核验：{exc}")
+                    line = f"{irel} 原版基线图标包读取失败，无法完成引用核验：{exc}"
+                    errors.append(line)
+                    _emit_diag(
+                        category=mmpf.CAT_COMPANION_DEP,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=irel,
+                        table="图标",
+                        reason=line,
+                        export_line=line,
+                    )
                     continue
         else:
             rec = plan.icon_baseline_records.get(irel)
             if rec is None:
                 continue
             if rec.tier == "error":
-                errors.append(rec.error or f"{irel} 图标基线来源异常")
+                line = rec.error or f"{irel} 图标基线来源异常"
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_COMPANION_DEP,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=irel,
+                    table="图标",
+                    reason=line,
+                    export_line=line,
+                )
                 continue
             if not rec.exists or rec.resolved_path is None:
                 continue
@@ -6082,11 +6871,26 @@ def validate_merged_outputs_standalone(
                 van_tex_names = frozenset(van_arc.bntx.texture_by_name.keys())
                 fin_tex_names = van_tex_names
             except Exception as exc:
-                errors.append(f"{irel} 原版基线图标包读取失败，无法完成引用核验：{exc}")
+                line = f"{irel} 原版基线图标包读取失败，无法完成引用核验：{exc}"
+                errors.append(line)
+                _emit_diag(
+                    category=mmpf.CAT_COMPANION_DEP,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=irel,
+                    table="图标",
+                    reason=line,
+                    export_line=line,
+                )
                 continue
 
         if fin_tex_names is None:
             continue
+
+        def _icon_conflict_hint_exact(key_lbl: str, _irel: str = irel) -> str:
+            if not key_lbl:
+                return ""
+            exact_cids = c_index.find_icon_texture_conflicts(_irel, (key_lbl,))
+            return mmpf.format_icon_conflict_hint_exact(exact_cids, plan, ch_map)
 
         bin_pairs: list[tuple[str, str, bool, gb.BinFile | None, gb.BinFile | None]] = []
         for comp_rel, tbl_name, is_dlc in mmi.icon_companion_bins_for_rel(irel):
@@ -6096,6 +6900,13 @@ def validate_merged_outputs_standalone(
             )
             if dep_err is not None:
                 errors.append(dep_err)
+                _emit_diag(
+                    category=mmpf.CAT_COMPANION_DEP,
+                    severity=mmpf.SEV_ERROR,
+                    rel_path=comp_rel,
+                    reason=dep_err,
+                    export_line=dep_err,
+                )
                 continue
             van_bf = _resolve_vanilla_strict(gd_name, context=f"核验 {irel} 依赖表 {comp_rel}")
             fin_key = _find_rel_by_lower(parsed_map, comp_rel.lower())
@@ -6110,38 +6921,200 @@ def validate_merged_outputs_standalone(
                 van_tex_names,
                 fin_tex_names,
                 bin_pairs,
-                conflict_hint_fn=_icon_conflict_hint,
+                conflict_hint_fn=_icon_conflict_hint_exact,
             )
             errors.extend(i_errs)
             warnings.extend(i_warns)
             if warning_details_out is not None:
                 warning_details_out.extend(i_wdets)
+            if diagnostics_out is not None:
+                for iw in i_warns:
+                    _emit_diag(
+                        category=mmpf.CAT_ICON_WARNING,
+                        severity=mmpf.SEV_WARNING,
+                        rel_path=irel,
+                        table="图标",
+                        reason=iw,
+                        export_line=iw,
+                    )
+                if i_errs:
+                    # Collect exact structured diagnostics directly via mod_merge_icon resolver APIs (no regex)
+                    emitted_icon_struct = 0
+                    van_res_s = mmi._IsolatedIconArcResolver(irel, van_tex_names) if van_tex_names is not None else None
+                    fin_res_s = mmi._IsolatedIconArcResolver(irel, fin_tex_names)
+                    exp_field_name = "表示アイコン" if pkind == "skill" else "アイコン名"
 
-    if errors:
-        # Select representative errors across distinct referencing files/tables first so one noisy table cannot mask others
-        selected: list[str] = []
-        seen_idx: set[int] = set()
-        seen_buckets: set[str] = set()
-        for idx, e in enumerate(errors):
-            if len(selected) >= 12:
-                break
-            bkt = e.split("]", 1)[0]
-            if "/" in bkt and "[" in bkt:
-                file_part, inner = bkt.split("[", 1)
-                tbl_part = inner.split("/", 1)[0]
-                bkt = f"{file_part.strip()}|{tbl_part.strip()}"
-            if bkt not in seen_buckets:
-                seen_buckets.add(bkt)
-                seen_idx.add(idx)
-                selected.append(e)
-        for idx, e in enumerate(errors):
-            if len(selected) >= 12:
-                break
-            if idx not in seen_idx:
-                selected.append(e)
-        preview = "\n".join(f"• {e}" for e in selected)
-        tail = f"\n…等共 {len(errors)} 处校验错误" if len(errors) > 12 else ""
-        raise MergeValidationError(f"合并结果校验失败，已中止导出：\n{preview}{tail}")
+                    def _resolve_one_icon(
+                        res_s: mmi._IsolatedIconArcResolver,
+                        rid_s: str,
+                        vals_s: dict[str, Any],
+                    ) -> tuple[str | None, str, str]:
+                        if pkind == "item":
+                            return res_s.resolve_item_icon_detail(
+                                rid_s,
+                                icon_name=str(vals_s.get("アイコン名") or ""),
+                                kind=int(vals_s.get("種類", 15)),
+                                use=int(vals_s.get("用途", 0)),
+                                category=int(vals_s.get("カテゴリ", 0)),
+                                rarity=int(vals_s.get("レア度", 0)),
+                            )
+                        if pkind == "skill":
+                            return res_s.resolve_skill_icon_detail(
+                                rid_s,
+                                disp_icon=str(vals_s.get("表示アイコン") or ""),
+                                state_icon=str(vals_s.get("状態アイコン") or ""),
+                            )
+                        return res_s.resolve_job_icon_detail(
+                            rid_s,
+                            icon_name=str(vals_s.get("アイコン名") or ""),
+                            sex=int(vals_s.get("性別", 0)),
+                            arc_rel=mmi.ICON_JOB_ARC_REL,
+                        )
+                    for src_bin, tbl_name, is_dlc, v_bf, f_bf in bin_pairs:
+                        if v_bf is None and f_bf is None:
+                            continue
+                        if v_bf is not None:
+                            vt_c = v_bf.table(tbl_name)
+                            if vt_c is None:
+                                dlc_tag = "[DLC]" if is_dlc else ""
+                                msg_s = f"{src_bin}{dlc_tag} 原版依赖表已存在但缺少目标表「{tbl_name}」，无法完整校验图标引用"
+                                emitted_icon_struct += 1
+                                _emit_diag(
+                                    category=mmpf.CAT_COMPANION_DEP,
+                                    severity=mmpf.SEV_ERROR,
+                                    rel_path=src_bin,
+                                    table=tbl_name,
+                                    reason=msg_s,
+                                    export_line=msg_s,
+                                )
+                                continue
+                            v_sch_errs = mmi.validate_icon_table_schema(pkind, vt_c, src_bin, is_dlc=is_dlc, stage_label="原版")
+                            if v_sch_errs:
+                                for se in v_sch_errs:
+                                    emitted_icon_struct += 1
+                                    _emit_diag(
+                                        category=mmpf.CAT_COMPANION_DEP,
+                                        severity=mmpf.SEV_ERROR,
+                                        rel_path=src_bin,
+                                        table=tbl_name,
+                                        reason=se,
+                                        export_line=se,
+                                    )
+                                continue
+                        if f_bf is None:
+                            dlc_tag = "[DLC]" if is_dlc else ""
+                            msg_s = f"{src_bin}{dlc_tag} 原版依赖表存在但无法取得最终有效表，无法完整校验图标引用"
+                            emitted_icon_struct += 1
+                            _emit_diag(
+                                category=mmpf.CAT_COMPANION_DEP,
+                                severity=mmpf.SEV_ERROR,
+                                rel_path=src_bin,
+                                table=tbl_name,
+                                reason=msg_s,
+                                export_line=msg_s,
+                            )
+                            continue
+                        ft_c = f_bf.table(tbl_name)
+                        if ft_c is None:
+                            dlc_tag = "[DLC]" if is_dlc else ""
+                            msg_s = f"{src_bin}{dlc_tag} 最终依赖表已存在但缺少目标表「{tbl_name}」，无法完整校验图标引用"
+                            emitted_icon_struct += 1
+                            _emit_diag(
+                                category=mmpf.CAT_COMPANION_DEP,
+                                severity=mmpf.SEV_ERROR,
+                                rel_path=src_bin,
+                                table=tbl_name,
+                                reason=msg_s,
+                                export_line=msg_s,
+                            )
+                            continue
+                        f_sch_errs = mmi.validate_icon_table_schema(pkind, ft_c, src_bin, is_dlc=is_dlc, stage_label="最终")
+                        if f_sch_errs:
+                            for se in f_sch_errs:
+                                emitted_icon_struct += 1
+                                _emit_diag(
+                                    category=mmpf.CAT_COMPANION_DEP,
+                                    severity=mmpf.SEV_ERROR,
+                                    rel_path=src_bin,
+                                    table=tbl_name,
+                                    reason=se,
+                                    export_line=se,
+                                )
+                            continue
+                        v_rows_map = {str(vr.key): vr.values for vr in v_bf.table(tbl_name).rows if vr.key} if v_bf is not None else {}
+                        is_inh = _find_rel_by_lower(parsed_map, src_bin.lower()) is None
+                        for row in ft_c.rows:
+                            rid = str(row.key or "")
+                            if not rid:
+                                continue
+                            f_tex, f_mode, f_miss = _resolve_one_icon(fin_res_s, rid, row.values)
+                            f_exp_tok = mmi._row_explicit_token(pkind, row.values)
+                            vvals = v_rows_map.get(rid)
+                            if vvals is not None:
+                                v_exp_tok = mmi._row_explicit_token(pkind, vvals)
+                                v_tex, v_mode, _vm = (
+                                    _resolve_one_icon(van_res_s, rid, vvals)
+                                    if van_res_s is not None
+                                    else (None, "", "")
+                                )
+                            else:
+                                v_tex, v_mode, v_exp_tok = None, "", ""
+                            if f_mode in ("missing_explicit", "explicit_fallback"):
+                                is_new_broken = (
+                                    vvals is None
+                                    or v_mode == "explicit"
+                                    or f_exp_tok != v_exp_tok
+                                )
+                                if is_new_broken:
+                                    exact_names = tuple(dict.fromkeys(x for x in (v_tex, f_miss, f_exp_tok) if x))
+                                    cids = c_index.find_icon_ref_conflicts(
+                                        src_bin, tbl_name, rid, int(getattr(row, "excel_row", 0) or 0), exp_field_name, irel, exact_names
+                                    )
+                                    key_lbl = v_tex or f_miss or f_exp_tok
+                                    hint_i = _icon_conflict_hint_exact(key_lbl)
+                                    dlc_tag = "[DLC]" if is_dlc else ""
+                                    if vvals is None:
+                                        rtag = "新增行"
+                                    elif v_mode == "explicit":
+                                        rtag = f"原版显式命中 {v_tex} 已失效"
+                                    else:
+                                        rtag = f"显式字段变更 ({v_exp_tok or '空'} → {f_exp_tok})"
+                                    fb_note = f"（虽自动回退至 {f_tex}，仍不可掩盖显式引用缺失）" if f_mode == "explicit_fallback" else ""
+                                    msg_i = (
+                                        f"{src_bin}{dlc_tag} [{tbl_name}/{rid}] 悬空显式图标引用：{f_miss or f_exp_tok}"
+                                        f"（{rtag}）{fb_note}{f'；{hint_i}' if hint_i else ''}"
+                                    )
+                                    emitted_icon_struct += 1
+                                    _emit_diag(
+                                        category=mmpf.CAT_ICON_EXPLICIT_REF,
+                                        severity=mmpf.SEV_ERROR,
+                                        rel_path=src_bin,
+                                        table=tbl_name,
+                                        object_key=rid,
+                                        object_display=f"{tbl_name}/{rid}",
+                                        field=exp_field_name,
+                                        raw_ref_value=f_miss or f_exp_tok,
+                                        target_kind="ICON",
+                                        reason=msg_i,
+                                        candidate_conflict_ids=cids,
+                                        inherited_source=is_inh,
+                                        inherited_note=(f"图标引用来自未在本批修改的原版表 {src_bin}。" if is_inh else ""),
+                                        suggestion=_sugg_for_cids(cids, inherited=is_inh, target_kind="ICON"),
+                                        export_line=msg_i,
+                                    )
+                    if emitted_icon_struct == 0:
+                        for ie in i_errs:
+                            _emit_diag(
+                                category=mmpf.CAT_ICON_EXPLICIT_REF,
+                                severity=mmpf.SEV_ERROR,
+                                rel_path=irel,
+                                table="图标",
+                                reason=ie,
+                                export_line=ie,
+                            )
+
+    if errors and raise_on_error:
+        raise MergeValidationError(mmpf.format_validation_error_summary(errors, limit=12))
 
     return warnings
 
@@ -6360,6 +7333,136 @@ def _build_merged_bin_for_export(
     return blob, bf, manifest, write_err
 
 
+def _normalize_output_path_segment_key(segment: str) -> str:
+    """Build a Unicode-NFC + casefold + NFC comparison key for one path segment.
+
+    Used ONLY for collision/structure detection; never mutates or renames output paths.
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", segment).casefold())
+
+
+def _detect_staged_output_path_collisions(
+    rel_paths: Any,
+) -> list[tuple[str, str, str]]:
+    """Detect case/Unicode-equivalent exact path collisions and file/ancestor-directory collisions.
+
+    Compares full path segments only (NFC + casefold + NFC), so sibling prefixes like `UI/Other` and
+    `UI/Other2/note.txt` and non-equivalent names like `UI/caf\u00e9.txt` and `UI/cafe.txt` are
+    legally allowed. Returns deterministic sorted unique `(kind, path_a, path_b)` tuples without
+    mutating or deduplicating the original filenames.
+    """
+    seen_files_norm: dict[str, str] = {}
+    seen_dirs_norm: dict[str, str] = {}
+    collisions: set[tuple[str, str, str]] = set()
+    for rel_posix in sorted(rel_paths):
+        parts = tuple(p for p in rel_posix.split("/") if p)
+        if not parts:
+            continue
+        norm_parts = tuple(_normalize_output_path_segment_key(p) for p in parts)
+        full_norm = "/".join(norm_parts)
+        prev_file = seen_files_norm.get(full_norm)
+        if prev_file is not None and prev_file != rel_posix:
+            p1, p2 = sorted((prev_file, rel_posix))
+            kind = "case_collision" if p1.lower() == p2.lower() else "unicode_collision"
+            collisions.add((kind, p1, p2))
+        prev_dir_child = seen_dirs_norm.get(full_norm)
+        if prev_dir_child is not None:
+            p1, p2 = sorted((rel_posix, prev_dir_child))
+            collisions.add(("file_dir_collision", p1, p2))
+        for i in range(1, len(parts)):
+            anc_norm = "/".join(norm_parts[:i])
+            anc_file = seen_files_norm.get(anc_norm)
+            if anc_file is not None:
+                p1, p2 = sorted((anc_file, rel_posix))
+                collisions.add(("file_dir_collision", p1, p2))
+            seen_dirs_norm.setdefault(anc_norm, rel_posix)
+        seen_files_norm.setdefault(full_norm, rel_posix)
+    return sorted(collisions)
+
+
+def _detect_illegal_top_level_romfs_paths(rel_paths: Any) -> list[str]:
+    """Return sorted output paths whose top-level segment is `romfs` (case/Unicode-insensitive).
+
+    Catches both a top-level regular file `romfs` (e.g. `ModA/romfs/romfs`) and nested `romfs/...`,
+    while allowing legal paths like `UI/romfs.txt`, `UI/romfs/note.txt`, or `romfs.txt`.
+    """
+    illegal: list[str] = []
+    for rel_posix in sorted(rel_paths):
+        parts = tuple(p for p in rel_posix.split("/") if p)
+        if parts and _normalize_output_path_segment_key(parts[0]) == "romfs":
+            illegal.append(rel_posix)
+    return illegal
+
+
+def _verify_staged_physical_manifest(stage_romfs: Path, written_rels: list[str]) -> None:
+    """Verify staged physical files match `written_rels` 1-to-1 with unique inodes before delivery."""
+    def _on_walk_error(exc: OSError) -> None:
+        err_target = exc.filename or str(stage_romfs)
+        raise MergePathError(
+            f"交付前暂存文件清单核验失败：遍历暂存目录失败（{err_target}）：{exc}"
+        ) from exc
+
+    disk_inodes: set[tuple[int, int]] = set()
+    disk_file_count = 0
+    for cur_root, dirnames, filenames in os.walk(
+        stage_romfs, followlinks=False, onerror=_on_walk_error
+    ):
+        cur_path = Path(cur_root)
+        for dname in dirnames:
+            dp = cur_path / dname
+            try:
+                dst = dp.lstat()
+            except OSError as exc:
+                raise MergePathError(
+                    f"交付前暂存文件清单核验失败：读取暂存目录状态失败（{dp.relative_to(stage_romfs).as_posix()!r}）：{exc}"
+                ) from exc
+            if stat.S_ISLNK(dst.st_mode):
+                raise MergePathError(
+                    f"交付前暂存文件清单核验失败：检测到符号链接目录 {dp.relative_to(stage_romfs).as_posix()!r}，已中止交付。"
+                )
+        for fname in filenames:
+            fp = cur_path / fname
+            try:
+                st = fp.lstat()
+            except OSError as exc:
+                raise MergePathError(
+                    f"交付前暂存文件清单核验失败：读取暂存文件状态失败（{fp.relative_to(stage_romfs).as_posix()!r}）：{exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise MergePathError(
+                    f"交付前暂存文件清单核验失败：检测到符号链接文件 {fp.relative_to(stage_romfs).as_posix()!r}，已中止交付。"
+                )
+            disk_inodes.add((st.st_dev, st.st_ino))
+            disk_file_count += 1
+
+    expected_inode_to_rel: dict[tuple[int, int], str] = {}
+    for rel_posix in written_rels:
+        staged_p = stage_romfs / rel_posix
+        try:
+            st = staged_p.lstat()
+        except OSError as exc:
+            raise MergePathError(
+                f"交付前暂存文件清单核验失败：读取预期输出文件状态失败（{rel_posix!r}）：{exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise MergePathError(
+                f"交付前暂存文件清单核验失败：预期输出文件不存在或不是普通文件：{rel_posix!r}，已中止交付。"
+            )
+        key = (st.st_dev, st.st_ino)
+        prev_rel = expected_inode_to_rel.get(key)
+        if prev_rel is not None:
+            raise MergePathError(
+                f"交付前暂存文件清单核验失败：输出路径 {prev_rel!r} 与 {rel_posix!r} 在当前文件系统上指向同一物理文件，已中止交付。"
+            )
+        expected_inode_to_rel[key] = rel_posix
+
+    if disk_file_count != len(written_rels) or disk_inodes != set(expected_inode_to_rel):
+        raise MergePathError(
+            f"交付前暂存文件清单核验失败：预期交付 {len(written_rels)} 个文件，"
+            f"暂存目录实际物理文件数为 {disk_file_count} 个，已中止交付。"
+        )
+
+
 def _build_merged_person_reliance_for_export(
     van_p_bytes: bytes,
     a_p_bytes: bytes,
@@ -6432,22 +7535,131 @@ def _build_merged_person_reliance_for_export(
     return merged_p_bytes, merged_r_bytes, pr_info, p_manifest, r_manifest
 
 
-def export_merge(
+@dataclass
+class _PreparedMergeBuild:
+    """Shared in-memory merge build produced for both preflight and formal export."""
+
+    staged_bytes: dict[str, bytes]
+    staged_bins: dict[str, tuple[bytes, gb.BinFile]]
+    unserializable_bins: dict[str, tuple[gb.BinFile, str]]
+    staged_bin_manifests: dict[str, tuple[mmbs.BinBuildManifest, Path | None]]
+    staged_dispos_absent: dict[str, dict[str, set[int]]]
+    staged_dispos_three_way: dict[str, tuple[bytes, bytes, bytes, bool, bool]]
+    staged_new_dispos_bytes: dict[str, bytes]
+    staged_vanilla_bins: dict[str, gb.BinFile]
+    staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]]
+    staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]]
+    staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]]
+    staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]]
+    reverted_paths: list[str]
+    actual_person_slot_remaps: dict[str, dict[str, int]]
+    abandoned_ids: dict[str, set[str]]
+    auto_merged: int
+    van_index: _VanillaPathIndex
+
+
+def _collect_plan_and_choice_issues(
     plan: MergePlan,
     choices: dict[str, str],
-    target: Path,
-    *,
-    romfs_root: Path | None = None,
-    cancel_event: Any | None = None,
-) -> dict[str, Any]:
-    """Recompute merged RomFS from original inputs with user choices, validate, readback-verify, and deliver atomically."""
-    def _check_cancelled() -> None:
-        if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
-            raise MergeCancelledError("合并导出已取消，未向目标目录写入文件。")
+) -> list[mmpf.PreflightIssue]:
+    """Collect ALL plan blockers, unknown conflict IDs, invalid choices, and unresolved conflicts."""
+    issues: list[mmpf.PreflightIssue] = []
+    seq = 0
 
-    _check_cancelled()
+    for b in plan.blockers:
+        seq += 1
+        issues.append(
+            mmpf.PreflightIssue(
+                issue_id=f"plan_blk:{seq}",
+                category=mmpf.CAT_PLAN_BLOCKER,
+                severity=mmpf.SEV_BLOCKER,
+                stage=mmpf.STAGE_PLAN,
+                rel_path=b.rel_path,
+                table=b.table,
+                group=b.group,
+                object_key=b.row_key,
+                object_display=b.row_display or b.row_key,
+                field=b.field,
+                field_display=b.field_display,
+                reason=f"[{b.rel_path}] {b.reason}",
+                candidate_item_ids=(b.item_id,) if b.item_id else (),
+                locate_file_path=b.rel_path,
+                suggestion="当前版本不支持强制忽略阻断项，请先修复对应源 Mod 或基线问题后重新分析。",
+                export_line=f"[{b.rel_path}] {b.reason}",
+            )
+        )
 
-    # 1. Blocker & choice completeness checks (accept ONLY valid choices within current plan)
+    extra_cids = [cid for cid in choices if cid not in plan.conflicts]
+    for ecid in extra_cids:
+        seq += 1
+        issues.append(
+            mmpf.PreflightIssue(
+                issue_id=f"plan_extra:{seq}",
+                category=mmpf.CAT_UNKNOWN_CONFLICT_ID,
+                severity=mmpf.SEV_ERROR,
+                stage=mmpf.STAGE_DECISION,
+                rel_path="",
+                object_key=str(ecid),
+                reason=f"存在不属于当前分析计划的冲突决策 ID：{ecid}",
+                suggestion="请移除不属于当前计划的过期决策，或重新加载对应分析计划。",
+                export_line=str(ecid),
+            )
+        )
+
+    for cid, citem in plan.conflicts.items():
+        ch = choices.get(cid)
+        if ch is None:
+            seq += 1
+            issues.append(
+                mmpf.PreflightIssue(
+                    issue_id=f"plan_unres:{seq}",
+                    category=mmpf.CAT_UNRESOLVED_CONFLICT,
+                    severity=mmpf.SEV_UNRESOLVED,
+                    stage=mmpf.STAGE_DECISION,
+                    rel_path=citem.rel_path,
+                    table=citem.table,
+                    group=citem.group,
+                    object_key=citem.row_key,
+                    object_display=citem.row_display or citem.row_key,
+                    field=citem.field,
+                    field_display=citem.field_display,
+                    reason=f"冲突尚未选择处理方式：{citem.rel_path} [{citem.row_display}.{citem.field_display}]",
+                    candidate_conflict_ids=(cid,),
+                    locate_file_path=citem.rel_path,
+                    current_choices=((cid, "未选"),),
+                    suggestion="可点击「定位」跳回该冲突并选择 采用 A / 采用 B / 恢复原版。",
+                    export_line=f"{citem.rel_path} [{citem.row_display}.{citem.field_display}]",
+                )
+            )
+        elif not _is_valid_choice(ch):
+            seq += 1
+            issues.append(
+                mmpf.PreflightIssue(
+                    issue_id=f"plan_inv:{seq}",
+                    category=mmpf.CAT_INVALID_CHOICE,
+                    severity=mmpf.SEV_ERROR,
+                    stage=mmpf.STAGE_DECISION,
+                    rel_path=citem.rel_path,
+                    table=citem.table,
+                    group=citem.group,
+                    object_key=citem.row_key,
+                    object_display=citem.row_display or citem.row_key,
+                    field=citem.field,
+                    field_display=citem.field_display,
+                    raw_ref_value=repr(ch),
+                    reason=f"冲突存在非法选择值（仅允许 A / B / BASE）：{citem.rel_path} [{citem.row_display}.{citem.field_display}]={ch!r}",
+                    candidate_conflict_ids=(cid,),
+                    locate_file_path=citem.rel_path,
+                    current_choices=((cid, repr(ch)),),
+                    suggestion="请将该冲突改选为 A、B 或 BASE 后重试。",
+                    export_line=f"{citem.rel_path} [{citem.row_display}.{citem.field_display}]={ch!r}",
+                )
+            )
+    return issues
+
+
+def _raise_for_plan_and_choice_issues(plan: MergePlan, choices: dict[str, str]) -> None:
+    """Enforce exact legacy exception types, ordering, and message format for `export_merge`."""
     if plan.blocker_count > 0:
         preview = "\n".join(f"• [{b.rel_path}] {b.reason}" for b in plan.blockers[:8])
         raise MergeBlockedError(
@@ -6466,7 +7678,7 @@ def export_merge(
         ch = choices.get(cid)
         if ch is None:
             unresolved.append(f"{citem.rel_path} [{citem.row_display}.{citem.field_display}]")
-        elif ch not in VALID_CHOICES:
+        elif not _is_valid_choice(ch):
             invalid_choices.append(f"{citem.rel_path} [{citem.row_display}.{citem.field_display}]={ch!r}")
     if invalid_choices:
         raise MergeConflictUnresolvedError(
@@ -6477,7 +7689,61 @@ def export_merge(
             f"尚有 {len(unresolved)} 项冲突未解决，无法导出：" + "；".join(unresolved[:5])
         )
 
-    # 2. Guard against silent baseline RomFS swap & verify inputs on disk have not changed since analysis
+
+def _collect_input_drift_issues(
+    plan: MergePlan,
+    romfs_root: Path | None,
+) -> list[mmpf.PreflightIssue]:
+    """Check `romfs_root` consistency and on-disk input digests against `plan` using structured drift records."""
+    issues: list[mmpf.PreflightIssue] = []
+    if romfs_root is not None and not _same_optional_root(Path(romfs_root), plan.romfs_root):
+        msg = "参数指定的只读 RomFS 目录与分析阶段不一致，禁止静默切换来源，请重新点击「分析」。"
+        issues.append(
+            mmpf.PreflightIssue(
+                issue_id="input_romfs_mismatch:1",
+                category=mmpf.CAT_ROMFS_MISMATCH,
+                severity=mmpf.SEV_BLOCKER,
+                stage=mmpf.STAGE_INPUT,
+                rel_path="",
+                locate_file_path="",
+                reason=msg,
+                drift_source="romfs",
+                drift_kind="romfs_mismatch",
+                suggestion="请重新点击「分析」以绑定新的只读 RomFS 来源。",
+                export_line=msg,
+            )
+        )
+        return issues
+
+    if verify_inputs_unchanged is _ORIG_VERIFY_INPUTS_UNCHANGED:
+        records = _verify_inputs_unchanged_structured(plan)
+    else:
+        records = [
+            mmpf.InputDriftRecord(source="unknown", rel_path="", change_kind="modified", message=str(m))
+            for m in verify_inputs_unchanged(plan)
+        ]
+    for idx, rec in enumerate(records, 1):
+        loc_p = rec.rel_path if (rec.rel_path and rec.rel_path in plan.files) else ""
+        issues.append(
+            mmpf.PreflightIssue(
+                issue_id=f"input_drift:{idx}",
+                category=mmpf.CAT_INPUT_DRIFT,
+                severity=mmpf.SEV_BLOCKER,
+                stage=mmpf.STAGE_INPUT,
+                rel_path=rec.rel_path,
+                locate_file_path=loc_p,
+                reason=rec.message,
+                drift_source=rec.source,
+                drift_kind=rec.change_kind,
+                suggestion="磁盘输入自分析后已发生变化，请重新点击「分析」后再预检或导出。",
+                export_line=rec.message,
+            )
+        )
+    return issues
+
+
+def _raise_for_input_drifts(plan: MergePlan, romfs_root: Path | None) -> None:
+    """Enforce exact legacy `MergeStaleInputError` checks for `export_merge`."""
     if romfs_root is not None and not _same_optional_root(Path(romfs_root), plan.romfs_root):
         raise MergeStaleInputError(
             "导出参数指定的只读 RomFS 目录与分析阶段不一致，禁止静默切换来源，请重新点击「分析」后再导出。"
@@ -6485,29 +7751,35 @@ def export_merge(
     drifts = verify_inputs_unchanged(plan)
     if drifts:
         preview = "\n".join(f"• {d}" for d in drifts[:8])
+        if len(drifts) > 8:
+            preview += f"\n…等共 {len(drifts)} 处输入变化"
         raise MergeStaleInputError(
             f"检测到输入文件自分析后已发生变化，请重新点击「分析」后再导出：\n{preview}"
         )
 
-    # 3. Target directory validation (protection, overlap, G0, emptiness, no double romfs)
-    eff_romfs = plan.romfs_root
-    raw_dir, out_romfs, deliver_into_selected = validate_merge_export_target(
-        plan,
-        Path(target),
-        romfs_root=eff_romfs,
-    )
-    raw_dir_existed = raw_dir.exists()
-    orig_raw_fs_id = msb.dir_fs_id(raw_dir) if raw_dir_existed else None
-    van_inodes = _collect_protected_inodes_merge(
-        plan.vanilla_root,
-        plan.vanilla_gamedata,
-        eff_romfs,
-        vanilla_raw=plan.vanilla_raw,
-        face_baseline_records=plan.face_baseline_records,
-        icon_baseline_records=plan.icon_baseline_records,
-    )
-    van_index = _VanillaPathIndex(plan.vanilla_root, plan.vanilla_gamedata)
 
+def _prepare_merge_outputs(
+    plan: MergePlan,
+    choices: dict[str, str],
+    *,
+    cancel_event: Any | None = None,
+    for_export: bool = True,
+) -> _PreparedMergeBuild:
+    """Build all merged outputs in memory, verify decision consumption and path collisions.
+
+    Shared identically by both `preflight_merge` (`for_export=False`) and `export_merge`
+    (`for_export=True`). Never touches any export target directory or creates temp/staging files.
+    """
+    def _check_cancelled() -> None:
+        if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+            msg = (
+                "合并导出已取消，未向目标目录写入文件。"
+                if for_export
+                else "导出前预检已取消，未执行任何写入。"
+            )
+            raise MergeCancelledError(msg)
+
+    van_index = _VanillaPathIndex(plan.vanilla_root, plan.vanilla_gamedata)
     consumed_bin_cids: set[str] = set()
     expected_bin_cids = {
         cid
@@ -6542,7 +7814,7 @@ def export_merge(
             if cid in consumed_bin_cids:
                 raise MergeValidationError(f"重算期间检测到重复消费同一冲突决策：{cid}")
             ch = choices.get(cid)
-            if ch in VALID_CHOICES:
+            if _is_valid_choice(ch):
                 consumed_bin_cids.add(cid)
                 return ch
             return None
@@ -6569,7 +7841,6 @@ def export_merge(
             elif low_p == "gamedata/person.bin" and citem.table == "個人":
                 abandoned_ids.setdefault("PID", set()).add(raw_k)
 
-    # 4. Recompute every output file cleanly from original disk inputs using typed values
     staged_bytes: dict[str, bytes] = {}
     staged_bins: dict[str, tuple[bytes, gb.BinFile]] = {}
     unserializable_bins: dict[str, tuple[gb.BinFile, str]] = {}
@@ -6646,7 +7917,8 @@ def export_merge(
         if p_rel in plan.files:
             mt.verify_raw_bin_bytes(merged_p_bytes)
             mp_bf = gb.read_bin(merged_p_bytes)
-            staged_bin_manifests[p_rel] = (p_manifest, vp_path)
+            if for_export:
+                staged_bin_manifests[p_rel] = (p_manifest, vp_path)
             if p_manifest.omitted:
                 reverted_paths.append(p_rel)
             else:
@@ -6657,7 +7929,8 @@ def export_merge(
         if involve_r and merged_r_bytes is not None and van_r_bf is not None and r_manifest is not None:
             mt.verify_raw_bin_bytes(merged_r_bytes)
             mr_bf = gb.read_bin(merged_r_bytes)
-            staged_bin_manifests[r_rel] = (r_manifest, vr_path)
+            if for_export:
+                staged_bin_manifests[r_rel] = (r_manifest, vr_path)
             if r_manifest.omitted:
                 reverted_paths.append(r_rel)
             else:
@@ -6690,7 +7963,8 @@ def export_merge(
                 raise MergeBlockedError(str(exc)) from exc
             except Exception as exc:
                 raise MergeValidationError(f"构建合并 MSBT 失败 ({rel_posix})：{exc}") from exc
-            staged_msbt[rel_posix] = (build_res, vp)
+            if for_export:
+                staged_msbt[rel_posix] = (build_res, vp)
             if build_res.omitted:
                 reverted_paths.append(rel_posix)
             else:
@@ -6749,7 +8023,8 @@ def export_merge(
                 raise MergeBlockedError(str(exc)) from exc
             except Exception as exc:
                 raise MergeValidationError(f"构建合并头像包失败 ({rel_posix})：{exc}") from exc
-            staged_faces[rel_posix] = (f_res, vp)
+            if for_export:
+                staged_faces[rel_posix] = (f_res, vp)
             if f_res.omitted:
                 reverted_paths.append(rel_posix)
             else:
@@ -6822,7 +8097,8 @@ def export_merge(
                     raise MergeBlockedError(
                         f"新增 Dispos 文件 {rel_posix} 存在非法或重复的分组/行容器索引 idx，已阻断"
                     )
-                staged_new_dispos_bytes[rel_posix] = blob
+                if for_export:
+                    staged_new_dispos_bytes[rel_posix] = blob
             staged_bytes[rel_posix] = blob
             staged_bins[rel_posix] = (blob, bf)
             continue
@@ -6842,7 +8118,6 @@ def export_merge(
             fast_blob = src_p.read_bytes()
             mt.verify_raw_bin_bytes(fast_blob)
             fast_bf = gb.read_bin(fast_blob)
-            # Only allow raw-copy fast-path when container indices already satisfy sequential rules (P2-03)
             if mmd.is_dispos_rel_path(rel_posix):
                 use_copy_fastpath = mmd.dispos_indices_valid(fast_bf)
             else:
@@ -6851,54 +8126,56 @@ def export_merge(
         if use_copy_fastpath and fast_blob is not None and fast_bf is not None:
             blob = fast_blob
             bf = fast_bf
-            abs_rows: dict[str, set[str]] = {}
-            abs_grps: dict[str, set[str]] = {}
-            s_tbls: set[str] = set()
-            if mmd.is_dispos_rel_path(rel_posix):
-                s_tbls.add(mmd.DISPOS_TABLE_NAME)
-                vt_d = van_bf.table(mmd.DISPOS_TABLE_NAME)
-                mt_d = bf.table(mmd.DISPOS_TABLE_NAME)
-                disp_abs: dict[str, set[int]] = {}
-                if vt_d is not None and mt_d is not None:
-                    mt_gmap = {g.name: g for g in mt_d.groups}
-                    for vg in vt_d.groups:
-                        mg = mt_gmap.get(vg.name)
-                        v_ers = {int(r.excel_row) for r in vg.rows}
-                        m_ers = {int(r.excel_row) for r in mg.rows} if mg is not None else set()
-                        gone = v_ers - m_ers
-                        if gone:
-                            disp_abs[vg.name] = gone
-                staged_dispos_absent[rel_posix] = disp_abs
-                raw_a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else van_bytes
-                raw_b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else van_bytes
-                staged_dispos_three_way[rel_posix] = (
-                    van_bytes, raw_a_bytes, raw_b_bytes, rel_posix in plan.mod_a_files, rel_posix in plan.mod_b_files
-                )
-            for vt in van_bf.tables:
-                mt_t = bf.table(vt.name)
-                if mt_t is None:
-                    continue
-                if mmbs.is_struct_row_scope(rel_posix, vt.name):
-                    s_tbls.add(vt.name)
-                    diff_k = {r.key for r in vt.rows if r.key} - {r.key for r in mt_t.rows if r.key}
-                    if diff_k:
-                        abs_rows[vt.name] = diff_k
-                elif mmbs.is_struct_group_scope(rel_posix, vt.name):
-                    s_tbls.add(vt.name)
-                    diff_g = {g.name for g in vt.groups if g.name} - {g.name for g in mt_t.groups if g.name}
-                    if diff_g:
-                        abs_grps[vt.name] = diff_g
+            if for_export:
+                abs_rows: dict[str, set[str]] = {}
+                abs_grps: dict[str, set[str]] = {}
+                s_tbls: set[str] = set()
+                if mmd.is_dispos_rel_path(rel_posix):
+                    s_tbls.add(mmd.DISPOS_TABLE_NAME)
+                    vt_d = van_bf.table(mmd.DISPOS_TABLE_NAME)
+                    mt_d = bf.table(mmd.DISPOS_TABLE_NAME)
+                    disp_abs: dict[str, set[int]] = {}
+                    if vt_d is not None and mt_d is not None:
+                        mt_gmap = {g.name: g for g in mt_d.groups}
+                        for vg in vt_d.groups:
+                            mg = mt_gmap.get(vg.name)
+                            v_ers = {int(r.excel_row) for r in vg.rows}
+                            m_ers = {int(r.excel_row) for r in mg.rows} if mg is not None else set()
+                            gone = v_ers - m_ers
+                            if gone:
+                                disp_abs[vg.name] = gone
+                    staged_dispos_absent[rel_posix] = disp_abs
+                    raw_a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else van_bytes
+                    raw_b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else van_bytes
+                    staged_dispos_three_way[rel_posix] = (
+                        van_bytes, raw_a_bytes, raw_b_bytes, rel_posix in plan.mod_a_files, rel_posix in plan.mod_b_files
+                    )
+                for vt in van_bf.tables:
+                    mt_t = bf.table(vt.name)
+                    if mt_t is None:
+                        continue
+                    if mmbs.is_struct_row_scope(rel_posix, vt.name):
+                        s_tbls.add(vt.name)
+                        diff_k = {r.key for r in vt.rows if r.key} - {r.key for r in mt_t.rows if r.key}
+                        if diff_k:
+                            abs_rows[vt.name] = diff_k
+                    elif mmbs.is_struct_group_scope(rel_posix, vt.name):
+                        s_tbls.add(vt.name)
+                        diff_g = {g.name for g in vt.groups if g.name} - {g.name for g in mt_t.groups if g.name}
+                        if diff_g:
+                            abs_grps[vt.name] = diff_g
             omitted = _bins_structurally_equal(van_bf, bf)
-            b_manifest = mmbs.BinBuildManifest(
-                rel_path=rel_posix,
-                omitted=omitted,
-                expected_bf=copy.deepcopy(bf),
-                absent_row_keys=abs_rows,
-                absent_group_names=abs_grps,
-                structural_tables=s_tbls,
-                renumbered_indices=True,
-            )
-            staged_bin_manifests[rel_posix] = (b_manifest, vp)
+            if for_export:
+                b_manifest = mmbs.BinBuildManifest(
+                    rel_path=rel_posix,
+                    omitted=omitted,
+                    expected_bf=copy.deepcopy(bf),
+                    absent_row_keys=abs_rows,
+                    absent_group_names=abs_grps,
+                    structural_tables=s_tbls,
+                    renumbered_indices=True,
+                )
+                staged_bin_manifests[rel_posix] = (b_manifest, vp)
             if omitted:
                 reverted_paths.append(rel_posix)
             else:
@@ -6907,8 +8184,6 @@ def export_merge(
         else:
             raw_a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else van_bytes
             raw_b_bytes = b_disk_p.read_bytes() if rel_posix in plan.mod_b_files else van_bytes
-            # Parse distinct mutable BinFile instances for builder so builder mutations can never alias
-            # the frozen immutable bytes kept in `staged_dispos_three_way` for independent readback.
             builder_van_bf = gb.read_bin(van_bytes)
             a_bf = gb.read_bin(raw_a_bytes)
             b_bf = gb.read_bin(raw_b_bytes)
@@ -6921,17 +8196,18 @@ def export_merge(
                 conflict_resolver=_make_resolver(rel_posix),
                 a_file_present=(rel_posix in plan.mod_a_files),
                 b_file_present=(rel_posix in plan.mod_b_files),
-                dispos_absent_out=disp_abs_out if mmd.is_dispos_rel_path(rel_posix) else None,
+                dispos_absent_out=disp_abs_out if (for_export and mmd.is_dispos_rel_path(rel_posix)) else None,
             )
             if write_err is not None:
                 unserializable_bins[rel_posix] = (bf, write_err)
             else:
-                staged_bin_manifests[rel_posix] = (b_manifest, vp)
-                if mmd.is_dispos_rel_path(rel_posix):
-                    staged_dispos_absent[rel_posix] = disp_abs_out
-                    staged_dispos_three_way[rel_posix] = (
-                        van_bytes, raw_a_bytes, raw_b_bytes, rel_posix in plan.mod_a_files, rel_posix in plan.mod_b_files
-                    )
+                if for_export:
+                    staged_bin_manifests[rel_posix] = (b_manifest, vp)
+                    if mmd.is_dispos_rel_path(rel_posix):
+                        staged_dispos_absent[rel_posix] = disp_abs_out
+                        staged_dispos_three_way[rel_posix] = (
+                            van_bytes, raw_a_bytes, raw_b_bytes, rel_posix in plan.mod_a_files, rel_posix in plan.mod_b_files
+                        )
                 if b_manifest.omitted:
                     reverted_paths.append(rel_posix)
                 else:
@@ -6945,15 +8221,114 @@ def export_merge(
             f"重算期间存在 {len(missed_bin_cids)} 项 BIN 冲突决策未被消费（分析计划与重算不一致）：{missed_bin_cids[:3]}"
         )
 
-    # Check case-insensitive path collisions across staged outputs
-    seen_out_lower: dict[str, str] = {}
-    for rel_posix in sorted(staged_bytes):
-        lk = rel_posix.lower()
-        if lk in seen_out_lower and seen_out_lower[lk] != rel_posix:
-            raise MergePathError(
-                f"输出路径存在大小写冲突：{seen_out_lower[lk]!r} 与 {rel_posix!r}"
-            )
-        seen_out_lower[lk] = rel_posix
+    # Check illegal top-level `romfs` paths and case/Unicode-equivalent collisions across outputs
+    illegal_romfs = _detect_illegal_top_level_romfs_paths(staged_bytes.keys())
+    path_collisions = _detect_staged_output_path_collisions(staged_bytes.keys())
+    path_issues: list[tuple[str, str, str]] = [
+        ("top_level_romfs", p, "") for p in illegal_romfs
+    ] + path_collisions
+    if path_issues:
+        first_kind, p1, p2 = path_issues[0]
+        if first_kind == "top_level_romfs":
+            msg = f"检测到非法顶层 romfs 路径（将形成双层 romfs/romfs 结构）：{p1!r}"
+        elif first_kind == "file_dir_collision":
+            msg = f"输出路径存在文件与目录同名冲突：{p1!r} 与 {p2!r}"
+        elif first_kind == "unicode_collision":
+            msg = f"输出路径存在 Unicode 等价路径冲突：{p1!r} 与 {p2!r}"
+        else:
+            msg = f"输出路径存在大小写冲突：{p1!r} 与 {p2!r}"
+        if len(path_issues) > 1:
+            msg += f"（等共 {len(path_issues)} 处路径问题）"
+        err = MergePathError(msg)
+        err.collisions = tuple(path_issues)  # type: ignore[attr-defined]
+        raise err
+
+    eff_items_export, _eff_f_export, _eff_r_export = build_effective_items_for_choices(plan, choices)
+    eff_auto_export = sum(1 for it in eff_items_export if it.kind == "auto")
+
+    return _PreparedMergeBuild(
+        staged_bytes=staged_bytes,
+        staged_bins=staged_bins,
+        unserializable_bins=unserializable_bins,
+        staged_bin_manifests=staged_bin_manifests,
+        staged_dispos_absent=staged_dispos_absent,
+        staged_dispos_three_way=staged_dispos_three_way,
+        staged_new_dispos_bytes=staged_new_dispos_bytes,
+        staged_vanilla_bins=staged_vanilla_bins,
+        staged_msbt=staged_msbt,
+        staged_terrains=staged_terrains,
+        staged_faces=staged_faces,
+        staged_icons=staged_icons,
+        reverted_paths=reverted_paths,
+        actual_person_slot_remaps=actual_person_slot_remaps,
+        abandoned_ids=abandoned_ids,
+        auto_merged=eff_auto_export,
+        van_index=van_index,
+    )
+
+
+def export_merge(
+    plan: MergePlan,
+    choices: dict[str, str],
+    target: Path,
+    *,
+    romfs_root: Path | None = None,
+    cancel_event: Any | None = None,
+) -> dict[str, Any]:
+    """Recompute merged RomFS from original inputs with user choices, validate, readback-verify, and deliver atomically."""
+    def _check_cancelled() -> None:
+        if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+            raise MergeCancelledError("合并导出已取消，未向目标目录写入文件。")
+
+    _check_cancelled()
+
+    # 1. Blocker & choice completeness checks (accept ONLY valid choices within current plan)
+    _raise_for_plan_and_choice_issues(plan, choices)
+
+    # 2. Guard against silent baseline RomFS swap & verify inputs on disk have not changed since analysis
+    _raise_for_input_drifts(plan, romfs_root)
+
+    # 3. Target directory validation (protection, overlap, G0, emptiness, no double romfs)
+    eff_romfs = plan.romfs_root
+    raw_dir, out_romfs, deliver_into_selected = validate_merge_export_target(
+        plan,
+        Path(target),
+        romfs_root=eff_romfs,
+    )
+    raw_dir_existed = raw_dir.exists()
+    orig_raw_fs_id = msb.dir_fs_id(raw_dir) if raw_dir_existed else None
+    van_inodes = _collect_protected_inodes_merge(
+        plan.vanilla_root,
+        plan.vanilla_gamedata,
+        eff_romfs,
+        vanilla_raw=plan.vanilla_raw,
+        face_baseline_records=plan.face_baseline_records,
+        icon_baseline_records=plan.icon_baseline_records,
+    )
+
+    # 4. Shared in-memory merge build (identical to preflight)
+    prep = _prepare_merge_outputs(
+        plan,
+        choices,
+        cancel_event=cancel_event,
+        for_export=True,
+    )
+    van_index = prep.van_index
+    staged_bytes = prep.staged_bytes
+    staged_bins = prep.staged_bins
+    unserializable_bins = prep.unserializable_bins
+    staged_bin_manifests = prep.staged_bin_manifests
+    staged_dispos_absent = prep.staged_dispos_absent
+    staged_dispos_three_way = prep.staged_dispos_three_way
+    staged_new_dispos_bytes = prep.staged_new_dispos_bytes
+    staged_vanilla_bins = prep.staged_vanilla_bins
+    staged_msbt = prep.staged_msbt
+    staged_terrains = prep.staged_terrains
+    staged_faces = prep.staged_faces
+    staged_icons = prep.staged_icons
+    reverted_paths = prep.reverted_paths
+    actual_person_slot_remaps = prep.actual_person_slot_remaps
+    abandoned_ids = prep.abandoned_ids
 
     # 5. Standalone post-merge validation (works with zero editor sessions open)
     _check_cancelled()
@@ -7001,8 +8376,11 @@ def export_merge(
             written_rels.append(rel_posix)
 
         # Verify no double romfs/romfs nesting
-        if any(p.name.lower() == "romfs" for p in stage_romfs.iterdir()):
+        if any(_normalize_output_path_segment_key(p.name) == "romfs" for p in stage_romfs.iterdir()):
             raise MergePathError("检测到非法双层 romfs/romfs 目录结构，已中止导出。")
+
+        # Verify physical staged files match expected written_rels 1-to-1 with distinct inodes
+        _verify_staged_physical_manifest(stage_romfs, written_rels)
 
         # Readback verification from staged disk files before delivery
         _check_cancelled()
@@ -7188,8 +8566,6 @@ def export_merge(
             fmt_parts.append("图标")
         fmt_label = "/".join(fmt_parts) + "格式"
 
-        eff_items_export, _eff_f_export, _eff_r_export = build_effective_items_for_choices(plan, choices)
-        eff_auto_export = sum(1 for it in eff_items_export if it.kind == "auto")
         return {
             "target": out_romfs,
             "files": [str(out_romfs / rel) for rel in written_rels],
@@ -7197,7 +8573,7 @@ def export_merge(
             "written_count": len(written_rels),
             "reverted_paths": sorted(reverted_paths),
             "resolved_conflicts": len(plan.conflicts),
-            "auto_merged": eff_auto_export,
+            "auto_merged": prep.auto_merged,
             "person_slot_remaps": actual_person_slot_remaps,
             "validation_summary": (
                 f"{fmt_label}、引用完整性及 {len(plan.conflicts)} 项冲突回读核对全部通过"
