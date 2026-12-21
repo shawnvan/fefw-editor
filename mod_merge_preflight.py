@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable
 import mod_merge_bin_structure as mmbs
 import mod_merge_dispos as mmd
 import mod_merge_icon as mmi
+import mod_merge_preview as mmpv
 import mod_merge_terrain as mmt
 
 # ---------------------------------------------------------------------------
@@ -288,6 +289,7 @@ class PreflightReport:
     warning_details: tuple[str, ...]
     elapsed_ms: float
     error_detail: str = ""
+    final_diff_preview: mmpv.FinalDiffPreviewSnapshot | None = None
 
     @property
     def status_label(self) -> str:
@@ -367,9 +369,16 @@ class PreflightReport:
         if self.aborted_stage:
             lines.append(f"中止阶段：{STAGE_LABELS.get(self.aborted_stage, self.aborted_stage)} ({self.aborted_stage})")
         if self.completed:
+            pv = self.final_diff_preview
+            if pv is not None:
+                omit_cnt_line = (
+                    f"省略写出文件数：{len(self.reverted_paths or ())}（恢复原版 {pv.reverted_count} · 放弃新增 {pv.dropped_count}）"
+                )
+            else:
+                omit_cnt_line = f"省略写出文件数：{len(self.reverted_paths or ())}"
             lines.extend([
                 f"预计写出文件数：{self.written_count}",
-                f"恢复原版省略文件数：{len(self.reverted_paths or ())}",
+                omit_cnt_line,
                 f"有效自动合并项：{self.auto_merged}",
                 f"已解决冲突数：{self.resolved_conflicts}",
             ])
@@ -377,8 +386,13 @@ class PreflightReport:
                 lines.append("预计写出清单：")
                 lines.extend(f"  + {p}" for p in self.rel_paths)
             if self.reverted_paths:
-                lines.append("预计恢复原版省略清单：")
-                lines.extend(f"  = {p}" for p in self.reverted_paths)
+                lines.append("预计省略写出清单：")
+                for p in self.reverted_paths:
+                    ent = pv.get_file(p) if pv is not None else None
+                    if ent is not None:
+                        lines.append(f"  = {p} [{ent.action_label}]")
+                    else:
+                        lines.append(f"  = {p}")
             if self.person_slot_remaps:
                 lines.append("角色通行编号重排：")
                 for pid, rm in sorted(self.person_slot_remaps.items()):
@@ -395,6 +409,10 @@ class PreflightReport:
             for idx, iss in enumerate(target_issues, 1):
                 lines.append(f"--- #{idx} ---")
                 lines.append(iss.format_detail_text())
+        if self.final_diff_preview is not None:
+            lines.append("")
+            lines.append("=== 最终差分预览摘要 ===")
+            lines.append(self.final_diff_preview.to_copyable_text())
         if self.warning_details:
             lines.append("")
             lines.append(f"=== 完整警告明细（共 {len(self.warning_details)} 条）===")
@@ -812,6 +830,7 @@ def _build_report(
     warning_details: tuple[str, ...] = (),
     elapsed_ms: float = 0.0,
     error_detail: str = "",
+    final_diff_preview: mmpv.FinalDiffPreviewSnapshot | None = None,
 ) -> PreflightReport:
     ordered = _finalize_issues_order(issues)
     blk_cnt = sum(1 for i in ordered if i.severity == SEV_BLOCKER)
@@ -828,6 +847,9 @@ def _build_report(
         auto_merged = None
         resolved_conflicts = None
         person_slot_remaps = None
+        final_diff_preview = None
+    elif status not in (STATUS_PASSED, STATUS_PASSED_WITH_WARNINGS):
+        final_diff_preview = None
 
     return PreflightReport(
         status=status,
@@ -860,6 +882,7 @@ def _build_report(
         warning_details=warning_details,
         elapsed_ms=elapsed_ms,
         error_detail=error_detail,
+        final_diff_preview=final_diff_preview,
     )
 
 
@@ -1301,10 +1324,24 @@ def preflight_merge(
         remaps_copy = {
             pid: dict(rm) for pid, rm in sorted(prep.actual_person_slot_remaps.items())
         }
+        preview_snap = mmpv.build_final_diff_preview(
+            plan,
+            choices_snap,
+            prep,
+            snapshot_key=snap_key,
+            cancel_event=cancel_event,
+        )
+        if (
+            preview_snap.written_rel_paths != written_rels
+            or preview_snap.written_count != len(written_rels)
+            or preview_snap.reverted_rel_paths != reverted_rels
+        ):
+            raise mm.MergeValidationError("最终差分快照与预检输出清单不一致，已中止。")
         status = STATUS_PASSED_WITH_WARNINGS if warn_tuple else STATUS_PASSED
         summary = (
-            f"{STATUS_LABELS[status]}：预计写出 {len(written_rels)} 个文件，"
-            f"恢复原版省略 {len(reverted_rels)} 个，有效自动合并 {prep.auto_merged} 项"
+            f"{STATUS_LABELS[status]}：预计写出 {len(written_rels)} 个文件（{preview_snap.total_written_bytes} B），"
+            f"省略写出 {len(reverted_rels)} 个（恢复原版 {preview_snap.reverted_count}、放弃新增 {preview_snap.dropped_count}），"
+            f"有效自动合并 {prep.auto_merged} 项"
         )
         if warn_tuple:
             summary += f"，警告 {len(warn_tuple)} 项（明细 {len(warn_det_tuple)} 条）"
@@ -1333,6 +1370,7 @@ def preflight_merge(
             warnings=warn_tuple,
             warning_details=warn_det_tuple,
             elapsed_ms=_elapsed(),
+            final_diff_preview=preview_snap,
         )
     except mm.MergeCancelledError:
         raise

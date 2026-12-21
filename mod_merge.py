@@ -7925,6 +7925,7 @@ class _PreparedMergeBuild:
     abandoned_ids: dict[str, set[str]]
     auto_merged: int
     van_index: _VanillaPathIndex
+    output_origins: dict[str, str] = field(default_factory=dict)
 
 
 def _collect_plan_and_choice_issues(
@@ -8449,6 +8450,28 @@ def _prepare_merge_outputs(
     staged_resources: list[str] = []
     reverted_paths: list[str] = []
     actual_person_slot_remaps: dict[str, dict[str, int]] = {}
+    output_origins: dict[str, str] = {}
+
+    def _classify_fast_path_origin(fast_path: str | None, fp_item: FilePlan, rel_p: str) -> str:
+        if fast_path == CHOICE_A:
+            if fp_item.strategy == "copy_same" and rel_p in plan.mod_a_files and rel_p in plan.mod_b_files:
+                da = plan.mod_a_files[rel_p]
+                db = plan.mod_b_files[rel_p]
+                if da.size == db.size and da.sha256 == db.sha256:
+                    return "whole_same"
+            return "whole_a"
+        if fast_path == CHOICE_B:
+            return "whole_b"
+        return "merged_rebuild"
+
+    def _classify_copy_strategy_origin(strat: str) -> str:
+        if strat == "copy_a":
+            return "whole_a"
+        if strat == "copy_b":
+            return "whole_b"
+        if strat == "copy_same":
+            return "whole_same"
+        return "unknown"
 
     p_rel = _find_rel_by_lower(plan.files, "gamedata/person.bin") or "GameData/Person.bin"
     r_rel = _find_rel_by_lower(plan.files, "gamedata/reliance.bin") or "GameData/Reliance.bin"
@@ -8517,6 +8540,7 @@ def _prepare_merge_outputs(
                 reverted_paths.append(p_rel)
             else:
                 staged_bytes[p_rel] = merged_p_bytes
+                output_origins[p_rel] = "merged_rebuild"
                 staged_bins[p_rel] = (merged_p_bytes, mp_bf)
             handled.add(p_rel)
 
@@ -8529,6 +8553,7 @@ def _prepare_merge_outputs(
                 reverted_paths.append(r_rel)
             else:
                 staged_bytes[r_rel] = merged_r_bytes
+                output_origins[r_rel] = "merged_rebuild"
                 staged_bins[r_rel] = (merged_r_bytes, mr_bf)
             handled.add(r_rel)
 
@@ -8564,6 +8589,9 @@ def _prepare_merge_outputs(
             else:
                 assert build_res.zst_bytes is not None
                 staged_bytes[rel_posix] = build_res.zst_bytes
+                output_origins[rel_posix] = _classify_fast_path_origin(
+                    build_res.used_source_fast_path, fp, rel_posix
+                )
             continue
 
         if fp.category == "terrain":
@@ -8591,6 +8619,9 @@ def _prepare_merge_outputs(
             else:
                 assert t_res.json_bytes is not None
                 staged_bytes[rel_posix] = t_res.json_bytes
+                output_origins[rel_posix] = _classify_fast_path_origin(
+                    t_res.used_source_fast_path, fp, rel_posix
+                )
             continue
 
         if fp.category == "face":
@@ -8624,6 +8655,9 @@ def _prepare_merge_outputs(
             else:
                 assert f_res.zst_bytes is not None
                 staged_bytes[rel_posix] = f_res.zst_bytes
+                output_origins[rel_posix] = _classify_fast_path_origin(
+                    f_res.used_source_fast_path, fp, rel_posix
+                )
             continue
 
         if fp.category == "icon":
@@ -8656,6 +8690,9 @@ def _prepare_merge_outputs(
             else:
                 assert i_res.zst_bytes is not None
                 staged_bytes[rel_posix] = i_res.zst_bytes
+                output_origins[rel_posix] = _classify_fast_path_origin(
+                    i_res.used_source_fast_path, fp, rel_posix
+                )
             continue
 
         if fp.category == "resource":
@@ -8673,6 +8710,11 @@ def _prepare_merge_outputs(
             else:
                 assert res_blob is not None
                 staged_bytes[rel_posix] = res_blob
+                if fp.strategy == "choose_resource":
+                    r_ch = choices.get(make_resource_conflict_id(rel_posix))
+                    output_origins[rel_posix] = "whole_a" if r_ch == CHOICE_A else "whole_b"
+                else:
+                    output_origins[rel_posix] = _classify_copy_strategy_origin(fp.strategy)
             continue
 
         # Regular GameData/**/*.bin
@@ -8697,6 +8739,7 @@ def _prepare_merge_outputs(
                 if for_export:
                     staged_new_dispos_bytes[rel_posix] = blob
             staged_bytes[rel_posix] = blob
+            output_origins[rel_posix] = _classify_copy_strategy_origin(fp.strategy)
             staged_bins[rel_posix] = (blob, bf)
             continue
 
@@ -8777,6 +8820,7 @@ def _prepare_merge_outputs(
                 reverted_paths.append(rel_posix)
             else:
                 staged_bytes[rel_posix] = blob
+                output_origins[rel_posix] = _classify_copy_strategy_origin(fp.strategy)
                 staged_bins[rel_posix] = (blob, bf)
         else:
             raw_a_bytes = a_disk_p.read_bytes() if rel_posix in plan.mod_a_files else van_bytes
@@ -8809,6 +8853,7 @@ def _prepare_merge_outputs(
                     reverted_paths.append(rel_posix)
                 else:
                     staged_bytes[rel_posix] = blob
+                    output_origins[rel_posix] = "merged_rebuild"
                     staged_bins[rel_posix] = (blob, bf)
 
     # Verify every expected BIN conflict decision was consumed exactly once (catches missed conflicts)
@@ -8867,6 +8912,7 @@ def _prepare_merge_outputs(
         abandoned_ids=abandoned_ids,
         auto_merged=eff_auto_export,
         van_index=van_index,
+        output_origins=output_origins,
     )
 
 
