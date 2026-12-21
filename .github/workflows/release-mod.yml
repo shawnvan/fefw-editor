@@ -116,9 +116,11 @@ jobs:
           leaves = {name.rsplit("/", 1)[-1] for name in binaries}
           for prefix in ("_imaging.", "_texture2ddecoder.", "backend_c.", "_tkinter."):
               assert any(leaf.startswith(prefix) for leaf in leaves), f"binary not bundled: {prefix}*"
+          toc_by_posix = {name.replace("\\", "/"): name for name in archive.toc}
           for path in ("unit_ids.json", "item_ids.json", "job_ids.json", "skill_ids.json",
                        "chinese_names.json", "ride_details.json", "icons/units/dante.png"):
-              assert archive.extract(path) == Path(path).read_bytes(), f"bundled file differs: {path}"
+              assert path in toc_by_posix, f"bundled file missing: {path}"
+              assert archive.extract(toc_by_posix[path]) == Path(path).read_bytes(), f"bundled file differs: {path}"
           print(f"Bundled workbench complete: {len(modules)} modules, {len(archive.toc)} entries")
 
       - name: Package
@@ -216,9 +218,11 @@ jobs:
           leaves = {name.rsplit("/", 1)[-1] for name in binaries}
           for prefix in ("_imaging.", "_texture2ddecoder.", "backend_c.", "_tkinter."):
               assert any(leaf.startswith(prefix) for leaf in leaves), f"binary not bundled: {prefix}*"
+          toc_by_posix = {name.replace("\\", "/"): name for name in archive.toc}
           for path in ("unit_ids.json", "item_ids.json", "job_ids.json", "skill_ids.json",
                        "chinese_names.json", "ride_details.json", "icons/units/dante.png"):
-              assert archive.extract(path) == Path(path).read_bytes(), f"bundled file differs: {path}"
+              assert path in toc_by_posix, f"bundled file missing: {path}"
+              assert archive.extract(toc_by_posix[path]) == Path(path).read_bytes(), f"bundled file differs: {path}"
           print(f"Bundled workbench complete: {len(modules)} modules, {len(archive.toc)} entries")
 
       - name: Check the binary starts
