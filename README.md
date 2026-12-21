@@ -29,7 +29,7 @@ RomFS 为基准（下称「基线」）。本分支只包含 Mod 工作台，与
 | **角色与立绘** | `Person`、`Growth`、`AssetTable`、`Profile`、`Reliance`、`Costume.bin` 及其文本 | 编辑角色数据，预览并导入立绘，新建或克隆角色 |
 | **地图与关卡** | `BattleField.bin`、`Dispos/*.bin`、`Person.bin`、`Terrains/*.txt` | 查看战场与部署配置，编辑敌方强度、持有物与掉落，在地图画布上移动单位、移动或放置宝箱 |
 
-| **Mod 合并（Beta）** | `GameData/*.bin`、`Dispos/*.bin`、`Msg/CNzh/*.msbt.zst`、`Terrains/*.txt`、`Face*.arc.zst`、`Icon_*.arc.zst` | 可视化双 Mod 三路合并：支持字段级与结构级冲突处理、跨文件引用完整性校验、合并方案保存与跨版本复用，以及导出前零写入预检与问题定位 |
+| **Mod 合并（Beta）** | `GameData/*.bin`、`Dispos/*.bin`、`Msg/CNzh/*.msbt.zst`、`Terrains/*.txt`、`Face*.arc.zst`、`Icon_*.arc.zst`、普通 RomFS 资源 | 可视化双 Mod 三路合并：支持字段级/结构级合并与普通资源整文件人工选边、跨文件引用完整性校验、合并方案保存与跨版本复用，以及导出前零写入预检、问题定位与最终差分预览 |
 
 另有三个只读视图：**Mod 差分对比**逐表列出 Mod 相对基线的增、删、改，
 **全量数据浏览**打开全部 `GameData/*.bin`，**地形与宝箱**浏览各地形文件。
@@ -160,7 +160,7 @@ python build_chinese_names.py <RomFS 目录> <简体中文语言文件夹名>
 | `gamedata_bin.py`、`msbt.py`、`g0_plan.py`、`merge_adapters.py` | `.bin` 与文本文件的解析和回写、G0 计划文件、三路合并 |
 | `game_assets.py`、`person_assets.py` | 游戏贴图与立绘的解码、预览和打包 |
 | `mod_global_save.py` | 全局保存与统一 RomFS 导出、跨编辑页校验与回滚保护 |
-| `mod_merge*.py` | 双 Mod 可视化合并（BIN/结构/Dispos/MSBT/地形/头像/图标）、方案复用与导出前预检 |
+| `mod_merge*.py` | 双 Mod 可视化合并（BIN/结构/Dispos/MSBT/地形/头像/图标/普通资源）、方案复用、导出前预检与最终差分预览 |
 | `mod_project.py`、`mod_session_base.py`、`mod_ui_theme.py`、`mod_ui_widgets.py` | 补丁工程、原子写入与备份、通用界面组件 |
 | `mod_tool.py` | 命令行工具 |
 | `fefw_core.py` | ID 哈希 |
