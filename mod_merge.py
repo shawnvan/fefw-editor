@@ -195,6 +195,13 @@ _PERSON_SENTINELS = frozenset({"", "PID_無し"})
 # Stable IDs & Data Models
 # ---------------------------------------------------------------------------
 
+RESOURCE_TABLE_NAME = "普通资源"
+RESOURCE_FIELD_NAME = "file"
+RESOURCE_FIELD_DISPLAY = "整个文件"
+RESOURCE_DROP_ADDED_DISPLAY = "不保留新增（省略输出）"
+RESOURCE_REVERT_BASE_DISPLAY = "恢复原版（省略输出）"
+
+
 def make_conflict_id(
     rel_path: str,
     table: str,
@@ -208,6 +215,33 @@ def make_conflict_id(
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+def make_resource_conflict_id(rel_posix: str) -> str:
+    """Build a canonical conflict identifier for a whole-file plain RomFS resource conflict."""
+    return json.dumps(
+        ["resource", rel_posix],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def parse_resource_conflict_id(cid: str) -> str | None:
+    """Strictly parse a plain resource conflict identifier, returning canonical `rel_posix` or None."""
+    if not isinstance(cid, str) or not cid:
+        return None
+    try:
+        parsed = json.loads(cid)
+    except Exception:
+        return None
+    if not isinstance(parsed, list) or len(parsed) != 2:
+        return None
+    if parsed[0] != "resource" or not isinstance(parsed[1], str) or not parsed[1]:
+        return None
+    rel_posix = parsed[1]
+    if cid != make_resource_conflict_id(rel_posix):
+        return None
+    return rel_posix
 
 
 def format_value_full(val: Any) -> str:
@@ -270,6 +304,7 @@ class MergeItem:
     icon_meta: dict[str, Any] | None = None
     struct_meta: dict[str, Any] | None = None
     dispos_meta: dict[str, Any] | None = None
+    resource_meta: dict[str, Any] | None = None
     semantic_fp: dict[str, Any] | None = None
 
 
@@ -296,7 +331,7 @@ class FilePlan:
     in_vanilla: bool
     in_a: bool
     in_b: bool
-    strategy: str  # "skip_unchanged" | "copy_a" | "copy_b" | "copy_same" | "merge_bin" | "merge_person_reliance" | "blocked"
+    strategy: str  # "skip_unchanged" | "copy_a" | "copy_b" | "copy_same" | "choose_resource" | "merge_bin" | "merge_person_reliance" | "blocked"
     auto_count: int = 0
     conflict_count: int = 0
     blocker_count: int = 0
@@ -336,6 +371,7 @@ class MergePlan:
     vanilla_dispos_rels: tuple[str, ...] = ()
     vanilla_dispos_scan_errors: tuple[str, ...] = ()
     tracked_absent_companions: tuple[str, ...] = ()
+    tracked_absent_resources: tuple[str, ...] = ()
     face_baseline_records: dict[str, FaceBaselineRecord] = field(default_factory=dict)
     icon_baseline_records: dict[str, FaceBaselineRecord] = field(default_factory=dict)
     icon_job_pairs: dict[str, Any] = field(default_factory=dict)
@@ -1330,6 +1366,103 @@ def find_vanilla_file(
     return None
 
 
+def _probe_vanilla_file_strict(
+    van_base: Path,
+    van_gd: Path,
+    rel_posix: str,
+    *,
+    van_index: _VanillaPathIndex | None = None,
+) -> tuple[str, Path | None, str]:
+    """Strictly inspect a vanilla baseline path without swallowing symlink or permission errors.
+
+    Returns `("present", path, "")`, `("absent", None, "")`, or `("error", None, reason)`.
+    """
+    parts = Path(rel_posix).parts
+    if not parts:
+        return "absent", None, ""
+    if parts[0].lower() == "gamedata":
+        candidates: list[tuple[Path, tuple[str, ...]]] = [(van_gd, parts[1:])]
+    elif parts[0].lower() == "msg" and len(parts) >= 3:
+        candidates = [
+            (van_base / "romfs", parts),
+            (van_base, parts),
+            (van_base, parts[1:]),
+        ]
+    else:
+        candidates = [
+            (van_base / "romfs", parts),
+            (van_base, parts),
+        ]
+
+    for base_root, segs in candidates:
+        if not segs:
+            continue
+        cur = base_root
+        try:
+            st_root = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            return "error", None, f"无法访问原版基线路径 {rel_posix}：{exc}"
+        if stat.S_ISLNK(st_root.st_mode):
+            return "error", None, f"原版基线路径包含符号链接，无法安全读取：{rel_posix}"
+        if not stat.S_ISDIR(st_root.st_mode):
+            continue
+
+        matched = True
+        for seg_idx, seg in enumerate(segs):
+            cur = cur / seg
+            is_last = seg_idx == len(segs) - 1
+            try:
+                st = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                matched = False
+                break
+            except OSError as exc:
+                return "error", None, f"无法访问原版基线路径 {rel_posix}：{exc}"
+            if stat.S_ISLNK(st.st_mode):
+                return "error", None, f"原版基线路径包含符号链接，无法安全读取：{rel_posix}"
+            if is_last:
+                if stat.S_ISREG(st.st_mode):
+                    return "present", cur, ""
+                if stat.S_ISDIR(st.st_mode):
+                    matched = False
+                    break
+                return "error", None, f"原版基线路径不是常规文件：{rel_posix}"
+            if not stat.S_ISDIR(st.st_mode):
+                matched = False
+                break
+        if matched:
+            return "present", cur, ""
+
+    if van_index is not None:
+        _canon, vpath, ambig = van_index.resolve(rel_posix)
+        if ambig is not None:
+            return "error", None, ambig
+        if vpath is not None:
+            try:
+                st = os.lstat(vpath)
+            except (FileNotFoundError, NotADirectoryError):
+                return "absent", None, ""
+            except OSError as exc:
+                return "error", None, f"无法访问原版基线路径 {rel_posix}：{exc}"
+            if stat.S_ISLNK(st.st_mode):
+                return "error", None, f"原版基线路径包含符号链接，无法安全读取：{rel_posix}"
+            if stat.S_ISREG(st.st_mode):
+                return "present", vpath, ""
+            if not stat.S_ISDIR(st.st_mode):
+                return "error", None, f"原版基线路径不是常规文件：{rel_posix}"
+        rel_low = rel_posix.lower()
+        for err_rel, err_msg in (
+            van_index._walk_errors + van_index._symlink_dirs + van_index._symlink_files
+        ):
+            low = err_rel.lower().rstrip("/")
+            if low and (rel_low == low or rel_low.startswith(low + "/")):
+                return "error", None, err_msg
+
+    return "absent", None, ""
+
+
 def _digest_file(path: Path, rel_posix: str, *, disk_rel: str = "") -> FileDigest:
     data = path.read_bytes()
     return FileDigest(
@@ -1452,18 +1585,27 @@ def _verify_inputs_unchanged_structured(plan: MergePlan) -> list[mmpf.InputDrift
             if comp_dep_err is not None:
                 _add("vanilla", rel, "companion_dep_error", f"原版基线依赖路径异常：{comp_dep_err}")
                 continue
+            if vp is None or not vp.is_file():
+                _add("vanilla", rel, "removed", f"原版基线文件已缺失：{rel}")
+                continue
         else:
-            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
-        if vp is None or not vp.is_file():
-            _add("vanilla", rel, "removed", f"原版基线文件已缺失：{rel}")
-            continue
+            v_state, vp, v_err = _probe_vanilla_file_strict(
+                plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index
+            )
+            if v_state == "error":
+                if expected_dig.sha256 != "__READ_ERROR__":
+                    _add("vanilla", rel, "read_error", v_err)
+                continue
+            if v_state == "absent" or vp is None:
+                _add("vanilla", rel, "removed", f"原版基线文件已缺失：{rel}")
+                continue
         try:
             cur_dig = _digest_file(vp, rel)
         except OSError as exc:
             if expected_dig.sha256 != "__READ_ERROR__":
                 _add("vanilla", rel, "read_error", f"原版基线文件读取失败：{rel}（{exc}）")
             continue
-        if cur_dig.sha256 != expected_dig.sha256:
+        if cur_dig.sha256 != expected_dig.sha256 or cur_dig.size != expected_dig.size:
             _add("vanilla", rel, "modified", f"原版基线文件内容已变更：{rel}")
 
     if plan.track_vanilla_terrains:
@@ -1507,11 +1649,17 @@ def _verify_inputs_unchanged_structured(plan: MergePlan) -> list[mmpf.InputDrift
         if vp is not None and vp.is_file():
             _add("vanilla", abs_comp, "companion_added", f"原版基线新增了引用校验依赖文件：{abs_comp}")
 
-    for rel in sorted((set(plan.mod_a_files) | set(plan.mod_b_files)) - checked_van):
+    for rel in sorted(
+        (set(plan.mod_a_files) | set(plan.mod_b_files) | set(plan.tracked_absent_resources)) - checked_van
+    ):
         if mmf.is_face_arc_rel_path(rel) or mmi.is_icon_arc_rel_path(rel):
             continue
-        vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index)
-        if vp is not None and vp.is_file():
+        v_state, _vp, v_err = _probe_vanilla_file_strict(
+            plan.vanilla_root, plan.vanilla_gamedata, rel, van_index=van_index
+        )
+        if v_state == "error":
+            _add("vanilla", rel, "read_error", v_err)
+        elif v_state == "present":
             _add("vanilla", rel, "added", f"原版基线新增了可比文件：{rel}")
 
     # Re-verify every Face*.arc.zst & Icon_*.arc.zst baseline source
@@ -3897,69 +4045,277 @@ def _analyze_icon_file(
 
 def _analyze_resource_file(
     rel_posix: str,
-    van_path: Path | None,
+    van_base: Path,
+    van_gd: Path,
     a_path: Path | None,
     b_path: Path | None,
     vanilla_files: dict[str, FileDigest],
     seq_box: list[int],
+    *,
+    van_index: _VanillaPathIndex | None = None,
+    a_dig: FileDigest | None = None,
+    b_dig: FileDigest | None = None,
+    seen_cids: set[str] | None = None,
+    absent_resources_out: set[str] | None = None,
 ) -> tuple[FilePlan | None, bool]:
-    """Analyze a non-table RomFS resource file (MSBT, terrain, textures, portraits, etc.)."""
+    """Analyze a plain RomFS resource file with strict baseline checks and whole-file A/B/BASE conflict resolution."""
     def _next_seq() -> int:
         seq_box[0] += 1
         return seq_box[0]
 
-    van_bytes = van_path.read_bytes() if van_path is not None else None
-    if van_path is not None:
-        vanilla_files.setdefault(rel_posix, _digest_file(van_path, rel_posix))
-    a_bytes = a_path.read_bytes() if a_path is not None else None
-    b_bytes = b_path.read_bytes() if b_path is not None else None
-
-    in_van = van_bytes is not None
-    in_a = a_bytes is not None
-    in_b = b_bytes is not None
-
-    def _size_lbl(data: bytes | None, absent_lbl: str) -> str:
-        if data is None:
+    def _size_lbl(dig: FileDigest | None, absent_lbl: str) -> str:
+        if dig is None:
             return absent_lbl
-        sha_short = hashlib.sha256(data).hexdigest()[:8]
-        return f"{len(data)} B ({sha_short})"
+        return f"{dig.size} B ({dig.sha256[:8]})"
 
+    def _blocked_plan(reason: str, *, in_van: bool, in_a: bool, in_b: bool, van_d: FileDigest | None = None, a_d: FileDigest | None = None, b_d: FileDigest | None = None) -> tuple[FilePlan, bool]:
+        absent_m = "沿用原版" if in_van else "（无）"
+        blk = _make_blocker_item(
+            rel_posix,
+            reason,
+            row_key=Path(rel_posix).name,
+            row_display=rel_posix,
+            field_display=RESOURCE_FIELD_DISPLAY,
+            base_val=_size_lbl(van_d, "（无原版）"),
+            a_val=_size_lbl(a_d, absent_m),
+            b_val=_size_lbl(b_d, absent_m),
+            seq=_next_seq(),
+        )
+        return (
+            FilePlan(
+                rel_path=rel_posix,
+                category="resource",
+                in_vanilla=in_van,
+                in_a=in_a,
+                in_b=in_b,
+                strategy="blocked",
+                blocker_count=1,
+                items=[blk],
+            ),
+            False,
+        )
+
+    v_state, van_path, v_err = _probe_vanilla_file_strict(
+        van_base, van_gd, rel_posix, van_index=van_index
+    )
+    if v_state == "error":
+        vanilla_files[rel_posix] = FileDigest(
+            rel_path=rel_posix, size=-1, sha256="__READ_ERROR__", disk_rel=rel_posix
+        )
+        return _blocked_plan(
+            f"原版普通资源 {rel_posix} 路径异常或无法读取：{v_err}",
+            in_van=False,
+            in_a=(a_path is not None),
+            in_b=(b_path is not None),
+            a_d=a_dig,
+            b_d=b_dig,
+        )
+
+    van_bytes: bytes | None = None
+    van_dig: FileDigest | None = None
+    if v_state == "present" and van_path is not None:
+        try:
+            van_bytes = van_path.read_bytes()
+        except OSError as exc:
+            vanilla_files[rel_posix] = FileDigest(
+                rel_path=rel_posix, size=-1, sha256="__READ_ERROR__", disk_rel=rel_posix
+            )
+            return _blocked_plan(
+                f"读取原版普通资源 {rel_posix} 失败：{exc}",
+                in_van=True,
+                in_a=(a_path is not None),
+                in_b=(b_path is not None),
+                a_d=a_dig,
+                b_d=b_dig,
+            )
+        van_dig = FileDigest(
+            rel_path=rel_posix,
+            size=len(van_bytes),
+            sha256=hashlib.sha256(van_bytes).hexdigest(),
+            disk_rel=rel_posix,
+        )
+        vanilla_files.setdefault(rel_posix, van_dig)
+    elif absent_resources_out is not None:
+        absent_resources_out.add(rel_posix)
+
+    def _same_digest(d1: FileDigest | None, d2: FileDigest | None) -> bool:
+        return d1 is not None and d2 is not None and d1.size == d2.size and d1.sha256 == d2.sha256
+
+    def _is_valid_digest(dig: FileDigest | None) -> bool:
+        return (
+            isinstance(dig, FileDigest)
+            and not isinstance(dig.size, bool)
+            and isinstance(dig.size, int)
+            and dig.size >= 0
+            and isinstance(dig.sha256, str)
+            and len(dig.sha256) == 64
+            and dig.sha256 != "__READ_ERROR__"
+        )
+
+    a_dig_eff: FileDigest | None = None
+    if a_path is not None:
+        if a_dig is not None:
+            if not _is_valid_digest(a_dig):
+                return _blocked_plan(
+                    f"Mod A 普通资源 {rel_posix} 的扫描摘要无效或读取失败",
+                    in_van=(van_dig is not None),
+                    in_a=True,
+                    in_b=(b_path is not None),
+                    van_d=van_dig,
+                    b_d=b_dig,
+                )
+            a_dig_eff = a_dig
+        else:
+            try:
+                a_bytes = a_path.read_bytes()
+            except OSError as exc:
+                return _blocked_plan(
+                    f"读取 Mod A 普通资源 {rel_posix} 失败：{exc}",
+                    in_van=(van_dig is not None),
+                    in_a=True,
+                    in_b=(b_path is not None),
+                    van_d=van_dig,
+                    b_d=b_dig,
+                )
+            a_dig_eff = FileDigest(
+                rel_path=rel_posix,
+                size=len(a_bytes),
+                sha256=hashlib.sha256(a_bytes).hexdigest(),
+                disk_rel=rel_posix,
+            )
+
+    b_dig_eff: FileDigest | None = None
+    if b_path is not None:
+        if b_dig is not None:
+            if not _is_valid_digest(b_dig):
+                return _blocked_plan(
+                    f"Mod B 普通资源 {rel_posix} 的扫描摘要无效或读取失败",
+                    in_van=(van_dig is not None),
+                    in_a=(a_dig_eff is not None),
+                    in_b=True,
+                    van_d=van_dig,
+                    a_d=a_dig_eff,
+                )
+            b_dig_eff = b_dig
+        else:
+            try:
+                b_bytes = b_path.read_bytes()
+            except OSError as exc:
+                return _blocked_plan(
+                    f"读取 Mod B 普通资源 {rel_posix} 失败：{exc}",
+                    in_van=(van_dig is not None),
+                    in_a=(a_dig_eff is not None),
+                    in_b=True,
+                    van_d=van_dig,
+                    a_d=a_dig_eff,
+                )
+            b_dig_eff = FileDigest(
+                rel_path=rel_posix,
+                size=len(b_bytes),
+                sha256=hashlib.sha256(b_bytes).hexdigest(),
+                disk_rel=rel_posix,
+            )
+
+    in_van = van_dig is not None
+    in_a = a_dig_eff is not None
+    in_b = b_dig_eff is not None
     absent_mod = "沿用原版" if in_van else "（无）"
+    res_meta: dict[str, Any] = {
+        "rel_path": rel_posix,
+        "base_digest": van_dig,
+        "a_digest": a_dig_eff,
+        "b_digest": b_dig_eff,
+    }
 
     if in_a and not in_b:
-        if in_van and a_bytes == van_bytes:
+        if in_van and _same_digest(a_dig_eff, van_dig):
             return None, True
         status, strat, res_lbl = "auto_a", "copy_a", "保留 A 资源"
     elif in_b and not in_a:
-        if in_van and b_bytes == van_bytes:
+        if in_van and _same_digest(b_dig_eff, van_dig):
             return None, True
         status, strat, res_lbl = "auto_b", "copy_b", "保留 B 资源"
-    elif a_bytes == b_bytes:
-        if in_van and a_bytes == van_bytes:
+    elif _same_digest(a_dig_eff, b_dig_eff):
+        if in_van and _same_digest(a_dig_eff, van_dig):
             return None, True
         status, strat, res_lbl = "auto_same", "copy_same", "两侧一致，保留一份"
     else:
-        # Both A and B present with different bytes
-        if in_van and a_bytes == van_bytes:
+        # Both A and B present with different digests
+        if in_van and _same_digest(a_dig_eff, van_dig):
             status, strat, res_lbl = "auto_b", "copy_b", "A 与原版相同，采用 B"
-        elif in_van and b_bytes == van_bytes:
+        elif in_van and _same_digest(b_dig_eff, van_dig):
             status, strat, res_lbl = "auto_a", "copy_a", "B 与原版相同，采用 A"
         else:
+            cid = make_resource_conflict_id(rel_posix)
+            plan_mod = _get_plan_fp_mod()
+            if len(cid) > plan_mod.MAX_CONFLICT_ID_LEN:
+                return _blocked_plan(
+                    f"普通资源冲突路径过长（冲突标识超过上限 {plan_mod.MAX_CONFLICT_ID_LEN}），无法进入人工选边：{rel_posix[:96]}…",
+                    in_van=in_van,
+                    in_a=True,
+                    in_b=True,
+                    van_d=van_dig,
+                    a_d=a_dig_eff,
+                    b_d=b_dig_eff,
+                )
+            try:
+                sfp = plan_mod.compute_resource_semantic_fp(
+                    rel_posix,
+                    base_digest=van_dig,
+                    a_digest=a_dig_eff,
+                    b_digest=b_dig_eff,
+                )
+            except plan_mod.MergePlanError as exc:
+                return _blocked_plan(
+                    f"普通资源路径不符合方案安全规范，已作为文件级阻断处理：{exc}",
+                    in_van=in_van,
+                    in_a=True,
+                    in_b=True,
+                    van_d=van_dig,
+                    a_d=a_dig_eff,
+                    b_d=b_dig_eff,
+                )
+            if seen_cids is not None:
+                if cid in seen_cids:
+                    return _blocked_plan(
+                        f"普通资源冲突 ID 重复：{cid}",
+                        in_van=in_van,
+                        in_a=True,
+                        in_b=True,
+                        van_d=van_dig,
+                        a_d=a_dig_eff,
+                        b_d=b_dig_eff,
+                    )
+                seen_cids.add(cid)
             reason = (
-                f"非表资源 {rel_posix} 在 A 与 B 中内容不同"
+                f"普通资源 {rel_posix} 在 A 与 B 中内容不同"
                 + ("（且均不同于原版）" if in_van else "（且无原版可比）")
-                + "，首版不支持自动合并非表资源，已阻断导出"
+                + "；请按整个文件选择 采用 A、采用 B 或 "
+                + ("恢复原版" if in_van else "不保留新增")
+                + "。导出将原样保留所选来源的全部字节，不检查内部格式与兼容性。"
             )
-            blk = _make_blocker_item(
-                rel_posix,
-                reason,
+            citem = MergeItem(
+                item_id=cid,
+                kind="conflict",
+                rel_path=rel_posix,
+                table=RESOURCE_TABLE_NAME,
+                group="",
+                row_id=rel_posix,
                 row_key=Path(rel_posix).name,
-                row_display=Path(rel_posix).name,
-                field_display="非表资源",
-                base_val=_size_lbl(van_bytes, "（无原版）"),
-                a_val=_size_lbl(a_bytes, absent_mod),
-                b_val=_size_lbl(b_bytes, absent_mod),
-                seq=_next_seq(),
+                row_display=rel_posix,
+                field=RESOURCE_FIELD_NAME,
+                field_display=RESOURCE_FIELD_DISPLAY,
+                base_val=_size_lbl(van_dig, "（无原版）"),
+                a_val=_size_lbl(a_dig_eff, absent_mod),
+                b_val=_size_lbl(b_dig_eff, absent_mod),
+                auto_result=None,
+                status="conflict",
+                status_label=_STATUS_LABELS["conflict"],
+                reason=reason,
+                conflict_id=cid,
+                base_absent=(not in_van),
+                resource_meta=res_meta,
+                semantic_fp=sfp,
             )
             return (
                 FilePlan(
@@ -3968,9 +4324,9 @@ def _analyze_resource_file(
                     in_vanilla=in_van,
                     in_a=True,
                     in_b=True,
-                    strategy="blocked",
-                    blocker_count=1,
-                    items=[blk],
+                    strategy="choose_resource",
+                    conflict_count=1,
+                    items=[citem],
                 ),
                 False,
             )
@@ -3979,19 +4335,21 @@ def _analyze_resource_file(
         item_id=json.dumps(["res", rel_posix, _next_seq()], ensure_ascii=False, separators=(",", ":")),
         kind="auto",
         rel_path=rel_posix,
-        table="",
+        table=RESOURCE_TABLE_NAME,
         group="",
-        row_id="resource",
+        row_id=rel_posix,
         row_key=Path(rel_posix).name,
-        row_display=Path(rel_posix).name,
-        field="",
-        field_display="非表资源",
-        base_val=_size_lbl(van_bytes, "（无原版）"),
-        a_val=_size_lbl(a_bytes, absent_mod),
-        b_val=_size_lbl(b_bytes, absent_mod),
+        row_display=rel_posix,
+        field=RESOURCE_FIELD_NAME,
+        field_display=RESOURCE_FIELD_DISPLAY,
+        base_val=_size_lbl(van_dig, "（无原版）"),
+        a_val=_size_lbl(a_dig_eff, absent_mod),
+        b_val=_size_lbl(b_dig_eff, absent_mod),
         auto_result=res_lbl,
         status=status,
         status_label=_STATUS_LABELS[status],
+        base_absent=(not in_van),
+        resource_meta=res_meta,
     )
     return (
         FilePlan(
@@ -4086,6 +4444,7 @@ def analyze_merge(
     icon_baseline_records: dict[str, FaceBaselineRecord] = {}
     icon_job_pairs: dict[str, Any] = {}
     icon_absent_companions: set[str] = set()
+    absent_resources: set[str] = set()
     icon_extra_warnings: list[str] = []
     icon_extra_warning_details: list[str] = []
     file_plans: dict[str, FilePlan] = {}
@@ -4390,11 +4749,17 @@ def analyze_merge(
         else:
             fp, is_unch = _analyze_resource_file(
                 rel_posix,
-                van_path,
+                van_base,
+                van_gd,
                 a_path,
                 b_path,
                 vanilla_files,
                 seq_box,
+                van_index=van_index,
+                a_dig=a_files.get(rel_posix),
+                b_dig=b_files.get(rel_posix),
+                seen_cids=seen_cids,
+                absent_resources_out=absent_resources,
             )
         if is_unch:
             unchanged_files.append(rel_posix)
@@ -4669,6 +5034,7 @@ def analyze_merge(
         vanilla_dispos_rels=tuple(vanilla_dispos_rels),
         vanilla_dispos_scan_errors=tuple(vanilla_dispos_scan_errors),
         tracked_absent_companions=tuple(sorted(relevant_absent_companions)),
+        tracked_absent_resources=tuple(sorted(absent_resources)),
         face_baseline_records=face_baseline_records,
         icon_baseline_records=icon_baseline_records,
         icon_job_pairs=icon_job_pairs,
@@ -5306,6 +5672,8 @@ def _conflict_hint_for_id(
     hits: list[str] = []
     ch_map = choices or {}
     for cid, citem in plan.conflicts.items():
+        if citem.table == RESOURCE_TABLE_NAME or citem.resource_meta is not None:
+            continue
         matched = False
         if citem.row_key == target_id or citem.group == target_id:
             matched = True
@@ -7551,6 +7919,7 @@ class _PreparedMergeBuild:
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]]
     staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]]
     staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]]
+    staged_resources: list[str]
     reverted_paths: list[str]
     actual_person_slot_remaps: dict[str, dict[str, int]]
     abandoned_ids: dict[str, set[str]]
@@ -7627,7 +7996,11 @@ def _collect_plan_and_choice_issues(
                     candidate_conflict_ids=(cid,),
                     locate_file_path=citem.rel_path,
                     current_choices=((cid, "未选"),),
-                    suggestion="可点击「定位」跳回该冲突并选择 采用 A / 采用 B / 恢复原版。",
+                    suggestion=(
+                        "可点击「定位」跳回该冲突并选择 采用 A / 采用 B / 恢复原版（不保留新增）。"
+                        if (citem.table == RESOURCE_TABLE_NAME and citem.base_absent)
+                        else "可点击「定位」跳回该冲突并选择 采用 A / 采用 B / 恢复原版。"
+                    ),
                     export_line=f"{citem.rel_path} [{citem.row_display}.{citem.field_display}]",
                 )
             )
@@ -7758,6 +8131,220 @@ def _raise_for_input_drifts(plan: MergePlan, romfs_root: Path | None) -> None:
         )
 
 
+def _build_resource_for_export(
+    rel_posix: str,
+    fp: FilePlan,
+    plan: MergePlan,
+    choices: dict[str, str],
+    van_index: _VanillaPathIndex,
+    consumed_resource_cids: set[str],
+) -> tuple[bytes | None, bool]:
+    """Resolve one plain RomFS resource file against frozen digests, returning `(blob_or_none, omitted)`."""
+    a_disk_p = _mod_disk_path(plan.mod_a_root, plan.mod_a_files, rel_posix)
+    b_disk_p = _mod_disk_path(plan.mod_b_root, plan.mod_b_files, rel_posix)
+
+    def _read_and_verify(path: Path, expected: FileDigest | None, side_lbl: str) -> bytes:
+        try:
+            blob = path.read_bytes()
+        except OSError as exc:
+            raise MergeStaleInputError(f"读取 {side_lbl} 普通资源失败 ({rel_posix})：{exc}") from exc
+        if expected is not None:
+            actual_sha = hashlib.sha256(blob).hexdigest()
+            if len(blob) != expected.size or actual_sha != expected.sha256:
+                raise MergeStaleInputError(
+                    f"普通资源内容与分析冻结摘要不一致 ({rel_posix}, {side_lbl})："
+                    f"预期 {expected.size} B / {expected.sha256[:12]}，实际 {len(blob)} B / {actual_sha[:12]}"
+                )
+        return blob
+
+    if fp.strategy == "choose_resource":
+        cid = make_resource_conflict_id(rel_posix)
+        citem = plan.conflicts.get(cid)
+        if citem is None:
+            raise MergeValidationError(f"普通资源冲突项缺失：{cid}")
+        if cid in consumed_resource_cids:
+            raise MergeValidationError(f"构建期间检测到重复消费同一普通资源冲突决策：{cid}")
+        ch = choices.get(cid)
+        if not _is_valid_choice(ch):
+            raise MergeConflictUnresolvedError(f"普通资源冲突尚未选择有效决策：{rel_posix}")
+        consumed_resource_cids.add(cid)
+        rmeta = citem.resource_meta if isinstance(citem.resource_meta, dict) else {}
+        if ch == CHOICE_BASE:
+            return None, True
+        if ch == CHOICE_A:
+            exp_dig = rmeta.get("a_digest") if isinstance(rmeta.get("a_digest"), FileDigest) else plan.mod_a_files.get(rel_posix)
+            if exp_dig is None:
+                raise MergeValidationError(f"普通资源冲突缺少 A 侧冻结摘要：{rel_posix}")
+            return _read_and_verify(a_disk_p, exp_dig, "Mod A"), False
+        exp_dig = rmeta.get("b_digest") if isinstance(rmeta.get("b_digest"), FileDigest) else plan.mod_b_files.get(rel_posix)
+        if exp_dig is None:
+            raise MergeValidationError(f"普通资源冲突缺少 B 侧冻结摘要：{rel_posix}")
+        return _read_and_verify(b_disk_p, exp_dig, "Mod B"), False
+
+    if fp.strategy in ("copy_a", "copy_same"):
+        exp_dig = plan.mod_a_files.get(rel_posix)
+        if exp_dig is None:
+            raise MergeValidationError(f"自动复制普通资源缺少 Mod A 冻结摘要：{rel_posix}")
+        if fp.strategy == "copy_same" and rel_posix in plan.mod_b_files:
+            b_dig = plan.mod_b_files[rel_posix]
+            if exp_dig.size != b_dig.size or exp_dig.sha256 != b_dig.sha256:
+                raise MergeValidationError(f"copy_same 普通资源 A/B 冻结摘要不一致：{rel_posix}")
+        blob = _read_and_verify(a_disk_p, exp_dig, "Mod A")
+    elif fp.strategy == "copy_b":
+        exp_dig = plan.mod_b_files.get(rel_posix)
+        if exp_dig is None:
+            raise MergeValidationError(f"自动复制普通资源缺少 Mod B 冻结摘要：{rel_posix}")
+        blob = _read_and_verify(b_disk_p, exp_dig, "Mod B")
+    else:
+        raise MergeBlockedError(f"资源文件 {rel_posix} 无法导出（策略：{fp.strategy}）")
+
+    frozen_van = plan.vanilla_files.get(rel_posix)
+    v_state, vp, v_err = _probe_vanilla_file_strict(
+        plan.vanilla_root, plan.vanilla_gamedata, rel_posix, van_index=van_index
+    )
+    if v_state == "error":
+        raise MergeStaleInputError(f"原版普通资源路径异常或不可读 ({rel_posix})：{v_err}")
+    if frozen_van is not None:
+        if v_state != "present" or vp is None:
+            raise MergeStaleInputError(f"构建期间原版普通资源已缺失 ({rel_posix})")
+        try:
+            van_blob = vp.read_bytes()
+        except OSError as exc:
+            raise MergeStaleInputError(f"读取原版普通资源失败 ({rel_posix})：{exc}") from exc
+        van_sha = hashlib.sha256(van_blob).hexdigest()
+        if len(van_blob) != frozen_van.size or van_sha != frozen_van.sha256:
+            raise MergeStaleInputError(
+                f"构建期间原版普通资源内容与分析冻结摘要不一致 ({rel_posix})："
+                f"预期 {frozen_van.size} B / {frozen_van.sha256[:12]}，实际 {len(van_blob)} B / {van_sha[:12]}"
+            )
+        if frozen_van.size == exp_dig.size and frozen_van.sha256 == exp_dig.sha256:
+            raise MergeValidationError(
+                f"普通资源计划异常：策略 {fp.strategy} 的冻结摘要与原版一致，不应静默省略 ({rel_posix})"
+            )
+    elif v_state == "present":
+        raise MergeStaleInputError(f"构建期间原版基线新增了可比普通资源 ({rel_posix})")
+    return blob, False
+
+
+def verify_resource_choices_readback(
+    plan: MergePlan,
+    choices: dict[str, str],
+    stage_romfs: Path,
+    written_rels: list[str],
+) -> None:
+    """Independently verify staged plain RomFS resource files against frozen digests and choices."""
+    written_set = set(written_rels)
+    written_ancestor_dirs: set[str] = set()
+    for wrel in written_rels:
+        parts = tuple(p for p in wrel.split("/") if p)
+        if len(parts) >= 2:
+            norm_parts = tuple(_normalize_output_path_segment_key(p) for p in parts)
+            for i in range(1, len(norm_parts)):
+                written_ancestor_dirs.add("/".join(norm_parts[:i]))
+
+    def _assert_absent_or_legal_parent(rel_posix: str, label: str) -> None:
+        staged_p = stage_romfs / rel_posix
+        try:
+            st = os.lstat(staged_p)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as exc:
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：无法检查暂存路径 {rel_posix}（{exc}）"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：检测到符号链接残留 {rel_posix}"
+            )
+        if stat.S_ISREG(st.st_mode):
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：不应写出但检测到残留文件 {rel_posix}"
+            )
+        if stat.S_ISDIR(st.st_mode):
+            norm_rel = "/".join(
+                _normalize_output_path_segment_key(p) for p in rel_posix.split("/") if p
+            )
+            if norm_rel in written_ancestor_dirs:
+                return
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：检测到意外残留目录 {rel_posix}"
+            )
+        raise MergeValidationError(
+            f"普通资源回读核对失败（{label}）：检测到非常规残留条目 {rel_posix}"
+        )
+
+    def _assert_matches_digest(rel_posix: str, expected: FileDigest, label: str) -> None:
+        staged_p = stage_romfs / rel_posix
+        try:
+            st = os.lstat(staged_p)
+        except OSError as exc:
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：暂存文件缺失或不可读取 {rel_posix}（{exc}）"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：暂存路径不是普通文件 {rel_posix}"
+            )
+        try:
+            disk_bytes = staged_p.read_bytes()
+        except OSError as exc:
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：读取暂存文件失败 {rel_posix}（{exc}）"
+            ) from exc
+        actual_sha = hashlib.sha256(disk_bytes).hexdigest()
+        if len(disk_bytes) != expected.size or actual_sha != expected.sha256:
+            raise MergeValidationError(
+                f"普通资源回读核对失败（{label}）：{rel_posix} "
+                f"预期={expected.size} B/{expected.sha256}，"
+                f"实际={len(disk_bytes)} B/{actual_sha}"
+            )
+
+    for cid, citem in sorted(plan.conflicts.items()):
+        if citem.table != RESOURCE_TABLE_NAME:
+            continue
+        rmeta = citem.resource_meta
+        if not isinstance(rmeta, dict):
+            raise MergeValidationError(f"普通资源回读核对失败：缺少冻结三方元数据 ({citem.rel_path})")
+        rel_posix = citem.rel_path
+        ch = choices.get(cid)
+        if ch == CHOICE_BASE:
+            if rel_posix in written_set:
+                raise MergeValidationError(
+                    f"普通资源回读核对失败（选择 BASE）：不应写出但出现在写入清单中 ({rel_posix})"
+                )
+            _assert_absent_or_legal_parent(rel_posix, "选择 BASE")
+        elif ch in (CHOICE_A, CHOICE_B):
+            dig_key = "a_digest" if ch == CHOICE_A else "b_digest"
+            exp_dig = rmeta.get(dig_key)
+            if not isinstance(exp_dig, FileDigest):
+                raise MergeValidationError(
+                    f"普通资源回读核对失败：缺少 {ch} 侧冻结摘要 ({rel_posix})"
+                )
+            if rel_posix not in written_set:
+                raise MergeValidationError(
+                    f"普通资源回读核对失败（选择 {ch}）：预期应写出但未写入清单 ({rel_posix})"
+                )
+            _assert_matches_digest(rel_posix, exp_dig, f"选择 {ch}")
+        else:
+            raise MergeValidationError(f"普通资源回读核对失败：无效选择 {ch!r} ({rel_posix})")
+
+    for rel_posix, fp in sorted(plan.files.items()):
+        if fp.category != "resource" or fp.strategy not in ("copy_a", "copy_b", "copy_same"):
+            continue
+        exp_dig = (
+            plan.mod_b_files.get(rel_posix)
+            if fp.strategy == "copy_b"
+            else plan.mod_a_files.get(rel_posix)
+        )
+        if exp_dig is None:
+            raise MergeValidationError(f"普通资源回读核对失败：缺少冻结摘要 ({rel_posix})")
+        if rel_posix not in written_set:
+            raise MergeValidationError(
+                f"普通资源回读核对失败（自动 {fp.strategy}）：预期应写出但被错误省略 ({rel_posix})"
+            )
+        _assert_matches_digest(rel_posix, exp_dig, f"自动 {fp.strategy}")
+
+
 def _prepare_merge_outputs(
     plan: MergePlan,
     choices: dict[str, str],
@@ -7784,7 +8371,13 @@ def _prepare_merge_outputs(
     expected_bin_cids = {
         cid
         for cid, citem in plan.conflicts.items()
-        if citem.table not in ("MSBT", "地形", "头像", "图标")
+        if citem.table not in ("MSBT", "地形", "头像", "图标", RESOURCE_TABLE_NAME)
+    }
+    consumed_resource_cids: set[str] = set()
+    expected_resource_cids = {
+        cid
+        for cid, citem in plan.conflicts.items()
+        if citem.table == RESOURCE_TABLE_NAME
     }
 
     def _make_resolver(rel_path: str) -> Callable[[dict[str, Any]], str | None]:
@@ -7853,6 +8446,7 @@ def _prepare_merge_outputs(
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] = {}
     staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]] = {}
     staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]] = {}
+    staged_resources: list[str] = []
     reverted_paths: list[str] = []
     actual_person_slot_remaps: dict[str, dict[str, int]] = {}
 
@@ -8065,17 +8659,20 @@ def _prepare_merge_outputs(
             continue
 
         if fp.category == "resource":
-            if fp.strategy in ("copy_a", "copy_same"):
-                blob = a_disk_p.read_bytes()
-            elif fp.strategy == "copy_b":
-                blob = b_disk_p.read_bytes()
-            else:
-                raise MergeBlockedError(f"资源文件 {rel_posix} 无法导出（策略：{fp.strategy}）")
-            vp = find_vanilla_file(plan.vanilla_root, plan.vanilla_gamedata, rel_posix, van_index=van_index)
-            if vp is not None and vp.read_bytes() == blob:
+            res_blob, res_omitted = _build_resource_for_export(
+                rel_posix,
+                fp,
+                plan,
+                choices,
+                van_index,
+                consumed_resource_cids,
+            )
+            staged_resources.append(rel_posix)
+            if res_omitted:
                 reverted_paths.append(rel_posix)
             else:
-                staged_bytes[rel_posix] = blob
+                assert res_blob is not None
+                staged_bytes[rel_posix] = res_blob
             continue
 
         # Regular GameData/**/*.bin
@@ -8220,6 +8817,11 @@ def _prepare_merge_outputs(
         raise MergeValidationError(
             f"重算期间存在 {len(missed_bin_cids)} 项 BIN 冲突决策未被消费（分析计划与重算不一致）：{missed_bin_cids[:3]}"
         )
+    missed_res_cids = sorted(expected_resource_cids - consumed_resource_cids)
+    if missed_res_cids:
+        raise MergeValidationError(
+            f"重算期间存在 {len(missed_res_cids)} 项普通资源冲突决策未被消费（分析计划与重算不一致）：{missed_res_cids[:3]}"
+        )
 
     # Check illegal top-level `romfs` paths and case/Unicode-equivalent collisions across outputs
     illegal_romfs = _detect_illegal_top_level_romfs_paths(staged_bytes.keys())
@@ -8259,6 +8861,7 @@ def _prepare_merge_outputs(
         staged_terrains=staged_terrains,
         staged_faces=staged_faces,
         staged_icons=staged_icons,
+        staged_resources=staged_resources,
         reverted_paths=reverted_paths,
         actual_person_slot_remaps=actual_person_slot_remaps,
         abandoned_ids=abandoned_ids,
@@ -8501,7 +9104,12 @@ def export_merge(
             raise MergeValidationError(str(exc)) from exc
 
         for cid, citem in plan.conflicts.items():
-            if citem.table in ("MSBT", "地形", "头像", "图标") or citem.struct_meta is not None or citem.dispos_meta is not None:
+            if (
+                citem.table in ("MSBT", "地形", "头像", "图标", RESOURCE_TABLE_NAME)
+                or citem.struct_meta is not None
+                or citem.dispos_meta is not None
+                or citem.resource_meta is not None
+            ):
                 continue
             ch = choices[cid]
             expected_val = (
@@ -8526,6 +9134,9 @@ def export_merge(
                     f"回读核对失败：{citem.rel_path} [{citem.row_display}.{citem.field_display}] "
                     f"预期={expected_val!r}，实际={actual_val!r}"
                 )
+
+        # Independent plain RomFS resource disk readback verification against frozen analysis digests
+        verify_resource_choices_readback(plan, choices, stage_romfs, written_rels)
 
         # Verify physical staged files match expected written_rels 1-to-1 with distinct inodes right before delivery
         _verify_staged_physical_manifest(stage_romfs, written_rels)
@@ -8564,6 +9175,8 @@ def export_merge(
             fmt_parts.append("头像")
         if staged_icons:
             fmt_parts.append("图标")
+        if prep.staged_resources:
+            fmt_parts.append("普通资源")
         fmt_label = "/".join(fmt_parts) + "格式"
 
         return {

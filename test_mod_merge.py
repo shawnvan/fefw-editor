@@ -465,15 +465,21 @@ class ModMergeHeadlessTests(unittest.TestCase):
             self.assertEqual(plan.files["GameData/Data.bin"].strategy, "blocked")
             self.assertEqual(plan.files["GameData/Growth.bin"].strategy, "blocked")
             self.assertEqual(plan.files["GameData/Item.bin"].strategy, "blocked")
-            self.assertEqual(plan.files["UI/Face/clash.png"].strategy, "blocked")
+            clash_fp = plan.files["UI/Face/clash.png"]
+            clash_cid = mm.make_resource_conflict_id("UI/Face/clash.png")
+            self.assertEqual(clash_fp.category, "resource")
+            self.assertEqual(clash_fp.strategy, "choose_resource")
+            self.assertEqual(clash_fp.conflict_count, 1)
+            self.assertEqual(clash_fp.blocker_count, 0)
+            self.assertIn(clash_cid, plan.conflicts)
             self.assertTrue(any("大小写冲突" in b.reason for b in plan.blockers))
             if anon_idx is not None:
                 self.assertEqual(plan.files["GameData/Costume.bin"].strategy, "blocked")
             if van_res.is_file():
                 self.assertEqual(plan.files["Layout/Battle.arc.zst"].strategy, "copy_b")
-            self.assertFalse(plan.can_export({job_conf.conflict_id: mm.CHOICE_A}))
+            self.assertFalse(plan.can_export({job_conf.conflict_id: mm.CHOICE_A, clash_cid: mm.CHOICE_A}))
             with self.assertRaises(mm.MergeBlockedError):
-                mm.export_merge(plan, {job_conf.conflict_id: mm.CHOICE_A}, t / "out_still_blocked")
+                mm.export_merge(plan, {job_conf.conflict_id: mm.CHOICE_A, clash_cid: mm.CHOICE_A}, t / "out_still_blocked")
 
             # Duplicate JID in Job.bin MUST still be blocked (cannot upgrade to structural choice),
             # and on-disk duplicate key in Item.bin MUST also be blocked by analyze_merge.

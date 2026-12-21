@@ -1252,16 +1252,33 @@ class TestGroup4IntegrityDriftBlockersAndCancel(unittest.TestCase):
             with self.assertRaises(mmp.MergePlanStaleError):
                 mmp.save_merge_plan_file(p_re1, rep1.restored_choices, tdp / "stale_save.json")
 
-            # Current plan with blocker (conflicting plain resource) -> restores conflict but STILL blocks export!
+            # Conflicting plain resource -> restores old choice, keeps new resource unresolved & blocks export
             _write_bytes(a1 / "romfs" / "UI" / "conflict_res.bin", b"aaa")
             _write_bytes(b1 / "romfs" / "UI" / "conflict_res.bin", b"bbb")
+            ld_res, p_res, _ = mmp.load_and_analyze_merge_plan(plan_path, ROOT, a1, b1)
+            rep_res = mmp.match_merge_plan(ld_res, p_res, direction=mmp.DIRECTION_DIRECT)
+            res_cid = mm.make_resource_conflict_id("UI/conflict_res.bin")
+            self.assertEqual(rep_res.restored_count, 1)
+            self.assertEqual(rep_res.added_count, 1)
+            self.assertEqual(p_res.blocker_count, 0)
+            self.assertIn(res_cid, p_res.conflicts)
+            self.assertNotIn(res_cid, rep_res.restored_choices)
+            self.assertFalse(p_res.can_export(rep_res.restored_choices))
+            with self.assertRaises(mm.MergeConflictUnresolvedError):
+                mm.export_merge(p_res, rep_res.restored_choices, tdp / "out_res_unresolved")
+
+            # Current plan with real blocker (GameData/Data.bin) -> restores choice but STILL cannot bypass blocker!
+            _write_bytes(a1 / "romfs" / "GameData" / "Data.bin", b"DATA_BIN_BLOCKER")
             ld_blk, p_blk, _ = mmp.load_and_analyze_merge_plan(plan_path, ROOT, a1, b1)
             rep_blk = mmp.match_merge_plan(ld_blk, p_blk, direction=mmp.DIRECTION_DIRECT)
             self.assertEqual(rep_blk.restored_count, 1)
             self.assertGreater(p_blk.blocker_count, 0)
+            blk_choices = dict(rep_blk.restored_choices)
+            blk_choices[res_cid] = mm.CHOICE_A
             self.assertFalse(p_blk.can_export(rep_blk.restored_choices))
+            self.assertFalse(p_blk.can_export(blk_choices))
             with self.assertRaises(mm.MergeBlockedError):
-                mm.export_merge(p_blk, rep_blk.restored_choices, tdp / "out_blk")
+                mm.export_merge(p_blk, blk_choices, tdp / "out_blk")
 
 
 # ---------------------------------------------------------------------------

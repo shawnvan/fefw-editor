@@ -500,7 +500,7 @@ class PlanConflictIndex:
                     self.by_icon_tex[(rel_low, tname)].append(cid)
                 continue
 
-            if table == "MSBT" or table == "头像":
+            if table in ("MSBT", "头像", "普通资源"):
                 continue
 
             # Regular BIN field conflict (including GameData/Dispos/sub/*.bin)
@@ -1108,6 +1108,17 @@ def preflight_merge(
             path_issues: list[PreflightIssue] = []
             for idx_c, col in enumerate(raw_collisions, 1):
                 c_kind, p1, p2 = col
+                cand_cids: list[str] = []
+                for p_cand in (p1, p2):
+                    if p_cand:
+                        rcid = mm.make_resource_conflict_id(p_cand)
+                        if rcid in plan.conflicts and rcid not in cand_cids:
+                            cand_cids.append(rcid)
+                cand_tuple = tuple(cand_cids)
+                cur_choices_snap = tuple(
+                    (cid_k, choices_snap.get(cid_k) if is_valid_choice(choices_snap.get(cid_k)) else "未选")
+                    for cid_k in cand_tuple
+                )
                 if c_kind == "top_level_romfs":
                     loc_p = p1 if p1 in plan.files else ""
                     msg_c = f"输出路径存在非法顶层 romfs 结构（将形成 romfs/{p1}）：{p1!r}"
@@ -1122,6 +1133,8 @@ def preflight_merge(
                             object_display=p1,
                             raw_ref_value=p1,
                             reason=msg_c,
+                            candidate_conflict_ids=cand_tuple,
+                            current_choices=cur_choices_snap,
                             locate_file_path=loc_p,
                             suggestion="输出根目录 romfs/ 下禁止出现名为 romfs 的顶层文件或目录，请检查源 Mod 目录结构或移除该文件。",
                             export_line=msg_c,
@@ -1141,6 +1154,8 @@ def preflight_merge(
                             object_display=f"{p1} <-> {p2}",
                             raw_ref_value=f"{p1} <-> {p2}",
                             reason=msg_c,
+                            candidate_conflict_ids=cand_tuple,
+                            current_choices=cur_choices_snap,
                             locate_file_path=loc_p,
                             suggestion="两个输出路径在 Unicode 规范化（NFC）与大小写无关规则下等价，在不同文件系统上会互相覆盖或导致回读/交付不一致，请重命名或移除其中一侧。",
                             export_line=msg_c,
@@ -1161,6 +1176,8 @@ def preflight_merge(
                             object_display=f"{p1} <-> {p2}",
                             raw_ref_value=f"{p1} <-> {p2}",
                             reason=msg_c,
+                            candidate_conflict_ids=cand_tuple,
+                            current_choices=cur_choices_snap,
                             locate_file_path=loc_p,
                             suggestion="同一输出路径不能同时作为文件和目录（含大小写无关及 Unicode 等价路径冲突），请调整源 Mod 中冲突文件路径或移除其中一侧。",
                             export_line=msg_c,

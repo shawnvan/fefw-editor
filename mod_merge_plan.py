@@ -58,6 +58,7 @@ CONFLICT_KIND_TERRAIN = "terrain"
 CONFLICT_KIND_FACE = "face"
 CONFLICT_KIND_ICON = "icon"
 CONFLICT_KIND_DISPOS = "dispos"
+CONFLICT_KIND_RESOURCE = "resource"
 
 VALID_CONFLICT_KINDS = frozenset({
     CONFLICT_KIND_BIN_FIELD,
@@ -68,6 +69,7 @@ VALID_CONFLICT_KINDS = frozenset({
     CONFLICT_KIND_FACE,
     CONFLICT_KIND_ICON,
     CONFLICT_KIND_DISPOS,
+    CONFLICT_KIND_RESOURCE,
 })
 
 DIRECTION_AUTO = "auto"
@@ -1370,6 +1372,51 @@ def compute_dispos_semantic_fp(
     }
 
 
+def compute_resource_semantic_fp(
+    rel_path: str,
+    *,
+    base_digest: mm.FileDigest | None,
+    a_digest: mm.FileDigest | None,
+    b_digest: mm.FileDigest | None,
+) -> dict[str, Any]:
+    """Compute frozen 3-way semantic fingerprints for one whole-file plain RomFS resource conflict."""
+    rel_clean = _validate_rel_path(rel_path, field_name="rel_path")
+
+    def _side_fp(dig: mm.FileDigest | None) -> str:
+        h = _CanonicalHasher("resource")
+        h.write_str(rel_clean)
+        if dig is None:
+            h.write_absent()
+            return h.hexdigest()
+        if not isinstance(dig, mm.FileDigest):
+            raise MergePlanError(f"普通资源指纹需要 FileDigest：{rel_clean}")
+        if isinstance(dig.size, bool) or not isinstance(dig.size, int) or dig.size < 0:
+            raise MergePlanError(f"普通资源文件长度非法：{rel_clean} ({dig.size!r})")
+        sha = _validate_sha256(dig.sha256, field_name="resource.sha256")
+        h.write_tag(b"P")
+        h.write_int(dig.size)
+        h.write_str(sha)
+        return h.hexdigest()
+
+    locator = {
+        "rel_path": _truncate_locator(rel_clean, MAX_REL_PATH_LEN),
+        "table": mm.RESOURCE_TABLE_NAME,
+        "row_id": _truncate_locator(rel_clean, MAX_REL_PATH_LEN),
+        "row_key": _truncate_locator(PurePosixPath(rel_clean).name),
+        "field": mm.RESOURCE_FIELD_NAME,
+    }
+    return {
+        "kind": CONFLICT_KIND_RESOURCE,
+        "fp_version": FINGERPRINT_VERSION,
+        "base": _side_fp(base_digest),
+        "a": _side_fp(a_digest),
+        "b": _side_fp(b_digest),
+        "identity_reliable": True,
+        "identity_note": "",
+        "locator": locator,
+    }
+
+
 def _extract_item_semantic_fp(item: mm.MergeItem) -> dict[str, Any]:
     """Return frozen semantic fingerprint dict from `MergeItem`, failing closed if unavailable."""
     sfp = getattr(item, "semantic_fp", None)
@@ -1412,7 +1459,14 @@ def _extract_item_semantic_fp(item: mm.MergeItem) -> dict[str, Any]:
             a_summary=item.icon_meta.get("a_summary"),
             b_summary=item.icon_meta.get("b_summary"),
         )
-    if item.table not in ("MSBT", "地形", "头像", "图标") and item.field:
+    if item.table == mm.RESOURCE_TABLE_NAME and isinstance(item.resource_meta, dict):
+        return compute_resource_semantic_fp(
+            item.rel_path,
+            base_digest=item.resource_meta.get("base_digest"),
+            a_digest=item.resource_meta.get("a_digest"),
+            b_digest=item.resource_meta.get("b_digest"),
+        )
+    if item.table not in ("MSBT", "地形", "头像", "图标", mm.RESOURCE_TABLE_NAME) and item.field:
         return compute_bin_field_semantic_fp(
             item.rel_path,
             item.table,
@@ -1988,7 +2042,14 @@ def _validate_conflict_id_format(kind: str, cid: str) -> None:
     _validate_no_surrogates(parsed, loc="conflict_id")
     if any("\x00" in x for x in parsed):
         raise MergePlanFormatError("conflict_id 内部字段包含非法 NUL 字符")
-    if kind == CONFLICT_KIND_DISPOS:
+    if kind == CONFLICT_KIND_RESOURCE:
+        if len(parsed) != 2 or parsed[0] != "resource":
+            raise MergePlanFormatError(f"普通资源 conflict_id 与类型 {kind} 不匹配：{cid!r}")
+        res_rel = _validate_rel_path(parsed[1], field_name="conflict_id.rel_path")
+        expected_cid = mm.make_resource_conflict_id(res_rel)
+        if cid != expected_cid:
+            raise MergePlanFormatError(f"普通资源 conflict_id 不是规范紧凑 JSON：{cid!r}")
+    elif kind == CONFLICT_KIND_DISPOS:
         parsed_d = mmd.parse_dispos_conflict_id(cid)
         if parsed_d is None:
             raise MergePlanFormatError(f"Dispos conflict_id 格式非法：{cid!r}")
@@ -2271,6 +2332,24 @@ def parse_merge_plan_bytes(
             loc_clean[lk] = lv
         if "rel_path" not in loc_clean:
             raise MergePlanFormatError(f"conflicts[{idx}].locator 缺少 rel_path")
+        if kind == CONFLICT_KIND_RESOURCE:
+            res_rel = json.loads(cid)[1]
+            if loc_clean["rel_path"] != res_rel:
+                raise MergePlanFormatError(
+                    f"conflicts[{idx}] 普通资源 locator.rel_path 与 conflict_id 不一致：{loc_clean['rel_path']!r} != {res_rel!r}"
+                )
+            if "table" in loc_clean and loc_clean["table"] != mm.RESOURCE_TABLE_NAME:
+                raise MergePlanFormatError(
+                    f"conflicts[{idx}] 普通资源 locator.table 非法：{loc_clean['table']!r}"
+                )
+            if "field" in loc_clean and loc_clean["field"] != mm.RESOURCE_FIELD_NAME:
+                raise MergePlanFormatError(
+                    f"conflicts[{idx}] 普通资源 locator.field 非法：{loc_clean['field']!r}"
+                )
+            if "row_id" in loc_clean and loc_clean["row_id"] != res_rel:
+                raise MergePlanFormatError(
+                    f"conflicts[{idx}] 普通资源 locator.row_id 与路径不一致：{loc_clean['row_id']!r} != {res_rel!r}"
+                )
 
         entry = SavedConflictEntry(
             kind=kind,
@@ -2514,6 +2593,8 @@ def _format_locator_object_and_field(loc: dict[str, str], kind: str) -> tuple[st
         sarc = loc.get("sarc_entry", "")
         tex = loc.get("texture_name") or rk
         return f"{sarc} / {tex}" if sarc else tex, fld or "texture"
+    if kind == CONFLICT_KIND_RESOURCE:
+        return f"{mm.RESOURCE_TABLE_NAME} / {loc.get('rel_path', '') or rk}", mm.RESOURCE_FIELD_DISPLAY
     parts = [p for p in (tbl, grp, rk) if p]
     return " / ".join(parts) or loc.get("rel_path", ""), fld
 
@@ -2550,6 +2631,7 @@ class _ObsoleteDiagIndex:
         self.auto_icon: dict[tuple[str, str], str] = {}
         self.auto_dispos_unit: dict[tuple[str, str, str, str], str] = {}
         self.auto_dispos_row: dict[tuple[str, str, str], str] = {}
+        self.auto_resource: dict[str, str] = {}
 
         for rel, fp in current_plan.files.items():
             for it in fp.items:
@@ -2579,6 +2661,8 @@ class _ObsoleteDiagIndex:
                         self.auto_face.setdefault((rel, it.row_key), lbl)
                     elif it.table == "图标":
                         self.auto_icon.setdefault((rel, it.row_key), lbl)
+                    elif fp.category == "resource":
+                        self.auto_resource.setdefault(rel, lbl)
                     elif it.table == mmd.DISPOS_TABLE_NAME and it.row_id.startswith("er:"):
                         if it.field:
                             self.auto_dispos_unit.setdefault((rel, it.group, it.row_id, it.field), lbl)
@@ -2657,6 +2741,10 @@ class _ObsoleteDiagIndex:
             st = self.auto_icon.get((rel, tex_k))
             if st is not None:
                 return f"原图标冲突已转为自动合并（{st}）"
+        elif kind == CONFLICT_KIND_RESOURCE:
+            st = self.auto_resource.get(rel)
+            if st is not None:
+                return f"原普通资源冲突已转为自动合并（{st}）"
 
         if fp.blocker_count > 0:
             return "原冲突已失效（所在文件当前存在阻断项）"

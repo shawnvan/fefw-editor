@@ -512,6 +512,7 @@ class TestIconMergeGroup1And2(unittest.TestCase):
                 _write_bytes(t / "nwl_a", nwl, b"AAA")
                 _write_bytes(t / "nwl_b", nwl, b"BBB")
             plan_nwl = mm.analyze_merge(van, t / "nwl_a", t / "nwl_b")
+            self.assertEqual(plan_nwl.blocker_count, 0)
             for nwl in (
                 "Layout/Textures/Icon_MiniMap.arc.zst",
                 "Layout/Textures/Icon_Symbol.arc.zst",
@@ -520,8 +521,14 @@ class TestIconMergeGroup1And2(unittest.TestCase):
                 "Layout/Textures/Icon_SkillExtra.arc.zst",
                 "OtherDir/Icon_Skill.arc.zst",
             ):
-                self.assertEqual(plan_nwl.files[nwl].category, "resource", nwl)
-                self.assertEqual(plan_nwl.files[nwl].strategy, "blocked", nwl)
+                nwl_fp = plan_nwl.files[nwl]
+                nwl_cid = mm.make_resource_conflict_id(nwl)
+                self.assertEqual(nwl_fp.category, "resource", nwl)
+                self.assertEqual(nwl_fp.strategy, "choose_resource", nwl)
+                self.assertEqual(nwl_fp.conflict_count, 1, nwl)
+                self.assertEqual(nwl_fp.blocker_count, 0, nwl)
+                self.assertIn(nwl_cid, plan_nwl.conflicts, nwl)
+                self.assertNotIn(nwl, plan_nwl.icon_baseline_records, nwl)
 
 
 @unittest.skipUnless(HAS_REAL_ICONS and HAS_REAL_BINS, "Local real Icon_*.arc.zst or GameData/*.bin fixtures not present")

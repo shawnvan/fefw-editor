@@ -861,11 +861,18 @@ class FaceMergeEngineTests(unittest.TestCase):
             self.assertEqual(len(out_face_parsed.bntx.textures), 208)
             self.assertEqual(out_face_parsed.bntx.texture_by_name["FID_アスワン"].data_sha256, frozen["FID_イオ"].data_sha256)
 
-            # Conflicting non-target resource (FaceExtra.arc.zst different in A & B) still blocked by original rule
+            # Conflicting non-target resource (FaceExtra.arc.zst different in A & B) becomes a plain resource conflict (no Face takeover)
             _write_bytes(mix_b, "Layout/Textures/FaceExtra.arc.zst", b"EXTRA_B")
             mix_blk_plan = mm.analyze_merge(van_gd_only, t / "mix_a", t / "mix_b", romfs_root=ext_outer)
-            self.assertEqual(mix_blk_plan.blocker_count, 1)
-            self.assertEqual(mix_blk_plan.files["Layout/Textures/FaceExtra.arc.zst"].strategy, "blocked")
+            self.assertEqual(mix_blk_plan.blocker_count, 0)
+            extra_fp = mix_blk_plan.files["Layout/Textures/FaceExtra.arc.zst"]
+            extra_cid = mm.make_resource_conflict_id("Layout/Textures/FaceExtra.arc.zst")
+            self.assertEqual(extra_fp.category, "resource")
+            self.assertEqual(extra_fp.strategy, "choose_resource")
+            self.assertEqual(extra_fp.conflict_count, 1)
+            self.assertEqual(extra_fp.blocker_count, 0)
+            self.assertIn(extra_cid, mix_blk_plan.conflicts)
+            self.assertNotIn("Layout/Textures/FaceExtra.arc.zst", mix_blk_plan.face_baseline_records)
 
     def test_05_strict_validation_broken_resdic_readback_tamper_and_cancel_retry(self) -> None:
         """GOAL Section 5.5: corrupt inputs, broken ResDic, tamper abort on readback, read-only overlap, cancel & retry."""

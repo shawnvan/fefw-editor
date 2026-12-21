@@ -1069,7 +1069,16 @@ class ModMergeFrame(ttk.Frame):
             self._choices[cid] = choice
         self._mark_preflight_stale()
         self._refresh_summary_and_views()
-        lbl = {"A": "采用 A", "B": "采用 B", "BASE": "恢复原版"}[choice]
+        if choice == mm.CHOICE_BASE:
+            sel_items = [self._plan.conflicts[cid] for cid in cids if cid in self._plan.conflicts]
+            if sel_items and all(
+                it.table == mm.RESOURCE_TABLE_NAME and it.base_absent for it in sel_items
+            ):
+                lbl = "不保留新增"
+            else:
+                lbl = "恢复原版"
+        else:
+            lbl = {"A": "采用 A", "B": "采用 B"}[choice]
         unres = self._plan.unresolved_count(self._choices)
         self._set_status(f"已对 {len(cids)} 项选中冲突执行「{lbl}」，剩余待解决冲突 {unres} 项")
         return len(cids)
@@ -1453,6 +1462,15 @@ class ModMergeFrame(ttk.Frame):
                 if rep_entry is not None and rep_entry.status == mmp.REUSE_ADDED:
                     return "（新增 · 待选择）", "新增冲突", "conflict"
             return res_s, st_s, tg_s
+        if item.table == mm.RESOURCE_TABLE_NAME:
+            if choice == mm.CHOICE_A:
+                return f"采用 A · {mm.format_value_short(item.a_val)}", "已选 A", "resolved"
+            if choice == mm.CHOICE_B:
+                return f"采用 B · {mm.format_value_short(item.b_val)}", "已选 B", "resolved"
+            if choice == mm.CHOICE_BASE:
+                if item.base_absent:
+                    return mm.RESOURCE_DROP_ADDED_DISPLAY, "已放弃新增", "resolved"
+                return mm.RESOURCE_REVERT_BASE_DISPLAY, "已恢复原版", "resolved"
         if choice == mm.CHOICE_A:
             return mm.format_value_short(item.a_val), "已选 A", "resolved"
         if choice == mm.CHOICE_B:
@@ -1605,6 +1623,8 @@ class ModMergeFrame(ttk.Frame):
                 parts.append(mmi.icon_pack_label(rel))
             elif fp.category == "face":
                 parts.append("头像")
+            elif fp.category == "resource":
+                parts.append(mm.RESOURCE_TABLE_NAME)
             if fp.blocker_count:
                 parts.append(f"阻断 {fp.blocker_count}")
             if fp.conflict_count:
@@ -1677,6 +1697,17 @@ class ModMergeFrame(ttk.Frame):
                             list(item.icon_meta.get("refs") or ()),
                         )
                     )
+                if isinstance(item.resource_meta, dict):
+                    extra_terms.extend([mm.RESOURCE_TABLE_NAME, mm.RESOURCE_FIELD_DISPLAY])
+                    for dk in ("base_digest", "a_digest", "b_digest"):
+                        dg = item.resource_meta.get(dk)
+                        if isinstance(dg, mm.FileDigest):
+                            extra_terms.append(dg.sha256)
+                            extra_terms.append(f"{dg.size} B")
+                    if item.base_absent:
+                        extra_terms.extend(["无原版", "不保留新增", "放弃新增"])
+                    else:
+                        extra_terms.append("恢复原版")
                 hay = " ".join([
                     item.rel_path,
                     item.table,
@@ -1781,6 +1812,53 @@ class ModMergeFrame(ttk.Frame):
             )
             extra_reuse = self._format_item_reuse_lines(item)
             return f"{txt}\n{extra_reuse}" if extra_reuse else txt
+        if item.table == mm.RESOURCE_TABLE_NAME and isinstance(item.resource_meta, dict):
+            _res_short, status_txt, _tag = self._effective_item_result_and_status(item)
+            rmeta = item.resource_meta
+            base_d = rmeta.get("base_digest")
+            a_d = rmeta.get("a_digest")
+            b_d = rmeta.get("b_digest")
+
+            def _fmt_dig_full(dig: Any, absent_txt: str) -> str:
+                if isinstance(dig, mm.FileDigest):
+                    return f"{dig.size} B  |  SHA-256: {dig.sha256}"
+                return absent_txt
+
+            absent_mod_lbl = "沿用原版" if isinstance(base_d, mm.FileDigest) else "（无）"
+            ch = self._choices.get(item.conflict_id) if item.conflict_id else None
+            if item.kind == "conflict":
+                if ch == mm.CHOICE_A:
+                    impact = f"采用 A（导出写入：{_fmt_dig_full(a_d, absent_mod_lbl)}）"
+                elif ch == mm.CHOICE_B:
+                    impact = f"采用 B（导出写入：{_fmt_dig_full(b_d, absent_mod_lbl)}）"
+                elif ch == mm.CHOICE_BASE:
+                    if item.base_absent:
+                        impact = f"{mm.RESOURCE_DROP_ADDED_DISPLAY}（放弃新增，不复制原版，不写入删除标记，记录到 reverted_paths）"
+                    else:
+                        impact = f"{mm.RESOURCE_REVERT_BASE_DISPLAY}（不复制原版，不写入删除标记，记录到 reverted_paths）"
+                else:
+                    impact = "（待选择）"
+            elif item.kind == "auto":
+                impact = str(item.auto_result or "")
+            else:
+                impact = _res_short
+
+            lines = [
+                f"文件：{item.rel_path}    状态：{status_txt}",
+                f"类型：{mm.RESOURCE_TABLE_NAME} / {mm.RESOURCE_FIELD_DISPLAY}",
+                f"相对路径：{item.rel_path}  |  文件名：{item.row_key}",
+                f"【原版】{_fmt_dig_full(base_d, '（无原版）')}",
+                f"【Mod A】{_fmt_dig_full(a_d, absent_mod_lbl)}",
+                f"【Mod B】{_fmt_dig_full(b_d, absent_mod_lbl)}",
+                f"选择结果与导出影响：{impact}",
+                "风险提示：普通资源按整个文件覆盖处理（原样保留所选来源的全部字节，不解压、转码、重压缩或拼接），工具不检查内部格式与兼容性。",
+            ]
+            if item.reason:
+                lines.append(f"说明/原因：{item.reason}")
+            extra_reuse = self._format_item_reuse_lines(item)
+            if extra_reuse:
+                lines.append(extra_reuse)
+            return "\n".join(lines)
         res_txt, status_txt, _tag = self._effective_item_result_and_status(item)
         if item.kind == "conflict" and item.conflict_id:
             ch = self._choices.get(item.conflict_id)
