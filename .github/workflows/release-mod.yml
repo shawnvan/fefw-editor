@@ -56,7 +56,9 @@ jobs:
         shell: python
         run: |
           import json
+          import sys
           from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
           import game_assets as ga
           import mod_viewer
 
