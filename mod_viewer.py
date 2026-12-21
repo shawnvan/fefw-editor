@@ -42,7 +42,7 @@ from person_config_ui import PersonConfigEditorFrame
 from skill_config_ui import SkillConfigEditorFrame
 
 HERE = Path(__file__).resolve().parent
-__version__ = "0.1.0"
+__version__ = "0.2.0-beta"
 
 FILE_DESCRIPTIONS: dict[str, str] = {
     "AI.bin": "AI 行为指令与个体 AI 参数",

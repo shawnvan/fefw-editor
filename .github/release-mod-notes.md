@@ -1,21 +1,31 @@
-## Mod 工作台 v0.1.0 更新内容 / What's New
+## Mod 工作台 v0.2.0-beta 更新内容 / What's New
 
-Mod 工作台（Fortune's Weave Mod Workbench）的第一个公开版本：查看和修改
-《Fire Emblem: Fortune's Weave》的游戏数据表、中文文本与关卡配置，
-并把改动导出为可加载的 RomFS Mod。
+> **Beta 阶段说明 / Beta Notice**：Mod 编辑器与 Mod 工作台（Fortune's Weave Mod Workbench）**目前仍处于 Beta 测试阶段（still in Beta）**。新增的双 Mod 合并、导出前预检与部分高阶编辑能力，以及界面上标有「推断」的字段，大多尚未逐项在游戏内完成实测；请在导出或合并前务必备份原 Mod 目录，并在游戏内验证最终结果。
+
+本版本在 `v0.1.0` 五大编辑器的基础上，新增了**全局保存与统一 RomFS 导出**，以及覆盖数据表、文本、地形、立绘、图标与关卡出击配置的**双 Mod 可视化合并工作台**（含合并方案保存复用与导出前零写入预检）。
 
 安装包不含任何游戏数据，也不读写存档；使用时以你自己解包的游戏 RomFS 为基线。
 本仓库的 `main` 分支是简体中文版存档编辑器，Mod 工作台是与它相互独立的另一个工具。
 
-### 功能 / Features
+### 新增功能 / New in v0.2.0-beta
+
+- **全局保存与统一 RomFS 导出**：顶部工具栏新增「保存全部」与「统一导出 RomFS…」，支持跨编辑页统一校验、三路合并、原子写入与回滚保护；加载 G0 增量 Mod 时会自动提示沿用各编辑页原有导出入口。
+- **双 Mod 可视化合并工作台（Mod 合并，Beta）**：
+  - **BIN 数据表字段级与结构级三路合并**：支持常见 `GameData/*.bin` 自动合并、冲突人工三选一（Mod A / Mod B / 原版）、行增删与角色通行编号重排等结构性冲突处理，以及跨文件引用完整性校验。
+  - **MSBT 简体中文文本合并**：按标签（Label）粒度进行三路合并与无损回读核验。
+  - **地形、头像与图标资源包合并**：支持 `Terrains/*.txt` 坐标级合并、`Face*.arc.zst` 头像贴图级合并、`Icon_*.arc.zst` 道具/技能/兵种图标贴图级合并。
+  - **Dispos 关卡出击配置合并**：支持 `Dispos/*.bin` 按单位身份、装备槽与 AI 行为三路合并及独立回读验证。
+  - **合并方案保存与跨版本复用**：支持导出/导入 `.json` 合并方案，保留并在后续版本中增量复用冲突决策，内置路径保护与原子写入。
+  - **导出前预检与问题定位**：导出前可在内存中执行零写入全量预检（复用正式导出核心构建与内容校验），通过双页签报告查看完整问题与警告，支持关键字筛选、复制报告及一键定位到对应文件/冲突行；统一阻断大小写/Unicode（NFC + casefold）等价路径冲突、文件与目录同名冲突、非法顶层 `romfs` 结构与输入漂移，并在正式交付前校验暂存目录物理文件清单与 inode 唯一性。
+
+### 既有功能 / Core Editors
 
 - **道具与商店**：查看并修改道具、武器、商店、抽奖与军团的数值和中文名称（`Item.bin`、`Legion.bin`），查找引用。
 - **特技与加护**：编辑战技、特技与加护的参数、范围和文本（`Skill.bin`）。
 - **兵种与转职**：九个页签，覆盖基础信息、能力与成长、武器与资质、技能与战技（含 `Growth.bin` 技能习得联动）、转职与限制、坐骑与移动（含 28 条 `乗り物` 编辑）、支援效果、外观与资源及全部字段引用，支持批量修改（`Job.bin`、`Job.msbt.zst`、`Ride.msbt.zst`）。
 - **角色与立绘**：编辑 `Person`、`Growth`、`AssetTable` 等角色数据，预览并导入立绘，新建或克隆角色。
 - **地图与关卡**：查看战场与部署配置，编辑敌方强度、持有物与掉落，在地图画布上移动单位、移动或放置宝箱。
-- **Mod 差分对比、全量数据浏览、地形与宝箱**：三个只读视图。
-- **三种导出**：保存回当前 Mod 目录（自动保留 `.bak` 备份）、导出完整的 `romfs/`、保存为可重建的 JSON 补丁工程。
+- **只读视图**：Mod 差分对比、全量数据浏览、地形与宝箱。
 - **游戏内图标与立绘**：直接从你的游戏数据解码显示，解不出来时回退到自带的 112 张角色头像。
 
 ### 使用 / Usage
@@ -24,22 +34,24 @@ Mod 工作台（Fortune's Weave Mod Workbench）的第一个公开版本：查�
 2. 点击右上角「切换基线…」，选择游戏原版 RomFS 的解包目录（含 `GameData/`、`Msg/`、`Layout/`）。
    只选了 `GameData/` 时，可以用编辑器里的「指定 RomFS…」另行指定完整 RomFS 目录来显示图标和立绘。
 3. 需要继续编辑已有 Mod 时，点击「切换 Mod…」选择它；支持 `romfs/`、`g0-data/` 和 `GameData/` 三种目录结构。
-4. 在左侧选择要编辑的数据，完成后用编辑器底部的导出按钮保存。
+4. 在左侧选择要编辑的数据，完成后使用编辑器底部保存按钮或顶部「保存全部」/「统一导出 RomFS…」导出；需要合并两个 Mod 时切换到「Mod 合并」视图，建议在正式导出前先运行「预检」。
 
 完整的用法说明（导出方式、补丁工程结构、命令行工具、从源码运行）见安装包里的 `README.md`。
 
 ### 注意 / Notes
 
-- 工作台还处于早期阶段。标有「推断」的字段没有经过游戏内验证，其余改动也大多没有逐项实测。
-- 导出前请备份 Mod 目录，并在游戏里实测结果。
+- **当前版本仍为 Beta 阶段**，请勿直接覆盖唯一一份原始 Mod 文件。标有「推断」的字段没有经过游戏内验证，其余改动与合并结果也大多尚未逐项在游戏内实测。
+- 导出或合并前请备份 Mod 目录，并在游戏里实测结果；如遇异常，欢迎附带预检报告（若有）与复现步骤提交 Issue。
 
-## Download
+## Download (Beta Pre-release)
 
 | File | For |
 |---|---|
 | **FEFW-Mod-Workbench-…-windows.zip** | Windows — no Python needed. Unzip anywhere and run `FEFW Mod Workbench.exe`. |
 | **FEFW-Mod-Workbench-…-linux-x86_64.tar.gz** | Linux (glibc 2.35+: Arch, Fedora, Debian 12, Ubuntu 22.04 and newer) — no Python needed. Extract and run `./fefw-mod-workbench`. |
 | FEFW-Mod-Workbench-…-source.zip | macOS / anyone with Python 3.10+: `pip install -r requirements.txt`, then `python mod_viewer.py`. |
+
+**Beta notice:** The Mod Editor / Workbench is **still in Beta**. This release adds global save / unified RomFS export and a visual two-Mod three-way merge workbench (BIN field & structural merge, MSBT labels, terrains, face/icon packs, Dispos setups, reusable JSON merge plans, and zero-write export preflight with issue locator and physical manifest checks). Back up your mods before exporting or merging, and verify results in game.
 
 The interface is in Simplified Chinese. No game data is included: on first start use
 **切换基线…** to pick your own extracted game dump (the original `GameData/`, `Msg/`

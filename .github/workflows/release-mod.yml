@@ -100,6 +100,9 @@ jobs:
               if entry[-1] == "z":
                   modules.update(archive.open_embedded_archive(name).toc)
           for module in ("gamedata_bin", "msbt", "mod_project", "mod_session_base", "merge_adapters",
+                         "mod_global_save", "mod_merge", "mod_merge_bin_structure", "mod_merge_dispos",
+                         "mod_merge_face", "mod_merge_icon", "mod_merge_msbt", "mod_merge_plan",
+                         "mod_merge_preflight", "mod_merge_terrain", "mod_merge_ui",
                          "game_assets", "person_assets", "g0_plan", "map_canvas", "item_config",
                          "item_config_ui", "job_config", "job_config_ui", "person_config",
                          "person_config_ui", "map_config", "map_config_ui", "skill_config",
@@ -197,6 +200,9 @@ jobs:
               if entry[-1] == "z":
                   modules.update(archive.open_embedded_archive(name).toc)
           for module in ("gamedata_bin", "msbt", "mod_project", "mod_session_base", "merge_adapters",
+                         "mod_global_save", "mod_merge", "mod_merge_bin_structure", "mod_merge_dispos",
+                         "mod_merge_face", "mod_merge_icon", "mod_merge_msbt", "mod_merge_plan",
+                         "mod_merge_preflight", "mod_merge_terrain", "mod_merge_ui",
                          "game_assets", "person_assets", "g0_plan", "map_canvas", "item_config",
                          "item_config_ui", "job_config", "job_config_ui", "person_config",
                          "person_config_ui", "map_config", "map_config_ui", "skill_config",
@@ -270,6 +276,7 @@ jobs:
           generate_release_notes: true
           # The save editor stays the repository's "Latest" release.
           make_latest: false
+          prerelease: ${{ contains(env.RELEASE_TAG, '-beta') || contains(env.RELEASE_TAG, '-alpha') || contains(env.RELEASE_TAG, '-rc') }}
           draft: ${{ endsWith(env.TAG, '-draft') }}
           files: |
             out/*.zip

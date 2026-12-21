@@ -1,7 +1,10 @@
 # FEFW Mod 工作台（Fortune's Weave Mod Workbench）
 
-**English:** A modding workbench for *Fire Emblem: Fortune's Weave*. It browses and
+> **Beta 阶段提示 / Beta Status**：当前 Mod 编辑器与工作台仍处于 **Beta 测试阶段**。标有「推断」的字段及部分高阶编辑/合并功能尚未逐项完成游戏内实测，导出或合并前请备份原 Mod 目录并在游戏内验证。
+
+**English:** A modding workbench (**currently in Beta**) for *Fire Emblem: Fortune's Weave*. It browses and
 edits the game's data tables (`GameData/*.bin`), Chinese text and stage setups,
+merges two mods with conflict resolution and zero-write export preflight,
 and exports the changes as a RomFS mod. Windows and Linux builds are on the
 [Releases page](https://github.com/shawnvan/fefw-editor/releases) under `mod-v*`
 tags. The interface is in Simplified Chinese. No game data is included: you point
@@ -25,6 +28,8 @@ RomFS 为基准（下称「基线」）。本分支只包含 Mod 工作台，与
 | **兵种与转职** | `Job.bin`、`Job.msbt.zst`、`Ride.msbt.zst`、`Growth.bin` | 九个页签：基础信息、能力与成长、武器与资质、技能与战技（含技能习得联动）、转职与限制、坐骑与移动（含 28 条坐骑编辑）、支援效果、外观与资源、全部字段与引用；支持兵种列表缩略图与批量修改 |
 | **角色与立绘** | `Person`、`Growth`、`AssetTable`、`Profile`、`Reliance`、`Costume.bin` 及其文本 | 编辑角色数据，预览并导入立绘，新建或克隆角色 |
 | **地图与关卡** | `BattleField.bin`、`Dispos/*.bin`、`Person.bin`、`Terrains/*.txt` | 查看战场与部署配置，编辑敌方强度、持有物与掉落，在地图画布上移动单位、移动或放置宝箱 |
+
+| **Mod 合并（Beta）** | `GameData/*.bin`、`Dispos/*.bin`、`Msg/CNzh/*.msbt.zst`、`Terrains/*.txt`、`Face*.arc.zst`、`Icon_*.arc.zst` | 可视化双 Mod 三路合并：支持字段级与结构级冲突处理、跨文件引用完整性校验、合并方案保存与跨版本复用，以及导出前零写入预检与问题定位 |
 
 另有三个只读视图：**Mod 差分对比**逐表列出 Mod 相对基线的增、删、改，
 **全量数据浏览**打开全部 `GameData/*.bin`，**地形与宝箱**浏览各地形文件。
@@ -65,6 +70,7 @@ RomFS 为基准（下称「基线」）。本分支只包含 Mod 工作台，与
 | **保存回当前 Mod 目录…** | 把改动的 `.bin` 和文本写回当前加载的 Mod 目录，覆盖前保留 `.bak`、`.bak1`… 备份 | 继续迭代一个已有的 Mod |
 | **导出 romfs/ Mod…** | 在所选目录下生成完整的 `romfs/`，作为 RomFS Mod 加载 | 产出能在游戏里使用的 Mod |
 | **保存补丁工程…** | 把改动存成结构化的 JSON 补丁工程，之后可以用 `mod_tool.py build` 重新套用到另一份原版数据上 | 备份、版本管理、换游戏版本后重建 |
+| **保存全部 / 统一导出 RomFS…**（顶部工具栏） | 汇总各编辑页的未保存改动，执行跨页校验、三路合并与原子写入回滚保护（G0 增量 Mod 会提示沿用各页原有导出） | 同时修改多张表后一次保存或导出 |
 
 补丁工程的结构：
 
@@ -89,7 +95,7 @@ python mod_viewer.py [--vanilla 目录] [--mod 目录] [--mode 模式]
 ```
 
 `--mode` 可以取 `item_edit`、`skill_edit`、`job_edit`、`person_edit`、`map_edit`、
-`diff`、`browse`、`terrain`，启动后直接进入该视图。
+`merge`、`diff`、`browse`、`terrain`，启动后直接进入该视图。
 
 `mod_tool.py` 是同样功能的命令行版本，适合写脚本：
 
@@ -153,6 +159,8 @@ python build_chinese_names.py <RomFS 目录> <简体中文语言文件夹名>
 | `item_config*.py`、`skill_config*.py`、`job_config*.py`、`person_config*.py`、`map_config*.py`、`map_canvas.py` | 五个编辑器的数据逻辑与界面 |
 | `gamedata_bin.py`、`msbt.py`、`g0_plan.py`、`merge_adapters.py` | `.bin` 与文本文件的解析和回写、G0 计划文件、三路合并 |
 | `game_assets.py`、`person_assets.py` | 游戏贴图与立绘的解码、预览和打包 |
+| `mod_global_save.py` | 全局保存与统一 RomFS 导出、跨编辑页校验与回滚保护 |
+| `mod_merge*.py` | 双 Mod 可视化合并（BIN/结构/Dispos/MSBT/地形/头像/图标）、方案复用与导出前预检 |
 | `mod_project.py`、`mod_session_base.py`、`mod_ui_theme.py`、`mod_ui_widgets.py` | 补丁工程、原子写入与备份、通用界面组件 |
 | `mod_tool.py` | 命令行工具 |
 | `fefw_core.py` | ID 哈希 |
@@ -163,11 +171,11 @@ python build_chinese_names.py <RomFS 目录> <简体中文语言文件夹名>
 
 ## 已知限制
 
-- 工作台还处于早期阶段。标有「推断」的字段是推测出来的，没有经过游戏内验证；
-  其余改动也大多没有逐项在游戏里实测过。
+- **工作台目前仍处于 Beta 测试阶段**。标有「推断」的字段是推测出来的，没有经过游戏内验证；
+  其余改动与合并结果也大多没有逐项在游戏里实测过。
 - 新建或克隆的角色需要在游戏里验证。立绘使用 Spine 素材，导入时会校验其结构。
-- 文本编辑针对简体中文（`Msg/CNzh`）。
-- 导出前请备份 Mod 目录，并在游戏里实测结果。
+- 文本编辑与合并针对简体中文（`Msg/CNzh`）。
+- 导出或合并前请备份 Mod 目录，并在游戏里实测结果。
 
 ## 发布新版本
 
