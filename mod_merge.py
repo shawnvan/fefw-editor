@@ -8379,9 +8379,6 @@ def export_merge(
         if any(_normalize_output_path_segment_key(p.name) == "romfs" for p in stage_romfs.iterdir()):
             raise MergePathError("检测到非法双层 romfs/romfs 目录结构，已中止导出。")
 
-        # Verify physical staged files match expected written_rels 1-to-1 with distinct inodes
-        _verify_staged_physical_manifest(stage_romfs, written_rels)
-
         # Readback verification from staged disk files before delivery
         _check_cancelled()
         readback_bins: dict[str, gb.BinFile] = {}
@@ -8529,6 +8526,9 @@ def export_merge(
                     f"回读核对失败：{citem.rel_path} [{citem.row_display}.{citem.field_display}] "
                     f"预期={expected_val!r}，实际={actual_val!r}"
                 )
+
+        # Verify physical staged files match expected written_rels 1-to-1 with distinct inodes right before delivery
+        _verify_staged_physical_manifest(stage_romfs, written_rels)
 
         # Re-validate target directory right before final delivery (guards against concurrent additions/replacements)
         _check_cancelled()
