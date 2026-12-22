@@ -77,6 +77,7 @@ FACE_EXPRESSION_ARCS: tuple[tuple[str, str], ...] = (
 
 
 ICON_SKILL_ARC_REL = "Layout/Textures/Icon_Skill.arc.zst"
+ICON_SYSTEM_ARC_REL = "Layout/Textures/Icon_System.arc.zst"
 ICON_ITEM_ARC_REL = "Layout/Textures/Icon_Item.arc.zst"
 ICON_JOB_ARC_REL = "Layout/Textures/Icon_Job.arc.zst"
 BUNDLED_JOB_ICONS_DIR = HERE / "icons" / "jobs"
@@ -843,38 +844,55 @@ class GameAssetResolver:
         disp_icon: str = "",
         state_icon: str = "",
     ) -> tuple[str | None, str, str]:
-        """Resolve a Skill.bin row to `(tex_name, match_mode, missing_explicit)` in `Icon_Skill.arc.zst`."""
-        layers = self._load_arc_layers(ICON_SKILL_ARC_REL)
-        if not layers:
+        """Resolve a Skill.bin row to `(tex_name, match_mode, missing_explicit)` in `Icon_Skill` / `Icon_System`."""
+        skill_layers = self._load_arc_layers(ICON_SKILL_ARC_REL)
+        sys_layers = self._load_arc_layers(ICON_SYSTEM_ARC_REL)
+        if not skill_layers and not sys_layers:
             return None, "", ""
 
-        def _has(name: str) -> bool:
-            return any(name in mp for _k, _l, mp in layers)
+        def _has_in(layers_list: list[tuple[str, str, dict[str, Any]]], name: str) -> bool:
+            return any(name in mp for _k, _l, mp in layers_list)
 
-        def _match_token(raw: str) -> str | None:
+        def _match_token_in(
+            layers_list: list[tuple[str, str, dict[str, Any]]],
+            raw: str,
+            *,
+            allow_q_suffix: bool = False,
+        ) -> str | None:
+            if not layers_list:
+                return None
             tok = str(raw or "").strip()
             if not tok:
                 return None
-            if _has(tok):
-                return tok
+            cands: list[str] = [tok]
             for pfx in ("IconSkill_", "IconBlood_", "IconLegion_"):
-                cand = pfx + tok
-                if _has(cand):
-                    return cand
+                cands.append(pfx + tok)
                 if not tok.startswith("SID_"):
-                    cand2 = pfx + "SID_" + tok
-                    if _has(cand2):
-                        return cand2
+                    cands.append(pfx + "SID_" + tok)
+            for cand in cands:
+                if _has_in(layers_list, cand):
+                    return cand
+            if allow_q_suffix:
+                for cand in cands:
+                    if not cand.endswith("^q"):
+                        q_cand = cand + "^q"
+                        if _has_in(layers_list, q_cand):
+                            return q_cand
             return None
 
         disp_tok = str(disp_icon or "").strip()
         if disp_tok:
-            hit = _match_token(disp_tok)
+            hit = _match_token_in(skill_layers, disp_tok, allow_q_suffix=True)
+            if hit is not None:
+                return hit, "explicit", ""
+            hit = _match_token_in(sys_layers, disp_tok, allow_q_suffix=True)
             if hit is not None:
                 return hit, "explicit", ""
 
         for fallback_tok in (sid, state_icon):
-            hit = _match_token(fallback_tok)
+            hit = _match_token_in(skill_layers, fallback_tok, allow_q_suffix=True)
+            if hit is None:
+                hit = _match_token_in(sys_layers, fallback_tok, allow_q_suffix=True)
             if hit is not None:
                 if disp_tok:
                     return hit, "explicit_fallback", disp_tok
@@ -891,7 +909,7 @@ class GameAssetResolver:
         disp_icon: str = "",
         state_icon: str = "",
     ) -> str | None:
-        """Resolve a Skill.bin row to its best matching texture name in `Icon_Skill.arc.zst`."""
+        """Resolve a Skill.bin row to its best matching texture name in `Icon_Skill` / `Icon_System`."""
         tex, _mode, _miss = self.resolve_skill_icon_detail(sid, disp_icon=disp_icon, state_icon=state_icon)
         return tex
 
@@ -902,11 +920,13 @@ class GameAssetResolver:
         disp_icon: str = "",
         state_icon: str = "",
     ) -> AssetImageResult | None:
-        """Decode the game icon for a skill from `Layout/Textures/Icon_Skill.arc.zst`."""
+        """Decode the game icon for a skill from `Icon_Skill.arc.zst` (falling back to `Icon_System.arc.zst`)."""
         tex, mode, miss = self.resolve_skill_icon_detail(sid, disp_icon=disp_icon, state_icon=state_icon)
         if not tex:
             return None
         res = self.load_icon_from_arc(ICON_SKILL_ARC_REL, tex)
+        if res is None:
+            res = self.load_icon_from_arc(ICON_SYSTEM_ARC_REL, tex)
         if res is None:
             return None
         return replace(res, match_mode=mode, missing_explicit=miss)
@@ -928,6 +948,8 @@ class GameAssetResolver:
             self._tk_thumb_cache.move_to_end(key)
             return self._tk_thumb_cache[key]
         res = self.load_icon_from_arc(ICON_SKILL_ARC_REL, tex)
+        if res is None:
+            res = self.load_icon_from_arc(ICON_SYSTEM_ARC_REL, tex)
         photo = pil_to_tk_photo(res.pil_image, size, size, fit_square=True) if (res and res.pil_image is not None) else None
         self._tk_thumb_cache[key] = photo
         self._tk_thumb_cache.move_to_end(key)

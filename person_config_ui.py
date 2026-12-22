@@ -379,6 +379,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self._suppress_trace = False
         self._suppress_auto_sync = False
         self._suppress_preview_trace = False
+        self._suppress_select_guard = False
         self._raw_cache: list[tuple[str, str, str, bool]] = []
         self._raw_q = tk.StringVar()
         self._raw_q.trace_add("write", lambda *_a: self._filter_raw_fields())
@@ -390,6 +391,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self._auto_skill_vars: dict[int, tk.BooleanVar] = {}
         self._loaded_asset_fields: dict[str, str] = {}
         self._loaded_profile_id: str = ""
+        self._person_form_snapshot: tuple[Any, ...] | None = None
         self._model_owner_pids: dict[str, dict[str, list[tuple[str, str, str]]]] = {}
 
         # Visual preview state & Tk PhotoImage references (kept alive to prevent GC)
@@ -452,6 +454,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self.session = session
         self._cur_pid = None
         self._rendered_rev = -1
+        self._person_form_snapshot = None
         self.asset_resolver.set_roots(
             vanilla_root=session.van_root,
             mod_root=session.mod_data_root,
@@ -468,14 +471,33 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self.refresh_all_views(force=True)
         self._set_status(f"角色编辑器就绪：共 {n_rows} 名角色")
 
+    def _snapshot_person_form(self) -> tuple[Any, ...]:
+        return (
+            self._name_zh_var.get(),
+            tuple(sorted((k, v.get()) for k, v in self.p_vars.items())),
+            tuple(sorted((k, v.get()) for k, v in self.a_vars.items())),
+            tuple(sorted((k, v.get()) for k, v in self.prf_vars.items())),
+            tuple(sorted((k, v.get()) for k, v in self._roster_vars.items())),
+        )
+
+    def has_unapplied_draft(self) -> bool:
+        if not self.session or not self._cur_pid or self._person_form_snapshot is None:
+            return False
+        return self._snapshot_person_form() != self._person_form_snapshot
+
     def has_unsaved_changes(self) -> bool:
-        return bool(self.session and self.session.has_unsaved_changes())
+        return bool((self.session and self.session.has_unsaved_changes()) or self.has_unapplied_draft())
 
     def refresh_all_views(self, *, force: bool = False) -> None:
         if not self.session:
             return
         cur_rev = self.session._session_rev
         if not force and self._rendered_rev == cur_rev:
+            self._update_dirty_lbl()
+            return
+        if not force and self.has_unapplied_draft():
+            self._rendered_rev = cur_rev
+            self._refresh_person_list(keep_pid=self._cur_pid)
             self._update_dirty_lbl()
             return
         self._rendered_rev = cur_rev
@@ -513,9 +535,44 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_costume_tree(self._cur_pid)
         self._update_dirty_lbl()
 
+    def _guard_person_switch_draft(self, action_label: str) -> bool:
+        if not self.has_unapplied_draft():
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的表单修改",
+            f"当前角色表单 ({self._cur_pid}) 有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前角色",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True and not self._apply_edits():
+            return False
+        return True
+
     def select_person_by_id(self, pid: str) -> bool:
         """Locate and select a person row by PID (clearing filters if hidden)."""
         if not self.session or not pid or self.session.find_person_row(pid) is None:
+            return False
+        if self._cur_pid == pid:
+            if not self.person_tree.exists(pid):
+                self._filter_cat.set("全部")
+                self._search_var.set("")
+                self._refresh_person_list(keep_pid=pid)
+            if not self.person_tree.exists(pid):
+                return False
+            self._suppress_select_guard = True
+            try:
+                self.person_tree.selection_set(pid)
+                self.person_tree.focus(pid)
+                self.person_tree.see(pid)
+            finally:
+                self._suppress_select_guard = False
+            return True
+        if not self._guard_person_switch_draft(f"切换至角色 {pid}"):
             return False
         if not self.person_tree.exists(pid):
             self._filter_cat.set("全部")
@@ -523,9 +580,13 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_person_list(keep_pid=pid)
         if not self.person_tree.exists(pid):
             return False
-        self.person_tree.selection_set(pid)
-        self.person_tree.focus(pid)
-        self.person_tree.see(pid)
+        self._suppress_select_guard = True
+        try:
+            self.person_tree.selection_set(pid)
+            self.person_tree.focus(pid)
+            self.person_tree.see(pid)
+        finally:
+            self._suppress_select_guard = False
         self._cur_pid = pid
         self._populate_person_form(pid)
         return True
@@ -1288,8 +1349,12 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self._count_lbl.configure(text=f"显示 {len(entries)} 名")
         target = keep_pid or self._cur_pid
         if target and self.person_tree.exists(target):
-            self.person_tree.selection_set(target)
-            self.person_tree.see(target)
+            self._suppress_select_guard = True
+            try:
+                self.person_tree.selection_set(target)
+                self.person_tree.see(target)
+            finally:
+                self._suppress_select_guard = False
         if pending:
             self._thumb_hydrator.enqueue(pending)
 
@@ -1308,13 +1373,36 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         )
 
     def _on_person_select(self, _e: tk.Event) -> None:
+        if self._suppress_select_guard:
+            return
         sel = self.person_tree.selection()
         if not sel:
             return
         pid = sel[0]
-        if pid != self._cur_pid:
-            self._cur_pid = pid
-            self._populate_person_form(pid)
+        if pid == self._cur_pid:
+            return
+        if not self._guard_person_switch_draft(f"切换至角色 {pid}"):
+            self._suppress_select_guard = True
+            try:
+                if self._cur_pid and self.person_tree.exists(self._cur_pid):
+                    self.person_tree.selection_set(self._cur_pid)
+                    self.person_tree.focus(self._cur_pid)
+                    self.person_tree.see(self._cur_pid)
+                else:
+                    self.person_tree.selection_remove(*self.person_tree.selection())
+            finally:
+                self._suppress_select_guard = False
+            return
+        self._cur_pid = pid
+        if self.person_tree.exists(pid):
+            self._suppress_select_guard = True
+            try:
+                self.person_tree.selection_set(pid)
+                self.person_tree.focus(pid)
+                self.person_tree.see(pid)
+            finally:
+                self._suppress_select_guard = False
+        self._populate_person_form(pid)
 
     def _populate_person_form(self, pid: str) -> None:
         if not self.session:
@@ -1445,6 +1533,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self._refresh_default_job_trees()
         self._sync_auto_skill_checks_from_var()
         self._refresh_growth_list_tree()
+        self._person_form_snapshot = self._snapshot_person_form()
 
     def _refresh_identity_hints(self) -> None:
         if not self.session or not hasattr(self, "_identity_hint_lbl"):
@@ -2437,9 +2526,9 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         except Exception as exc:
             messagebox.showerror("字段赋值失败", str(exc), parent=self)
 
-    def _apply_edits(self) -> None:
+    def _apply_edits(self) -> bool:
         if not self.session or not self._cur_pid:
-            return
+            return False
         pid = self._cur_pid
         try:
             p_updates = {k: var.get() for k, var in self.p_vars.items()}
@@ -2495,8 +2584,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._rendered_rev = self.session._session_rev
             self._update_dirty_lbl()
             self._set_status(f"已应用角色 {pid} 的修改")
+            return True
         except Exception as exc:
             messagebox.showerror("应用修改失败", str(exc), parent=self)
+            return False
 
     def _clone_person(self) -> None:
         if not self.session:
@@ -2541,6 +2632,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         try:
             self.session.delete_added_person(pid)
             self._cur_pid = None
+            self._person_form_snapshot = None
             self._refresh_person_list()
             self._update_dirty_lbl()
         except Exception as exc:

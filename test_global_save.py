@@ -1004,7 +1004,7 @@ class GlobalSaveGuiTests(unittest.TestCase):
                 self.assertIn(mgs.SOURCE_PERSON, c_body)
                 self.assertIn(mgs.SOURCE_MAP, c_body)
                 self.assertIn(str(plain_mod), c_body)
-                self.assertIn("暂无草稿检测", c_body)
+                self.assertNotIn("暂无草稿检测", c_body)
                 self.assertFalse((plain_mod / "GameData" / "Skill.bin").exists())
 
                 # 4. Unified Export RomFS (confirm = True) -> writes romfs/, preserves sessions & dirty flags
@@ -1091,6 +1091,618 @@ class GlobalSaveGuiTests(unittest.TestCase):
                     self.assertEqual(str(app_nomod._export_all_romfs_btn.cget("state")), "normal")
                 finally:
                     app_nomod.destroy()
+
+    def test_gui_unapplied_draft_protection_for_all_four_editors(self) -> None:
+        """Verify has_unapplied_draft() + _check_unapplied_drafts() + Save/Export block for Item/Skill/Person/Map."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plain_mod = _create_plain_mod(t / "draft_mod", seed_files=("Item.bin", "Job.bin", "Person.bin"))
+
+            try:
+                app = mv.ModViewerApp(vanilla_dir=ROOT, mod_dir=plain_mod, initial_mode="item_edit")
+            except tk.TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+            try:
+                app.withdraw()
+                app.update_idletasks()
+                for mode in ("item_edit", "skill_edit", "job_edit", "person_edit", "map_edit"):
+                    app._select_mode(mode)
+                    app.update_idletasks()
+
+                item_ed = app._item_editor
+                skill_ed = app._skill_editor
+                person_ed = app._person_editor
+                map_ed = app._map_editor
+                assert item_ed and skill_ed and person_ed and map_ed
+
+                # Select active rows in each editor
+                first_iid = item_ed.session.items_table().rows[0].key
+                item_ed.select_item_by_id(first_iid)
+                first_sid = skill_ed.session.skill_table().rows[0].key
+                skill_ed.select_skill_by_id(first_sid)
+                st, pid = _pick_stage_and_person(map_ed.session)
+                person_ed.select_person_by_id(pid)
+                map_ed.restore_selection({"stage_id": st.stage_id, "unit_key": None, "chest_key": None, "list_subview": "units"})
+                first_uid = next(iter(map_ed._unit_rows))
+                gname, r_idx, _urow = map_ed._unit_rows[first_uid]
+                map_ed.restore_selection({"stage_id": st.stage_id, "unit_key": (gname, r_idx), "chest_key": None, "list_subview": "units"})
+                app.update_idletasks()
+
+                # Initially ZERO drafts and ZERO undetectable pages
+                draft_pages, undet = app._check_unapplied_drafts()
+                self.assertEqual(draft_pages, [])
+                self.assertEqual(undet, [])
+                self.assertFalse(item_ed.has_unapplied_draft())
+                self.assertFalse(skill_ed.has_unapplied_draft())
+                self.assertFalse(person_ed.has_unapplied_draft())
+                self.assertFalse(map_ed.has_unapplied_draft())
+
+                def _assert_blocked(expected_label: str, expected_part_kw: str) -> None:
+                    dp, un = app._check_unapplied_drafts()
+                    self.assertIn(expected_label, dp)
+                    self.assertEqual(un, [])
+                    parts = app._unsaved_editor_parts()
+                    self.assertTrue(any(expected_part_kw in p and "未应用草稿" in p for p in parts), parts)
+                    warns: list[tuple[str, str]] = []
+                    with (
+                        mock.patch("mod_viewer.messagebox.showwarning", side_effect=lambda title, msg, **_kw: warns.append((title, msg))),
+                        mock.patch("mod_viewer.messagebox.askokcancel", side_effect=self._fail_unexpected_modal("askokcancel")),
+                        mock.patch("mod_viewer.messagebox.showerror", side_effect=self._fail_unexpected_modal("showerror")),
+                        mock.patch("mod_viewer.filedialog.askdirectory", side_effect=self._fail_unexpected_modal("askdirectory")),
+                    ):
+                        self.assertFalse(app._on_save_all())
+                        self.assertFalse(app._on_export_unified_romfs())
+                    self.assertEqual(len(warns), 2)
+                    self.assertIn(expected_label, warns[0][1])
+                    self.assertIn(expected_label, warns[1][1])
+
+                # 1. Item editor draft (change & revert)
+                orig_price = item_ed._var("値段").get()
+                item_ed._var("値段").set("9999")
+                self.assertTrue(item_ed.has_unapplied_draft())
+                item_ed.refresh_all_views(force=False)
+                self.assertEqual(item_ed._var("値段").get(), "9999")  # draft preserved across refresh
+                _assert_blocked("道具与商店", "Item / Skill")
+                item_ed._var("値段").set(orig_price)
+                self.assertFalse(item_ed.has_unapplied_draft())
+
+                # 2. Skill editor draft (Text widget edit & revert)
+                orig_help = skill_ed._s_help_zh_text.get("1.0", "end-1c")
+                skill_ed._s_help_zh_text.insert("end", "草稿")
+                self.assertTrue(skill_ed.has_unapplied_draft())
+                _assert_blocked("特技与加护", "Item / Skill")
+                skill_ed._s_help_zh_text.delete("1.0", "end")
+                skill_ed._s_help_zh_text.insert("1.0", orig_help)
+                self.assertFalse(skill_ed.has_unapplied_draft())
+
+                # 3. Person editor draft (change & revert)
+                orig_pname = person_ed._name_zh_var.get()
+                person_ed._name_zh_var.set(orig_pname + "草稿")
+                self.assertTrue(person_ed.has_unapplied_draft())
+                _assert_blocked("角色与立绘", "角色与立绘")
+                person_ed._name_zh_var.set(orig_pname)
+                self.assertFalse(person_ed.has_unapplied_draft())
+
+                # 4. Map editor draft (stage level change & revert; unit draft preserved on apply-free check)
+                orig_rel = map_ed.st_rel_lv.get()
+                map_ed.st_rel_lv.set("77")
+                self.assertTrue(map_ed.has_unapplied_draft())
+                _assert_blocked("地图与关卡", "地图配置")
+                map_ed.st_rel_lv.set(orig_rel)
+                self.assertFalse(map_ed.has_unapplied_draft())
+
+                orig_ulv = map_ed.u_vars["lv"].get()
+                map_ed.u_vars["lv"].set("42")
+                self.assertTrue(map_ed.has_unapplied_draft())
+                # Simulating move_unit updates x/z snapshot without clearing lv draft!
+                map_ed._on_map_tile_action("move_unit", 1, 2)
+                self.assertTrue(map_ed.has_unapplied_draft())
+                map_ed.u_vars["lv"].set(orig_ulv)
+                self.assertFalse(map_ed.has_unapplied_draft())
+            finally:
+                app.destroy()
+
+    def test_r1_p2_01_cross_editor_jump_and_partial_apply_preserve_drafts(self) -> None:
+        """Round 1 P2-01: same-target jump keeps draft silently; diff-target prompts; partial apply keeps sibling draft."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plain_mod = _create_plain_mod(t / "jump_mod", seed_files=("Item.bin", "Job.bin", "Person.bin"))
+            try:
+                app = mv.ModViewerApp(vanilla_dir=ROOT, mod_dir=plain_mod, initial_mode="item_edit")
+            except tk.TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+            try:
+                app.withdraw()
+                app.update_idletasks()
+                for mode in ("item_edit", "skill_edit", "job_edit", "person_edit"):
+                    app._select_mode(mode)
+                    app.update_idletasks()
+
+                item_ed = app._item_editor
+                skill_ed = app._skill_editor
+                person_ed = app._person_editor
+                assert item_ed and skill_ed and person_ed
+
+                item_rows = item_ed.session.items_table().rows
+                iid1, iid2 = item_rows[0].key, item_rows[1].key
+                item_ed.select_item_by_id(iid1)
+                orig_price = item_ed._var("値段").get()
+                item_ed._var("値段").set("9999")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # 1. Same-target cross-editor jump (exact review repro) MUST preserve draft without modals
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", side_effect=self._fail_unexpected_modal("askyesnocancel")):
+                    app._select_mode("job_edit")
+                    app._open_item_in_editor(iid1)
+                self.assertEqual(item_ed._var("値段").get(), "9999")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # 2. Different-target jump: Cancel (None) stays on iid1 & keeps draft
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=None):
+                    self.assertFalse(item_ed.select_item_by_id(iid2))
+                self.assertEqual(item_ed._var("値段").get(), "9999")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # 3. Different-target jump: No (False) discards & switches to iid2
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                    self.assertTrue(item_ed.select_item_by_id(iid2))
+                self.assertFalse(item_ed.has_unapplied_draft())
+                self.assertEqual(item_ed.session.items_table().rows[item_ed._cur_item_idx].key, iid2)
+
+                # 4. Different-target jump: Yes (True) applies & switches back to iid1
+                item_ed._var("値段").set("1234")
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=True):
+                    self.assertTrue(item_ed.select_item_by_id(iid1))
+                self.assertEqual(int(item_rows[1].values["値段"]), 1234)
+                self.assertEqual(item_ed._var("値段").get(), orig_price)
+
+                # 5. Same-target jump for Skill & Person preserves drafts silently
+                sid1 = skill_ed.session.skill_table().rows[0].key
+                sid2 = skill_ed.session.skill_table().rows[1].key
+                skill_ed.select_skill_by_id(sid1)
+                skill_ed._svar("物攻").set("88")
+                with mock.patch("skill_config_ui.messagebox.askyesnocancel", side_effect=self._fail_unexpected_modal("askyesnocancel")):
+                    app._open_skill_in_editor(sid1)
+                self.assertEqual(skill_ed._svar("物攻").get(), "88")
+                self.assertTrue(skill_ed.has_unapplied_draft())
+                with mock.patch("skill_config_ui.messagebox.askyesnocancel", return_value=None):
+                    self.assertFalse(skill_ed.select_skill_by_id(sid2))
+                self.assertEqual(skill_ed._svar("物攻").get(), "88")
+
+                pid1 = person_ed.session.person_table().rows[0].key
+                pid2 = person_ed.session.person_table().rows[1].key
+                person_ed.select_person_by_id(pid1)
+                orig_pn = person_ed._name_zh_var.get()
+                person_ed._name_zh_var.set(orig_pn + "草稿")
+                with mock.patch("person_config_ui.messagebox.askyesnocancel", side_effect=self._fail_unexpected_modal("askyesnocancel")):
+                    app._open_person_in_editor(pid1)
+                self.assertEqual(person_ed._name_zh_var.get(), orig_pn + "草稿")
+                self.assertTrue(person_ed.has_unapplied_draft())
+                with mock.patch("person_config_ui.messagebox.askyesnocancel", return_value=None):
+                    self.assertFalse(person_ed.select_person_by_id(pid2))
+                self.assertEqual(person_ed._name_zh_var.get(), orig_pn + "草稿")
+
+                # 6. Partial local apply between Item main form and linked crest art preserves sibling draft
+                crest_idx = next(
+                    (
+                        i
+                        for i, r in enumerate(item_rows)
+                        if item_ed.session.crest_weapon_analysis(r).get("art_row") is not None
+                    ),
+                    None,
+                )
+                if crest_idx is not None:
+                    with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                        item_ed.select_item_by_id(item_rows[crest_idx].key)
+                    self.assertIsNotNone(item_ed._cur_art_sid)
+                    item_ed._var("値段").set("5555")
+                    self.assertTrue(item_ed._apply_art_edit())
+                    self.assertEqual(item_ed._var("値段").get(), "5555")
+                    self.assertTrue(item_ed._has_item_main_draft())
+
+                    item_ed._art_vars["物攻"].set("42")
+                    self.assertTrue(item_ed._apply_item_edit())
+                    self.assertEqual(item_ed._art_vars["物攻"].get(), "42")
+                    self.assertTrue(item_ed._has_art_draft())
+            finally:
+                app.destroy()
+
+    def test_r2_p2_shortcut_actions_and_list_selection_draft_guards(self) -> None:
+        """Round 2 P2-01 & P2-02: item shortcut actions keep sibling drafts; list clicks guard drafts."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plain_mod = _create_plain_mod(t / "r2_mod", seed_files=("Item.bin", "Job.bin", "Person.bin"))
+            try:
+                app = mv.ModViewerApp(vanilla_dir=ROOT, mod_dir=plain_mod, initial_mode="item_edit")
+            except tk.TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+            try:
+                app.withdraw()
+                app.update_idletasks()
+                for mode in ("item_edit", "skill_edit", "person_edit"):
+                    app._select_mode(mode)
+                    app.update_idletasks()
+
+                item_ed = app._item_editor
+                skill_ed = app._skill_editor
+                person_ed = app._person_editor
+                assert item_ed and skill_ed and person_ed
+
+                # P2-01: real crest weapon shortcut actions MUST preserve main & linked art drafts
+                item_rows = item_ed.session.items_table().rows
+                crest_idx = next(
+                    (
+                        i
+                        for i, r in enumerate(item_rows)
+                        if item_ed.session.crest_weapon_analysis(r).get("art_row") is not None
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(crest_idx, "Expected at least one crest weapon with linked art")
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                    self.assertTrue(item_ed.select_item_by_id(item_rows[crest_idx].key))
+                self.assertIsNotNone(item_ed._cur_art_sid)
+
+                item_ed._art_vars["物攻"].set("42")
+                item_ed._var("値段").set("9999")
+                self.assertTrue(item_ed._has_art_draft())
+                self.assertTrue(item_ed._has_item_main_draft())
+
+                item_ed._unlock_art_crest()
+                self.assertEqual(item_ed._art_vars["物攻"].get(), "42")
+                self.assertEqual(item_ed._var("値段").get(), "9999")
+                self.assertEqual(item_ed._art_vars["引数１"].get(), "0 - 无纹章限制")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                item_ed._toggle_recoil()
+                cur_row = item_ed.session.items_table().rows[item_ed._cur_item_idx]
+                expected_eq = ", ".join(str(x) for x in (cur_row.values.get("装備スキル", []) or []))
+                self.assertEqual(item_ed._var("装備スキル").get(), expected_eq)
+                self.assertEqual(item_ed._art_vars["物攻"].get(), "42")
+                self.assertEqual(item_ed._var("値段").get(), "9999")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                creator_idx = next(
+                    (
+                        i
+                        for i, r in enumerate(item_rows)
+                        if item_ed.session.crest_weapon_analysis(r).get("creator_range_row") is not None
+                    ),
+                    None,
+                )
+                if creator_idx is not None:
+                    with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                        item_ed.select_item_by_id(item_rows[creator_idx].key)
+                    item_ed._art_vars["物攻"].set("55")
+                    item_ed._var("値段").set("8888")
+                    item_ed._toggle_creator_range()
+                    self.assertEqual(item_ed._art_vars["物攻"].get(), "55")
+                    self.assertEqual(item_ed._var("値段").get(), "8888")
+                    self.assertTrue(item_ed.has_unapplied_draft())
+
+                # P2-02: direct list selection callbacks guard drafts across Item, Skill, Person
+                def _select_raw(ed, tree, iid: str) -> None:
+                    ed._suppress_select_guard = True
+                    try:
+                        tree.selection_set(iid)
+                    finally:
+                        ed._suppress_select_guard = False
+
+                # Item list select
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                    item_ed.select_item_by_id(item_rows[0].key)
+                i_children = item_ed.item_tree.get_children()
+                self.assertGreaterEqual(len(i_children), 2)
+                i0, i1 = i_children[0], i_children[1]
+                _select_raw(item_ed, item_ed.item_tree, i0)
+                item_ed._on_item_select(None)
+                item_ed._var("値段").set("7777")
+                _select_raw(item_ed, item_ed.item_tree, i1)
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=None) as m_item_c:
+                    item_ed._on_item_select(None)
+                    self.assertEqual(m_item_c.call_count, 1)
+                self.assertEqual(item_ed.item_tree.selection(), (i0,))
+                self.assertEqual(item_ed._cur_item_idx, int(i0[2:]))
+                self.assertEqual(item_ed._var("値段").get(), "7777")
+                _select_raw(item_ed, item_ed.item_tree, i1)
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False) as m_item_n:
+                    item_ed._on_item_select(None)
+                    self.assertEqual(m_item_n.call_count, 1)
+                self.assertEqual(item_ed._cur_item_idx, int(i1[2:]))
+                self.assertFalse(item_ed.has_unapplied_draft())
+                item_ed._var("値段").set("4321")
+                _select_raw(item_ed, item_ed.item_tree, i0)
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=True) as m_item_y:
+                    item_ed._on_item_select(None)
+                    self.assertEqual(m_item_y.call_count, 1)
+                self.assertEqual(int(item_rows[int(i1[2:])].values["値段"]), 4321)
+                self.assertEqual(item_ed._cur_item_idx, int(i0[2:]))
+                self.assertEqual(item_ed.item_tree.selection(), (i0,))
+
+                # Skill list select
+                s_children = skill_ed.skill_tree.get_children()
+                self.assertGreaterEqual(len(s_children), 2)
+                s0, s1 = s_children[0], s_children[1]
+                _select_raw(skill_ed, skill_ed.skill_tree, s0)
+                skill_ed._on_skill_select(None)
+                skill_ed._svar("物攻").set("66")
+                _select_raw(skill_ed, skill_ed.skill_tree, s1)
+                with mock.patch("skill_config_ui.messagebox.askyesnocancel", return_value=None) as m_sk_c:
+                    skill_ed._on_skill_select(None)
+                    self.assertEqual(m_sk_c.call_count, 1)
+                self.assertEqual(skill_ed.skill_tree.selection(), (s0,))
+                self.assertEqual(skill_ed._cur_skill_idx, int(s0[2:]))
+                self.assertEqual(skill_ed._svar("物攻").get(), "66")
+                _select_raw(skill_ed, skill_ed.skill_tree, s1)
+                with mock.patch("skill_config_ui.messagebox.askyesnocancel", return_value=False) as m_sk_n:
+                    skill_ed._on_skill_select(None)
+                    self.assertEqual(m_sk_n.call_count, 1)
+                self.assertEqual(skill_ed._cur_skill_idx, int(s1[2:]))
+                self.assertFalse(skill_ed.has_unapplied_draft())
+                skill_ed._svar("物攻").set("33")
+                _select_raw(skill_ed, skill_ed.skill_tree, s0)
+                with mock.patch("skill_config_ui.messagebox.askyesnocancel", return_value=True) as m_sk_y:
+                    skill_ed._on_skill_select(None)
+                    self.assertEqual(m_sk_y.call_count, 1)
+                self.assertEqual(int(skill_ed.session.skill_table().rows[int(s1[2:])].values["物攻"]), 33)
+                self.assertEqual(skill_ed._cur_skill_idx, int(s0[2:]))
+                self.assertEqual(skill_ed.skill_tree.selection(), (s0,))
+
+                # Person list select
+                p_children = person_ed.person_tree.get_children()
+                self.assertGreaterEqual(len(p_children), 2)
+                p0, p1 = p_children[0], p_children[1]
+                _select_raw(person_ed, person_ed.person_tree, p0)
+                person_ed._on_person_select(None)
+                p0_name = person_ed._name_zh_var.get()
+                person_ed._name_zh_var.set(p0_name + "草稿")
+                _select_raw(person_ed, person_ed.person_tree, p1)
+                with mock.patch("person_config_ui.messagebox.askyesnocancel", return_value=None) as m_p_c:
+                    person_ed._on_person_select(None)
+                    self.assertEqual(m_p_c.call_count, 1)
+                self.assertEqual(person_ed.person_tree.selection(), (p0,))
+                self.assertEqual(person_ed._cur_pid, p0)
+                self.assertEqual(person_ed._name_zh_var.get(), p0_name + "草稿")
+                _select_raw(person_ed, person_ed.person_tree, p1)
+                with mock.patch("person_config_ui.messagebox.askyesnocancel", return_value=False) as m_p_n:
+                    person_ed._on_person_select(None)
+                    self.assertEqual(m_p_n.call_count, 1)
+                self.assertEqual(person_ed._cur_pid, p1)
+                self.assertFalse(person_ed.has_unapplied_draft())
+                p1_name = person_ed._name_zh_var.get() + "已应用"
+                person_ed._name_zh_var.set(p1_name)
+                _select_raw(person_ed, person_ed.person_tree, p0)
+                with mock.patch("person_config_ui.messagebox.askyesnocancel", return_value=True) as m_p_y:
+                    person_ed._on_person_select(None)
+                    self.assertEqual(m_p_y.call_count, 1)
+                self.assertEqual(person_ed.session.person_name(p1), p1_name)
+                self.assertEqual(person_ed._cur_pid, p0)
+                self.assertEqual(person_ed.person_tree.selection(), (p0,))
+            finally:
+                app.destroy()
+
+    def test_r3_p2_recoil_eq_skill_draft_and_linked_art_change_guard(self) -> None:
+        """Round 3 P2-01 & P2-02: recoil toggle preserves eq-skill drafts; changing linked art guards old art draft."""
+        recoil_sid = "SID_G0_TH_WeaponEffect_RelicRecoil"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plain_mod = _create_plain_mod(t / "r3_mod", seed_files=("Item.bin", "Job.bin", "Person.bin"))
+            try:
+                app = mv.ModViewerApp(vanilla_dir=ROOT, mod_dir=plain_mod, initial_mode="item_edit")
+            except tk.TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+            try:
+                app.withdraw()
+                app.update_idletasks()
+                item_ed = app._item_editor
+                assert item_ed is not None and item_ed.session is not None
+                sess = item_ed.session
+                item_rows = sess.items_table().rows
+
+                target_iid = "IID_キルソード"
+                if not any(r.key == target_iid for r in item_rows):
+                    target_iid = next(
+                        r.key
+                        for r in item_rows
+                        if sess.crest_weapon_analysis(r).get("art_row") is not None
+                    )
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                    self.assertTrue(item_ed.select_item_by_id(target_iid))
+
+                orig_art_sid = item_ed._cur_art_sid
+                self.assertIsNotNone(orig_art_sid)
+                alt_art_sid = "SID_雷撃"
+                if sess.find_editable_skill_row(alt_art_sid) is None or alt_art_sid == orig_art_sid:
+                    alt_art_sid = next(
+                        r.key
+                        for r in sess.skill_table().rows
+                        if r.key and r.key != orig_art_sid
+                    )
+
+                def _tokens(raw: str) -> list[str]:
+                    return [s.strip() for s in raw.replace("，", ",").split(",") if s.strip()]
+
+                # P2-01: unapplied 装備スキル addition survives enabling and disabling recoil
+                orig_eq_tokens = list(sess.items_table().rows[item_ed._cur_item_idx].values.get("装備スキル", []) or [])
+                draft_skill = orig_art_sid if orig_art_sid not in orig_eq_tokens else alt_art_sid
+                item_ed._var("装備スキル").set(", ".join([*orig_eq_tokens, draft_skill]))
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                item_ed._toggle_recoil()
+                cur_row = sess.items_table().rows[item_ed._cur_item_idx]
+                sess_eq_1 = list(cur_row.values.get("装備スキル", []) or [])
+                form_eq_1 = _tokens(item_ed._var("装備スキル").get())
+                self.assertIn(draft_skill, form_eq_1)
+                if recoil_sid in orig_eq_tokens:
+                    self.assertNotIn(recoil_sid, sess_eq_1)
+                    self.assertNotIn(recoil_sid, form_eq_1)
+                else:
+                    self.assertIn(recoil_sid, sess_eq_1)
+                    self.assertIn(recoil_sid, form_eq_1)
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                item_ed._toggle_recoil()
+                cur_row = sess.items_table().rows[item_ed._cur_item_idx]
+                sess_eq_2 = list(cur_row.values.get("装備スキル", []) or [])
+                form_eq_2 = _tokens(item_ed._var("装備スキル").get())
+                self.assertIn(draft_skill, form_eq_2)
+                if recoil_sid in orig_eq_tokens:
+                    self.assertIn(recoil_sid, sess_eq_2)
+                    self.assertIn(recoil_sid, form_eq_2)
+                else:
+                    self.assertNotIn(recoil_sid, sess_eq_2)
+                    self.assertNotIn(recoil_sid, form_eq_2)
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # Without an eq-skill draft, toggling recoil both ways leaves has_unapplied_draft() False
+                item_ed._var("装備スキル").set(", ".join(orig_eq_tokens))
+                self.assertFalse(item_ed.has_unapplied_draft())
+                item_ed._toggle_recoil()
+                self.assertFalse(item_ed.has_unapplied_draft())
+                item_ed._toggle_recoil()
+                self.assertFalse(item_ed.has_unapplied_draft())
+
+                # P2-02: changing 使用スキル while original art has unapplied draft
+                orig_art_row = sess.find_editable_skill_row(orig_art_sid)
+                assert orig_art_row is not None
+                orig_atk = int(orig_art_row.values.get("物攻", 0))
+                item_ed._art_vars["物攻"].set("42")
+                item_ed._var("使用スキル").set(alt_art_sid)
+                self.assertTrue(item_ed._has_art_draft())
+
+                # Cancel (None): keeps all drafts & does not apply item main form
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=None) as m_cancel:
+                    self.assertFalse(item_ed._apply_item_edit())
+                    self.assertEqual(m_cancel.call_count, 1)
+                self.assertEqual(sess.items_table().rows[item_ed._cur_item_idx].values.get("使用スキル"), orig_art_sid)
+                self.assertEqual(item_ed._var("使用スキル").get(), alt_art_sid)
+                self.assertEqual(item_ed._art_vars["物攻"].get(), "42")
+                self.assertEqual(int(orig_art_row.values.get("物攻", 0)), orig_atk)
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # No (False): discards original art draft & switches to alt_art_sid
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False) as m_no:
+                    self.assertTrue(item_ed._apply_item_edit())
+                    self.assertEqual(m_no.call_count, 1)
+                self.assertEqual(sess.items_table().rows[item_ed._cur_item_idx].values.get("使用スキル"), alt_art_sid)
+                self.assertEqual(item_ed._cur_art_sid, alt_art_sid)
+                self.assertEqual(int(orig_art_row.values.get("物攻", 0)), orig_atk)
+                self.assertFalse(item_ed.has_unapplied_draft())
+
+                # Yes (True) + clearing 使用スキル: saves alt art draft first, then clears linked art
+                alt_art_row = sess.find_editable_skill_row(alt_art_sid)
+                assert alt_art_row is not None
+                item_ed._art_vars["物攻"].set("77")
+                item_ed._var("使用スキル").set("")
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=True) as m_yes:
+                    self.assertTrue(item_ed._apply_item_edit())
+                    self.assertEqual(m_yes.call_count, 1)
+                self.assertEqual(int(alt_art_row.values.get("物攻", 0)), 77)
+                self.assertEqual(sess.items_table().rows[item_ed._cur_item_idx].values.get("使用スキル"), "")
+                self.assertIsNone(item_ed._cur_art_sid)
+                self.assertFalse(item_ed.has_unapplied_draft())
+
+                # Invalid main item field fails BEFORE prompting or applying linked art draft
+                item_ed._var("使用スキル").set(orig_art_sid)
+                self.assertTrue(item_ed._apply_item_edit())
+                self.assertEqual(item_ed._cur_art_sid, orig_art_sid)
+                item_ed._art_vars["物攻"].set("55")
+                item_ed._var("使用スキル").set(alt_art_sid)
+                item_ed._var("値段").set("not_an_int")
+                with (
+                    mock.patch("item_config_ui.messagebox.showerror") as m_err,
+                    mock.patch("item_config_ui.messagebox.askyesnocancel", side_effect=self._fail_unexpected_modal("askyesnocancel")),
+                ):
+                    self.assertFalse(item_ed._apply_item_edit())
+                    self.assertEqual(m_err.call_count, 1)
+                self.assertEqual(int(orig_art_row.values.get("物攻", 0)), orig_atk)
+            finally:
+                app.destroy()
+
+    def test_r4_p2_01_select_item_by_id_resets_hidden_filters(self) -> None:
+        """Round 4 P2-01: select_item_by_id resets _item_q, _item_cat, and _hide_derived when target is hidden."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plain_mod = _create_plain_mod(t / "r4_mod", seed_files=("Item.bin", "Job.bin", "Person.bin"))
+            try:
+                app = mv.ModViewerApp(vanilla_dir=ROOT, mod_dir=plain_mod, initial_mode="item_edit")
+            except tk.TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+            try:
+                app.withdraw()
+                app.update_idletasks()
+                item_ed = app._item_editor
+                assert item_ed is not None and item_ed.session is not None
+                item_rows = item_ed.session.items_table().rows
+
+                target_iid = "IID_キルソード" if any(r.key == "IID_キルソード" for r in item_rows) else item_rows[0].key
+                target_idx = next(i for i, r in enumerate(item_rows) if r.key == target_iid)
+                target_tree_iid = f"I:{target_idx}"
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):
+                    self.assertTrue(item_ed.select_item_by_id(target_iid))
+
+                item_ed._var("値段").set("5555")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # 1. Search-hidden same-target jump resets _item_q & preserves draft without modal
+                item_ed._item_q.set("__NO_SUCH_ITEM_XYZ__")
+                self.assertFalse(item_ed.item_tree.exists(target_tree_iid))
+                with mock.patch(
+                    "item_config_ui.messagebox.askyesnocancel",
+                    side_effect=self._fail_unexpected_modal("askyesnocancel"),
+                ):
+                    self.assertTrue(item_ed.select_item_by_id(target_iid))
+                self.assertEqual(item_ed._item_q.get(), "")
+                self.assertTrue(item_ed.item_tree.exists(target_tree_iid))
+                self.assertEqual(item_ed.item_tree.selection(), (target_tree_iid,))
+                self.assertEqual(item_ed._var("値段").get(), "5555")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # 2. Category-filtered same-target jump resets _item_cat & preserves draft without modal
+                hiding_cat = next(
+                    (
+                        cat
+                        for cat in ic.ITEM_FILTER_CATEGORIES
+                        if cat != "全部"
+                        and (
+                            item_ed._item_cat.set(cat)
+                            or item_ed._refresh_item_list()
+                            or not item_ed.item_tree.exists(target_tree_iid)
+                        )
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(hiding_cat, "Expected at least one category that hides target item")
+                self.assertFalse(item_ed.item_tree.exists(target_tree_iid))
+                with mock.patch(
+                    "item_config_ui.messagebox.askyesnocancel",
+                    side_effect=self._fail_unexpected_modal("askyesnocancel"),
+                ):
+                    self.assertTrue(item_ed.select_item_by_id(target_iid))
+                self.assertEqual(item_ed._item_cat.get(), "全部")
+                self.assertTrue(item_ed.item_tree.exists(target_tree_iid))
+                self.assertEqual(item_ed.item_tree.selection(), (target_tree_iid,))
+                self.assertEqual(item_ed._var("値段").get(), "5555")
+                self.assertTrue(item_ed.has_unapplied_draft())
+
+                # 3. Derived-hidden diff-target jump resets _hide_derived and selects derived item
+                item_ed._hide_derived.set(True)
+                item_ed._refresh_item_list()
+                derived_idx = next(
+                    (i for i in range(len(item_rows)) if not item_ed.item_tree.exists(f"I:{i}")),
+                    None,
+                )
+                self.assertIsNotNone(derived_idx, "Expected at least one derived item hidden by _hide_derived")
+                derived_iid = item_rows[derived_idx].key
+                derived_tree_iid = f"I:{derived_idx}"
+                with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False) as m_ask:
+                    self.assertTrue(item_ed.select_item_by_id(derived_iid))
+                    self.assertEqual(m_ask.call_count, 1)
+                self.assertFalse(item_ed._hide_derived.get())
+                self.assertTrue(item_ed.item_tree.exists(derived_tree_iid))
+                self.assertEqual(item_ed.item_tree.selection(), (derived_tree_iid,))
+            finally:
+                app.destroy()
 
 
 if __name__ == "__main__":

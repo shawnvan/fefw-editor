@@ -28,6 +28,10 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self._chest_rows: dict[str, dict[str, Any]] = {}
         self._cur_chest: dict[str, Any] | None = None
         self._list_subview = tk.StringVar(value="units")
+        self._stage_lv_snapshot: tuple[str, str] | None = None
+        self._unit_form_snapshot: tuple[Any, ...] | None = None
+        self._person_form_snapshot: tuple[Any, ...] | None = None
+        self._chest_form_snapshot: tuple[str, str, str] | None = None
 
         self._build_ui()
 
@@ -54,6 +58,10 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self.c_x.set("0")
         self.c_z.set("0")
         self.c_tid.set(mc.CHEST_TIDS[1])
+        self._stage_lv_snapshot = None
+        self._unit_form_snapshot = None
+        self._person_form_snapshot = None
+        self._chest_form_snapshot = None
         self._refresh_stage_units(redraw_map=False)
         self._refresh_stage_chests(redraw_map=False)
         self._refresh_map_canvas()
@@ -101,6 +109,51 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             except Exception:
                 pass
             raise
+
+    def _snapshot_stage_levels(self) -> tuple[str, str]:
+        return (self.st_rel_lv.get(), self.st_abs_lv.get())
+
+    def _snapshot_unit_form(self) -> tuple[Any, ...]:
+        return (
+            tuple(sorted((k, v.get()) for k, v in self.u_vars.items())),
+            tuple((ivar.get(), bool(dvar.get())) for ivar, _lbl, dvar in self.item_vars),
+        )
+
+    def _snapshot_person_form(self) -> tuple[Any, ...]:
+        return (
+            self.p_job_var.get(),
+            self.p_rel_g.get(),
+            self.p_fix_g.get(),
+            tuple(sorted((k, v.get()) for k, v in self.p_stat_vars.items())),
+            self.p_drops_var.get(),
+            self.p_skills_var.get(),
+        )
+
+    def _snapshot_chest_form(self) -> tuple[str, str, str]:
+        return (self.c_x.get(), self.c_z.get(), self.c_tid.get())
+
+    def has_unapplied_draft(self) -> bool:
+        if not self.session:
+            return False
+        if self._cur_stage is not None and self._stage_lv_snapshot is not None:
+            if self._snapshot_stage_levels() != self._stage_lv_snapshot:
+                return True
+        if self._cur_unit is not None and self._unit_form_snapshot is not None:
+            if self._snapshot_unit_form() != self._unit_form_snapshot:
+                return True
+        if self._cur_person is not None and self._person_form_snapshot is not None:
+            if self._snapshot_person_form() != self._person_form_snapshot:
+                return True
+        if self._cur_chest is not None and self._cur_chest.get("editable") and self._chest_form_snapshot is not None:
+            if self._snapshot_chest_form() != self._chest_form_snapshot:
+                return True
+        return False
+
+    def has_unsaved_changes(self) -> bool:
+        if not self.session:
+            return False
+        nb, nt = self.session.dirty_summary()
+        return bool(nb or nt or self.has_unapplied_draft())
 
     def load_session(
         self,
@@ -565,6 +618,10 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self.stage_lbl.configure(text=f"{st.stage_id} · {st.title} ({st.dispos_name} / {st.terrain_name})")
         self.st_rel_lv.set(str(st.rel_level))
         self.st_abs_lv.set(str(st.abs_level))
+        self._stage_lv_snapshot = self._snapshot_stage_levels()
+        self._unit_form_snapshot = None
+        self._person_form_snapshot = None
+        self._chest_form_snapshot = None
         self._refresh_stage_units(redraw_map=False)
         self._refresh_stage_chests(redraw_map=False)
         self._refresh_map_canvas()
@@ -667,7 +724,9 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         # Populate linked Person.bin template
         prow = self.session.person_row(pid)
         self._cur_person = prow
+        self._unit_form_snapshot = self._snapshot_unit_form()
         if prow is None:
+            self._person_form_snapshot = None
             self.p_title.configure(text=f"{pid or '(无 PID)'}：在 Person.bin 中未找到对应条目")
             return
         self.p_title.configure(text=f"{pid} · {pname}")
@@ -680,6 +739,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                 self.p_stat_vars[(sk, suf)].set(str(prow.values.get(sk + suf, 0)))
         self.p_drops_var.set(", ".join(prow.values.get("落下アイテム", [])))
         self.p_skills_var.set(", ".join(prow.values.get("強制スキル", [])))
+        self._person_form_snapshot = self._snapshot_person_form()
         self._refresh_map_canvas()
 
     def _on_chest_select(self, _e=None) -> None:
@@ -694,6 +754,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self.c_tid.set(c["tid"])
         kind_txt = "子图宝箱（可编辑/删除）" if c["editable"] else "基础地图固有宝箱（只读）"
         self.c_info.configure(text=f"{kind_txt} · ({c['x']}, {c['z']}) {c['tid']}")
+        self._chest_form_snapshot = self._snapshot_chest_form() if c.get("editable") else None
         self._refresh_map_canvas()
 
     def _on_map_select_unit(self, gname: str, r_idx: int) -> None:
@@ -737,6 +798,12 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             row.values["配置Z"] = z
             self.u_vars["x"].set(str(x))
             self.u_vars["z"].set(str(z))
+            if self._unit_form_snapshot is not None:
+                u_pairs, item_pairs = self._unit_form_snapshot
+                u_map = dict(u_pairs)
+                u_map["x"] = str(x)
+                u_map["z"] = str(z)
+                self._unit_form_snapshot = (tuple(sorted(u_map.items())), item_pairs)
             self.session.mark_bin_dirty(f"Dispos/{self._cur_stage.dispos_name}.bin")
             self._refresh_stage_units()
             self._update_dirty_lbl()
@@ -821,6 +888,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         except ValueError as exc:
             messagebox.showerror("输入错误", f"关卡等级输入无效：{exc}")
             return
+        self._stage_lv_snapshot = self._snapshot_stage_levels()
         self._update_dirty_lbl()
         self._set_status(f"已更新 {self._cur_stage.stage_id} 关卡等级")
 
@@ -863,6 +931,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             row.values[dk] = 1 if (it and dvar.get()) else 0
             lbl.configure(text=self.session.catalog.item_name(it) if it else "")
         self.session.mark_bin_dirty(f"Dispos/{self._cur_stage.dispos_name}.bin")
+        self._unit_form_snapshot = self._snapshot_unit_form()
         self._refresh_stage_units()
         self._update_dirty_lbl()
         self._set_status(f"已更新单位 {row.values.get('個人', '')} 的配置与道具")
@@ -896,6 +965,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         prow.values["落下アイテム"] = [x.strip() for x in self.p_drops_var.get().split(",") if x.strip()]
         prow.values["強制スキル"] = [x.strip() for x in self.p_skills_var.get().split(",") if x.strip()]
         self.session.mark_bin_dirty("Person.bin")
+        self._person_form_snapshot = self._snapshot_person_form()
         self._update_dirty_lbl()
         self._set_status(f"已更新模板 {prow.key} 的强度/技能/掉落")
 
@@ -924,6 +994,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         except Exception as exc:
             messagebox.showerror("更新宝箱失败", str(exc))
             return
+        self._chest_form_snapshot = self._snapshot_chest_form()
         self._refresh_stage_chests()
         self._update_dirty_lbl()
         self._set_status(f"已更新宝箱 -> ({x}, {z}) {self.c_tid.get()}")
@@ -936,6 +1007,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             return
         self.session.remove_chest(self._cur_stage, self._cur_chest["under_index"])
         self._cur_chest = None
+        self._chest_form_snapshot = None
         self._refresh_stage_chests()
         self._update_dirty_lbl()
         self._set_status("已删除选中的子图宝箱")
@@ -965,6 +1037,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self._refresh_stage_units()
             self.st_rel_lv.set(str(self._cur_stage.rel_level))
             self.st_abs_lv.set(str(self._cur_stage.abs_level))
+            self._stage_lv_snapshot = self._snapshot_stage_levels()
         if self._cur_unit:
             self._on_unit_select()
         self._update_dirty_lbl()

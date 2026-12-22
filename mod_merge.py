@@ -3090,7 +3090,7 @@ def _analyze_msbt_file(
     vanilla_files: dict[str, FileDigest],
     seen_cids: set[str],
     seq_box: list[int],
-) -> tuple[FilePlan | None, bool]:
+) -> tuple[FilePlan | None, bool, list[str]]:
     """Analyze a `Msg/<lang>/*.msbt.zst` file at message-label granularity."""
     def _next_seq() -> int:
         seq_box[0] += 1
@@ -3104,7 +3104,7 @@ def _analyze_msbt_file(
 
     ana = mmm.analyze_msbt_merge(rel_posix, van_bytes, a_bytes, b_bytes)
     if ana.unchanged:
-        return None, True
+        return None, True, []
 
     items: list[MergeItem] = []
     for rec in ana.records:
@@ -3236,6 +3236,7 @@ def _analyze_msbt_file(
             notes=list(ana.notes),
         ),
         False,
+        list(ana.warnings),
     )
 
 
@@ -4447,6 +4448,7 @@ def analyze_merge(
     absent_resources: set[str] = set()
     icon_extra_warnings: list[str] = []
     icon_extra_warning_details: list[str] = []
+    msbt_extra_warnings: list[str] = []
     file_plans: dict[str, FilePlan] = {}
     unchanged_files: list[str] = []
     seen_cids: set[str] = set()
@@ -4667,7 +4669,7 @@ def analyze_merge(
                 seq_box,
             )
         elif mmm.is_msbt_rel_path(rel_posix):
-            fp, is_unch = _analyze_msbt_file(
+            fp, is_unch, mw_msgs = _analyze_msbt_file(
                 rel_posix,
                 van_path,
                 a_path,
@@ -4676,6 +4678,8 @@ def analyze_merge(
                 seen_cids,
                 seq_box,
             )
+            if mw_msgs:
+                msbt_extra_warnings.extend(mw_msgs)
         elif mmt.is_terrain_rel_path(rel_posix):
             fp, is_unch, intro_tids = _analyze_terrain_file(
                 rel_posix,
@@ -4834,6 +4838,13 @@ def analyze_merge(
         baseline_notices.append("图标包原版来源：" + "；".join(src_parts))
     warnings: list[str] = list(icon_extra_warnings)
     warning_details: list[str] = list(icon_extra_warning_details)
+    if msbt_extra_warnings:
+        preview = "；".join(msbt_extra_warnings[:5])
+        suffix = f"…等共 {len(msbt_extra_warnings)} 项" if len(msbt_extra_warnings) > 5 else ""
+        warnings.append(
+            f"新增 MSBT 辅助区段校验已降级告警并原样透传（{len(msbt_extra_warnings)} 项，不阻断导出）：{preview}{suffix}"
+        )
+        warning_details.extend(msbt_extra_warnings)
     if msb.same_fs_entry(mod_a_root, mod_b_root):
         warnings.append("Mod A 与 Mod B 指向同一目录，所有差异项将按两侧一致处理。")
     if not a_files and not b_files:
@@ -6025,12 +6036,59 @@ def _collect_terrain_tid_refs_structured(
     return refs
 
 
+def _resolve_system_icon_tex_names_best_effort(
+    plan: MergePlan,
+    staged_bytes: dict[str, bytes] | None = None,
+) -> tuple[frozenset[str] | None, frozenset[str] | None, str | None]:
+    """Lookup vanilla & final `Layout/Textures/Icon_System.arc.zst` names; never mask a corrupt override with vanilla."""
+    van_sys_names: frozenset[str] | None = None
+    van_sys_p = find_vanilla_file(
+        plan.vanilla_root,
+        plan.vanilla_gamedata,
+        mmi.ICON_SYSTEM_ARC_REL,
+    )
+    if (van_sys_p is None or not van_sys_p.is_file()) and plan.romfs_root is not None:
+        cand = Path(plan.romfs_root) / mmi.ICON_SYSTEM_ARC_REL
+        if cand.is_file():
+            van_sys_p = cand
+    if van_sys_p is not None and van_sys_p.is_file():
+        try:
+            van_sys_names = frozenset(
+                mmi.build_tex_names_from_archive(
+                    van_sys_p.read_bytes(), mmi.ICON_SYSTEM_ARC_REL, "原版系统图标"
+                )
+            )
+        except Exception:
+            van_sys_names = None
+
+    fin_sys_names = van_sys_names
+    fin_sys_error: str | None = None
+    if staged_bytes:
+        sys_key = _find_rel_by_lower(staged_bytes, mmi.ICON_SYSTEM_ARC_REL.lower())
+        if sys_key is not None:
+            try:
+                fin_sys_names = frozenset(
+                    mmi.build_tex_names_from_archive(
+                        staged_bytes[sys_key], mmi.ICON_SYSTEM_ARC_REL, "最终系统图标"
+                    )
+                )
+            except Exception as exc:
+                fin_sys_names = None
+                fin_sys_error = (
+                    f"{sys_key} 最终覆盖的系统图标包解析失败（{exc}），无法继续作为技能图标回退集"
+                )
+
+    return van_sys_names, fin_sys_names, fin_sys_error
+
+
 def validate_merged_outputs_standalone(
     plan: MergePlan,
     final_bins: dict[str, tuple[bytes, gb.BinFile]],
     *,
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] | None = None,
     staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]] | None = None,
+    staged_bytes: dict[str, bytes] | None = None,
+    msbt_warnings: list[tuple[str, str]] | None = None,
     warning_details_out: list[str] | None = None,
     vanilla_bins: dict[str, gb.BinFile] | None = None,
     choices: dict[str, str] | None = None,
@@ -7283,6 +7341,18 @@ def validate_merged_outputs_standalone(
                 bin_pairs.append((comp_rel, tbl_name, is_dlc, van_bf, fin_bf))
 
         if bin_pairs:
+            van_fb_map: dict[str, frozenset[str]] | None = None
+            fin_fb_map: dict[str, frozenset[str]] | None = None
+            fin_sys_err: str | None = None
+            if pkind == "skill":
+                van_sys_names, fin_sys_names, fin_sys_err = _resolve_system_icon_tex_names_best_effort(
+                    plan, staged_bytes
+                )
+                if van_sys_names:
+                    van_fb_map = {mmi.ICON_SYSTEM_ARC_REL: van_sys_names}
+                if fin_sys_names:
+                    fin_fb_map = {mmi.ICON_SYSTEM_ARC_REL: fin_sys_names}
+
             i_errs, i_warns, i_wdets = mmi.validate_icon_bin_references(
                 pkind,
                 irel,
@@ -7290,7 +7360,21 @@ def validate_merged_outputs_standalone(
                 fin_tex_names,
                 bin_pairs,
                 conflict_hint_fn=_icon_conflict_hint_exact,
+                van_fallback_arc_textures=van_fb_map,
+                final_fallback_arc_textures=fin_fb_map,
             )
+            if fin_sys_err and i_errs:
+                errors.append(fin_sys_err)
+                if diagnostics_out is not None:
+                    _emit_diag(
+                        category=mmpf.CAT_ICON_EXPLICIT_REF,
+                        severity=mmpf.SEV_ERROR,
+                        rel_path=mmi.ICON_SYSTEM_ARC_REL,
+                        table="图标",
+                        reason=fin_sys_err,
+                        suggestion="请检查最终覆盖的 Layout/Textures/Icon_System.arc.zst 是否损坏，或改选有效版本。",
+                        export_line=fin_sys_err,
+                    )
             errors.extend(i_errs)
             warnings.extend(i_warns)
             if warning_details_out is not None:
@@ -7308,8 +7392,16 @@ def validate_merged_outputs_standalone(
                 if i_errs:
                     # Collect exact structured diagnostics directly via mod_merge_icon resolver APIs (no regex)
                     emitted_icon_struct = 0
-                    van_res_s = mmi._IsolatedIconArcResolver(irel, van_tex_names) if van_tex_names is not None else None
-                    fin_res_s = mmi._IsolatedIconArcResolver(irel, fin_tex_names)
+                    van_res_s = (
+                        mmi._IsolatedIconArcResolver(
+                            irel, van_tex_names, fallback_arc_textures=van_fb_map
+                        )
+                        if van_tex_names is not None
+                        else None
+                    )
+                    fin_res_s = mmi._IsolatedIconArcResolver(
+                        irel, fin_tex_names, fallback_arc_textures=fin_fb_map
+                    )
                     exp_field_name = "表示アイコン" if pkind == "skill" else "アイコン名"
 
                     def _resolve_one_icon(
@@ -7480,6 +7572,27 @@ def validate_merged_outputs_standalone(
                                 reason=ie,
                                 export_line=ie,
                             )
+
+    if msbt_warnings:
+        mw_msgs = [wmsg for _rp, wmsg in msbt_warnings]
+        preview = "；".join(mw_msgs[:5])
+        suffix = f"…等共 {len(mw_msgs)} 项" if len(mw_msgs) > 5 else ""
+        warnings.append(
+            f"新增 MSBT 辅助区段校验已降级告警并原样透传（{len(mw_msgs)} 项，不阻断导出）：{preview}{suffix}"
+        )
+        if warning_details_out is not None:
+            warning_details_out.extend(mw_msgs)
+        if diagnostics_out is not None:
+            for rel_p, wmsg in msbt_warnings:
+                _emit_diag(
+                    category=mmpf.CAT_MSBT_WARNING,
+                    severity=mmpf.SEV_WARNING,
+                    rel_path=rel_p,
+                    table="MSBT",
+                    reason=wmsg,
+                    suggestion="该新增 MSBT 文件已原样透传；如游戏内出现异常请检查其 ATR1/辅助区段。",
+                    export_line=wmsg,
+                )
 
     if errors and raise_on_error:
         raise MergeValidationError(mmpf.format_validation_error_summary(errors, limit=12))
@@ -7926,6 +8039,7 @@ class _PreparedMergeBuild:
     auto_merged: int
     van_index: _VanillaPathIndex
     output_origins: dict[str, str] = field(default_factory=dict)
+    msbt_warnings: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _collect_plan_and_choice_issues(
@@ -8444,6 +8558,7 @@ def _prepare_merge_outputs(
     staged_new_dispos_bytes: dict[str, bytes] = {}
     staged_vanilla_bins: dict[str, gb.BinFile] = {}
     staged_msbt: dict[str, tuple[mmm.MsbtBuildResult, Path | None]] = {}
+    msbt_warnings: list[tuple[str, str]] = []
     staged_terrains: dict[str, tuple[mmt.TerrainBuildResult, Path | None]] = {}
     staged_faces: dict[str, tuple[mmf.FaceBuildResult, Path | None]] = {}
     staged_icons: dict[str, tuple[mmi.IconBuildResult, Path | None]] = {}
@@ -8582,6 +8697,9 @@ def _prepare_merge_outputs(
                 raise MergeBlockedError(str(exc)) from exc
             except Exception as exc:
                 raise MergeValidationError(f"构建合并 MSBT 失败 ({rel_posix})：{exc}") from exc
+            if build_res.passthrough_warnings:
+                for pw in build_res.passthrough_warnings:
+                    msbt_warnings.append((rel_posix, pw))
             if for_export:
                 staged_msbt[rel_posix] = (build_res, vp)
             if build_res.omitted:
@@ -8913,6 +9031,7 @@ def _prepare_merge_outputs(
         auto_merged=eff_auto_export,
         van_index=van_index,
         output_origins=output_origins,
+        msbt_warnings=msbt_warnings,
     )
 
 
@@ -8987,6 +9106,8 @@ def export_merge(
         staged_bins,
         staged_terrains=staged_terrains,
         staged_icons=staged_icons,
+        staged_bytes=staged_bytes,
+        msbt_warnings=prep.msbt_warnings,
         warning_details_out=val_warning_details,
         vanilla_bins=staged_vanilla_bins,
         choices=choices,

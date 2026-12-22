@@ -34,6 +34,8 @@ MSBT_DELETED_DISPLAY = "（已删除）"
 MSBT_EMPTY_DISPLAY = "（空文本）"
 MSBT_DROP_ADDED_DISPLAY = "（不保留新增）"
 
+_PASSTHROUGH_AUX_SECTIONS = frozenset({"ATO1", "ATR1", "TSY1", "AOCM"})
+
 _SYSTEM_STATUS_MARKERS = frozenset({
     MSBT_ABSENT_DISPLAY,
     MSBT_DELETED_DISPLAY,
@@ -58,6 +60,10 @@ class MsbtBlockError(ValueError):
         self.reason = reason
         self.section = section
         self.label = label
+
+
+class MsbtAuxCompatError(MsbtBlockError):
+    """Raised ONLY in Phase 2 auxiliary-section checks after Phase 1 core MSBT validation passed."""
 
 
 class MsbtUnresolvedConflictError(ValueError):
@@ -870,7 +876,7 @@ def parse_msbt_strict(
     if has_ato1:
         assert ato1_bytes is not None
         if len(ato1_bytes) % 4 != 0:
-            raise MsbtBlockError(
+            raise MsbtAuxCompatError(
                 f"{side_label} 的 {rel_path} [ATO1] 长度不是 4 字节对齐（{len(ato1_bytes)} B）",
                 section="ATO1",
             )
@@ -879,16 +885,16 @@ def parse_msbt_strict(
         assert atr1_raw is not None
         atr = atr1_raw
         if len(atr) < 8:
-            raise MsbtBlockError(f"{side_label} 的 {rel_path} [ATR1] 区段过短", section="ATR1")
+            raise MsbtAuxCompatError(f"{side_label} 的 {rel_path} [ATR1] 区段过短", section="ATR1")
         atr_cnt, atr_attr_sz = struct.unpack_from("<II", atr, 0)
         if atr_cnt != txt_cnt:
-            raise MsbtBlockError(
+            raise MsbtAuxCompatError(
                 f"{side_label} 的 {rel_path} [ATR1] 条目数 ({atr_cnt}) 与 TXT2 ({txt_cnt}) 不一致",
                 section="ATR1",
             )
         table_end = 8 + atr_cnt * atr_attr_sz
         if table_end > len(atr):
-            raise MsbtBlockError(
+            raise MsbtAuxCompatError(
                 f"{side_label} 的 {rel_path} [ATR1] 记录表越界（需要 {table_end} B，实际 {len(atr)} B）",
                 section="ATR1",
             )
@@ -904,7 +910,7 @@ def parse_msbt_strict(
                 if v != 0xFFFFFFFF
             ]
             if sorted(set(ato_vals)) != ato_vals or (ato_vals and ato_vals[-1] >= atr_attr_sz):
-                raise MsbtBlockError(
+                raise MsbtAuxCompatError(
                     f"{side_label} 的 {rel_path} [ATO1] 字段偏移定义无效或超出 ATR1 记录宽度 ({atr_attr_sz})",
                     section="ATO1",
                 )
@@ -922,7 +928,7 @@ def parse_msbt_strict(
                         if all(in_tail):
                             str_offs.append(foff)
                         elif any(in_tail):
-                            raise MsbtBlockError(
+                            raise MsbtAuxCompatError(
                                 f"{side_label} 的 {rel_path} [ATR1] 偏移 +{foff} 处存在部分越界的字符串池指针",
                                 section="ATR1",
                             )
@@ -947,14 +953,14 @@ def parse_msbt_strict(
             for foff in atr_str_offs:
                 ptr = struct.unpack_from("<I", rec, foff)[0]
                 if not (table_end <= ptr < len(atr)):
-                    raise MsbtBlockError(
+                    raise MsbtAuxCompatError(
                         f"{side_label} 的 {rel_path} [ATR1] 第 {r} 条记录偏移 +{foff} 指针越界（ptr={ptr}）",
                         section="ATR1",
                     )
                 if encoding == 1:
                     nul = _find_utf16_nul(atr, ptr)
                     if nul < 0:
-                        raise MsbtBlockError(
+                        raise MsbtAuxCompatError(
                             f"{side_label} 的 {rel_path} [ATR1] 第 {r} 条 UTF-16 字符串缺少终止符",
                             section="ATR1",
                         )
@@ -962,7 +968,7 @@ def parse_msbt_strict(
                 else:
                     nul = atr.find(b"\x00", ptr)
                     if nul < 0:
-                        raise MsbtBlockError(
+                        raise MsbtAuxCompatError(
                             f"{side_label} 的 {rel_path} [ATR1] 第 {r} 条字符串缺少 NUL 终止符",
                             section="ATR1",
                         )
@@ -976,7 +982,7 @@ def parse_msbt_strict(
     if has_tsy1:
         tsy = sec_map["TSY1"]
         if len(tsy) != txt_cnt * 4:
-            raise MsbtBlockError(
+            raise MsbtAuxCompatError(
                 f"{side_label} 的 {rel_path} [TSY1] 长度 ({len(tsy)} B) 与 TXT2 条目数 ({txt_cnt}×4) 不一致",
                 section="TSY1",
             )
@@ -988,10 +994,10 @@ def parse_msbt_strict(
     if has_aocm:
         aocm = sec_map["AOCM"]
         if len(aocm) < 2:
-            raise MsbtBlockError(f"{side_label} 的 {rel_path} [AOCM] 区段过短", section="AOCM")
+            raise MsbtAuxCompatError(f"{side_label} 的 {rel_path} [AOCM] 区段过短", section="AOCM")
         mcnt = struct.unpack_from("<H", aocm, 0)[0]
         if mcnt != txt_cnt or len(aocm) != 2 + txt_cnt:
-            raise MsbtBlockError(
+            raise MsbtAuxCompatError(
                 f"{side_label} 的 {rel_path} [AOCM] 条目数 ({mcnt}, len={len(aocm)}) 与 TXT2 ({txt_cnt}) 不一致",
                 section="AOCM",
             )
@@ -1256,6 +1262,7 @@ class MsbtEntryRecord:
     base_aux: AuxEntry | None = None
     a_aux: AuxEntry | None = None
     b_aux: AuxEntry | None = None
+    degradable_aux: bool = False
 
 
 @dataclass
@@ -1271,6 +1278,7 @@ class MsbtAnalysisResult:
     strategy: str  # "skip_unchanged" | "copy_a" | "copy_b" | "copy_same" | "merge_msbt" | "blocked"
     records: list[MsbtEntryRecord] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     encoding: int = 0
 
 
@@ -1292,6 +1300,9 @@ class MsbtBuildResult:
     expected_version: int
     expected_aux_schema: AuxSchema
     utf16: bool
+    raw_passthrough: bool = False
+    expected_raw_sha256: str = ""
+    passthrough_warnings: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1343,6 +1354,7 @@ def _plan_msbt_core(
                     section=exc.section,
                     field="text",
                     field_display=f"区段 ({exc.section})" if exc.section else "MSBT 结构",
+                    degradable_aux=isinstance(exc, MsbtAuxCompatError),
                 )
             )
             continue
@@ -2366,6 +2378,44 @@ def _check_rebuild_constraints(
 # Public API: Analyze, Build & Readback-Verify
 # ---------------------------------------------------------------------------
 
+def _try_new_msbt_aux_passthrough(
+    rel_path: str,
+    van_bytes: bytes | None,
+    a_bytes: bytes | None,
+    b_bytes: bytes | None,
+    parse_errors: list[MsbtEntryRecord],
+) -> tuple[str, bytes, msbt.MsbtDocument, MsbtEntryRecord, str] | None:
+    """Allow verbatim passthrough with warning when a single-side (or byte-identical) new MSBT only fails aux checks."""
+    if van_bytes is not None or not parse_errors:
+        return None
+    if not all(r.degradable_aux for r in parse_errors):
+        return None
+    if a_bytes is not None and b_bytes is None:
+        side_mode, src_bytes = "A", a_bytes
+    elif b_bytes is not None and a_bytes is None:
+        side_mode, src_bytes = "B", b_bytes
+    elif a_bytes is not None and b_bytes is not None and a_bytes == b_bytes:
+        side_mode, src_bytes = "SAME", a_bytes
+    else:
+        return None
+    try:
+        doc = msbt.load_doc_bytes(src_bytes, compressed=True)
+    except Exception:
+        return None
+    first_rec = parse_errors[0]
+    if side_mode == "SAME":
+        warn_msg = (
+            f"{rel_path} 两侧字节一致的新增 MSBT 辅助区段校验告警（已降级告警并原样透传）："
+            f"{first_rec.reason}"
+        )
+    else:
+        warn_msg = (
+            f"{rel_path} 单边新增 MSBT 辅助区段校验告警（已降级告警并原样透传 Mod {side_mode}）："
+            f"{first_rec.reason}"
+        )
+    return side_mode, src_bytes, doc, first_rec, warn_msg
+
+
 def analyze_msbt_merge(
     rel_path: str,
     van_bytes: bytes | None,
@@ -2381,7 +2431,43 @@ def analyze_msbt_merge(
     core = _plan_msbt_core(rel_path, van_bytes, a_bytes, b_bytes)
     van_doc, a_doc, b_doc, records = core.van_doc, core.a_doc, core.b_doc, core.records
 
-    if any(r.kind == "blocker" for r in records):
+    blk_recs = [r for r in records if r.kind == "blocker"]
+    if blk_recs:
+        pt = _try_new_msbt_aux_passthrough(rel_path, van_bytes, a_bytes, b_bytes, blk_recs)
+        if pt is not None:
+            side_mode, _src_bytes, doc, first_rec, warn_msg = pt
+            if side_mode == "SAME":
+                st, strat, res_disp = "auto_same", "copy_same", "原样透传（两侧一致，含辅助区段告警）"
+            elif side_mode == "A":
+                st, strat, res_disp = "auto_a", "copy_a", "原样透传 Mod A（含辅助区段告警）"
+            else:
+                st, strat, res_disp = "auto_b", "copy_b", "原样透传 Mod B（含辅助区段告警）"
+            auto_rec = MsbtEntryRecord(
+                kind="auto",
+                label="",
+                status=st,
+                base_display=MSBT_ABSENT_DISPLAY,
+                a_display=f"新增透传（{len(doc.labels)} 条标签）" if in_a else MSBT_ABSENT_DISPLAY,
+                b_display=f"新增透传（{len(doc.labels)} 条标签）" if in_b else MSBT_ABSENT_DISPLAY,
+                auto_result_display=res_disp,
+                reason=warn_msg,
+                section=first_rec.section,
+                field="aux",
+                field_display=f"透传新增 MSBT ({first_rec.section})",
+            )
+            return MsbtAnalysisResult(
+                rel_path=rel_path,
+                lang=lang,
+                in_vanilla=False,
+                in_a=in_a,
+                in_b=in_b,
+                unchanged=False,
+                strategy=strat,
+                records=[auto_rec],
+                notes=["原版无此消息文件且仅辅助区段触发严格校验，已降级告警并原样透传"],
+                warnings=[warn_msg],
+                encoding=doc.header[0x0C],
+            )
         return MsbtAnalysisResult(
             rel_path=rel_path,
             lang=lang,
@@ -2572,6 +2658,39 @@ def build_merged_msbt(
 
     blockers = [r for r in core.records if r.kind == "blocker"]
     if blockers:
+        pt = _try_new_msbt_aux_passthrough(rel_path, van_bytes, a_bytes, b_bytes, blockers)
+        if pt is not None:
+            side_mode, src_bytes, doc, _first_rec, warn_msg = pt
+            return MsbtBuildResult(
+                rel_path=rel_path,
+                omitted=False,
+                zst_bytes=src_bytes,
+                used_source_fast_path=(CHOICE_A if side_mode in ("A", "SAME") else CHOICE_B),
+                expected_labels={},
+                expected_aux={},
+                expected_unlabeled={},
+                expected_added_unlabeled={},
+                expected_unknown={},
+                expected_unmapped_atr1=None,
+                expected_encoding=doc.header[0x0C],
+                expected_version=doc.header[0x0D],
+                expected_aux_schema=AuxSchema(
+                    section_order=tuple(t for t, _ in doc.sections),
+                    has_ato1=False,
+                    ato1_bytes=None,
+                    has_atr1=False,
+                    atr_attr_sz=0,
+                    atr_str_offs=(),
+                    atr_has_unmapped_tail=False,
+                    has_tsy1=False,
+                    has_aocm=False,
+                    unknown_section_tags=(),
+                ),
+                utf16=doc.utf16,
+                raw_passthrough=True,
+                expected_raw_sha256=hashlib.sha256(src_bytes).hexdigest(),
+                passthrough_warnings=(warn_msg,),
+            )
         raise MsbtBlockError(blockers[0].reason, section=blockers[0].section, label=blockers[0].label)
 
     expected_labels: dict[str, bytes] = {}
@@ -2807,6 +2926,21 @@ def verify_msbt_readback(
     van_path: Path | None = None,
 ) -> None:
     """Re-parse the staged MSBT file from disk and verify header, schema, EVERY label, aux, and unlabeled entries."""
+    if expected.raw_passthrough:
+        if staged_path is None or staged_path.is_symlink() or not staged_path.is_file():
+            raise MsbtReadbackError(f"MSBT 透传回读核对失败：暂存文件缺失或非法 ({rel_path})")
+        disk_bytes = staged_path.read_bytes()
+        if disk_bytes != expected.zst_bytes:
+            raise MsbtReadbackError(f"MSBT 透传回读核对失败：{rel_path} 字节内容与原始源文件不一致")
+        if hashlib.sha256(disk_bytes).hexdigest() != expected.expected_raw_sha256:
+            raise MsbtReadbackError(f"MSBT 透传回读核对失败：{rel_path} SHA256 与原始源文件不一致")
+        try:
+            _decompress_zstd_strict(disk_bytes, rel_path=rel_path, side_label="透传回读")
+            msbt.load_doc_bytes(disk_bytes, compressed=True)
+        except Exception as exc:
+            raise MsbtReadbackError(f"MSBT 透传回读核对失败：{rel_path} 解压或加载失败：{exc}") from exc
+        return
+
     if expected.omitted:
         if staged_path is not None and staged_path.exists():
             raise MsbtReadbackError(f"MSBT 回读核对失败：{rel_path} 应省略未输出，但暂存目录中存在该文件")

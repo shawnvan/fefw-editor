@@ -1475,6 +1475,136 @@ class MsbtMergeGuiSmokeTests(unittest.TestCase):
                 except tk.TclError:
                     pass
 
+    def test_single_side_new_msbt_aux_passthrough_and_veyle_compat(self) -> None:
+        """Single-side new MSBT with ATR1 strict error degrades to warning passthrough; conflicting pair still blocks."""
+        veyle_dir = ROOT / "FEFW-Veyle"
+        sample_p = veyle_dir / "romfs" / "Msg" / "CNzh" / "SE_Dit_Vey_CBA.msbt.zst"
+        if not sample_p.is_file():
+            self.skipTest("FEFW-Veyle fixture not present")
+        raw_bytes = sample_p.read_bytes()
+        rel = "Msg/CNzh/SE_Dit_Vey_CBA.msbt.zst"
+
+        # 1. Single-side new -> degraded warning, copy_a, verbatim passthrough
+        ana_a = mmm.analyze_msbt_merge(rel, None, raw_bytes, None)
+        self.assertFalse(ana_a.unchanged)
+        self.assertEqual(ana_a.strategy, "copy_a")
+        self.assertEqual(len(ana_a.warnings), 1)
+        self.assertIn("ATR1", ana_a.warnings[0])
+
+        br = mmm.build_merged_msbt(rel, None, raw_bytes, None, {})
+        self.assertTrue(br.raw_passthrough)
+        self.assertEqual(br.zst_bytes, raw_bytes)
+        self.assertEqual(len(br.passthrough_warnings), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            ok_p = t / "ok.msbt.zst"
+            ok_p.write_bytes(raw_bytes)
+            mmm.verify_msbt_readback(rel, ok_p, br)
+
+            bad_p = t / "bad.msbt.zst"
+            bad_p.write_bytes(raw_bytes[:-1] + bytes([raw_bytes[-1] ^ 0xFF]))
+            with self.assertRaises(mmm.MsbtReadbackError):
+                mmm.verify_msbt_readback(rel, bad_p, br)
+
+        # 2. Byte-identical new on both sides -> copy_same with warning
+        ana_same = mmm.analyze_msbt_merge(rel, None, raw_bytes, raw_bytes)
+        self.assertEqual(ana_same.strategy, "copy_same")
+        self.assertEqual(len(ana_same.warnings), 1)
+
+        # 3. Two differing new files -> MUST still block
+        other_p = veyle_dir / "romfs" / "Msg" / "CNzh" / "SE_Kai_Vey_CBA.msbt.zst"
+        if other_p.is_file():
+            ana_diff = mmm.analyze_msbt_merge(rel, None, raw_bytes, other_p.read_bytes())
+            self.assertEqual(ana_diff.strategy, "blocked")
+
+        # 4. Full FEFW-Veyle vs empty Mod B: analyze + preflight + export succeed with 0 blockers & 0 errors
+        import mod_merge_preflight as mmpf
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            empty_b = t / "empty_b" / "romfs"
+            empty_b.mkdir(parents=True)
+            plan = mm.analyze_merge(ROOT, veyle_dir, empty_b)
+            self.assertEqual(plan.blocker_count, 0)
+            self.assertEqual(plan.conflict_count, 0)
+
+            rep = mmpf.preflight_merge(plan, {})
+            self.assertEqual(rep.status, mmpf.STATUS_PASSED_WITH_WARNINGS)
+            fatal = [i for i in rep.issues if i.severity in (mmpf.SEV_BLOCKER, mmpf.SEV_ERROR)]
+            self.assertEqual(fatal, [])
+            msbt_warns = [i for i in rep.issues if i.category == mmpf.CAT_MSBT_WARNING]
+            self.assertEqual(len(msbt_warns), 60)
+
+            out_dir = t / "veyle_out"
+            out_dir.mkdir()
+            res = mm.export_merge(plan, {}, out_dir)
+            self.assertTrue((out_dir / "romfs" / rel).is_file())
+            self.assertEqual((out_dir / "romfs" / rel).read_bytes(), raw_bytes)
+            self.assertEqual(len(res["warning_details"]), 60)
+
+    def test_r1_p1_03_corrupt_txt2_with_dup_atr1_still_blocks(self) -> None:
+        """Round 1 P1-03: Phase 1 structural/TXT2 corruption MUST stay blocked even with duplicate ATR1."""
+        rel = "Msg/CNzh/P103.msbt.zst"
+        bad_txt_blob = b"Bad\xffUtf8\x00"
+
+        # 1. Corrupt TXT2 alone -> blocked
+        bad_only = _build_synthetic_msbt([("L_BAD", bad_txt_blob)])
+        ana1 = mmm.analyze_msbt_merge(rel, None, bad_only, None)
+        self.assertEqual(ana1.strategy, "blocked")
+        with self.assertRaises(mmm.MsbtBlockError):
+            mmm.build_merged_msbt(rel, None, bad_only, None, {})
+
+        # 2. Same corrupt TXT2 + duplicate ATR1 section -> MUST STILL be blocked (never raw_passthrough!)
+        import zstandard
+
+        base_msbt = zstandard.ZstdDecompressor().decompress(
+            _build_synthetic_msbt([("L_BAD", bad_txt_blob)], include_aux=True)
+        )
+        # Extract first ATR1 block from MSBT raw binary and append a duplicate ATR1 section
+        pos = 32
+        sec_cnt = struct.unpack_from("<H", base_msbt, 14)[0]
+        atr_block = b""
+        for _ in range(sec_cnt):
+            tag = base_msbt[pos : pos + 4]
+            ssz = struct.unpack_from("<I", base_msbt, pos + 4)[0]
+            blk_len = 16 + ((ssz + 15) & ~15)
+            if tag == b"ATR1":
+                atr_block = base_msbt[pos : pos + blk_len]
+                break
+            pos += blk_len
+        self.assertTrue(atr_block)
+        dup_raw = bytearray(base_msbt + atr_block)
+        struct.pack_into("<H", dup_raw, 14, sec_cnt + 1)
+        struct.pack_into("<I", dup_raw, 18, len(dup_raw))
+        dup_zst = zstandard.ZstdCompressor(level=3).compress(bytes(dup_raw))
+
+        ana2 = mmm.analyze_msbt_merge(rel, None, dup_zst, None)
+        self.assertEqual(ana2.strategy, "blocked")
+        with self.assertRaises(mmm.MsbtBlockError):
+            mmm.build_merged_msbt(rel, None, dup_zst, None, {})
+
+        # 3. Valid TXT2 + ATR1 section length out-of-bounds -> Phase 1 framing error MUST stay blocked
+        good_msbt = bytearray(
+            zstandard.ZstdDecompressor().decompress(
+                _build_synthetic_msbt([("L_OK", b"Ok\x00")], include_aux=True)
+            )
+        )
+        pos = 32
+        sc = struct.unpack_from("<H", good_msbt, 14)[0]
+        for _ in range(sc):
+            tag = good_msbt[pos : pos + 4]
+            ssz = struct.unpack_from("<I", good_msbt, pos + 4)[0]
+            if tag == b"ATR1":
+                struct.pack_into("<I", good_msbt, pos + 4, len(good_msbt) + 64)
+                break
+            pos += 16 + ((ssz + 15) & ~15)
+        oob_zst = zstandard.ZstdCompressor(level=3).compress(bytes(good_msbt))
+        ana3 = mmm.analyze_msbt_merge(rel, None, oob_zst, None)
+        self.assertEqual(ana3.strategy, "blocked")
+        with self.assertRaises(mmm.MsbtBlockError):
+            mmm.build_merged_msbt(rel, None, oob_zst, None, {})
+
 
 if __name__ == "__main__":
     unittest.main()

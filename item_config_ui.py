@@ -70,7 +70,15 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
         self._syncing_flags = False
         self._suppress_icon_trace = False
+        self._suppress_select_guard = False
+        self._suppress_search_trace = False
         self._rendered_rev: int = -1
+        self._item_form_snapshot: tuple[Any, ...] | None = None
+        self._art_form_snapshot: tuple[Any, ...] | None = None
+        self._legion_form_snapshot: tuple[Any, ...] | None = None
+        self._shop_form_snapshot: tuple[Any, ...] | None = None
+        self._lottery_form_snapshot: tuple[Any, ...] | None = None
+        self._val_form_snapshot: tuple[Any, ...] | None = None
         self._thumb_hydrator = self._register_hydrator(
             TreeThumbHydrator(
                 self,
@@ -124,6 +132,12 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._cur_lot_idx = None
         self._cur_val_idx = None
         self._rendered_rev = -1
+        self._item_form_snapshot = None
+        self._art_form_snapshot = None
+        self._legion_form_snapshot = None
+        self._shop_form_snapshot = None
+        self._lottery_form_snapshot = None
+        self._val_form_snapshot = None
         self.asset_resolver.set_roots(
             vanilla_root=session.van_gd.parent,
             mod_root=session.mod_data_root,
@@ -151,6 +165,15 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not force and self._rendered_rev == cur_rev:
             self._update_dirty_lbl()
             return
+        if not force and self.has_unapplied_draft():
+            self._rendered_rev = cur_rev
+            keep = f"I:{self._cur_item_idx}" if self._cur_item_idx is not None else None
+            self._refresh_item_list(keep_iid=keep)
+            self._refresh_shop_groups()
+            self._refresh_lottery_groups()
+            self._refresh_value_and_category()
+            self._update_dirty_lbl()
+            return
         self._rendered_rev = cur_rev
         keep = f"I:{self._cur_item_idx}" if self._cur_item_idx is not None else None
         self._refresh_item_list(keep_iid=keep)
@@ -162,8 +185,150 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_value_and_category()
         self._update_dirty_lbl()
 
+    def _snapshot_item_form(self) -> tuple[Any, ...]:
+        return (
+            tuple(sorted((k, v.get()) for k, v in self.i_vars.items())),
+            self._name_zh_var.get(),
+            self._help_zh_text.get("1.0", "end-1c"),
+        )
+
+    def _snapshot_art_form(self) -> tuple[Any, ...]:
+        return tuple(sorted((k, v.get()) for k, v in self._art_vars.items()))
+
+    def _snapshot_legion_form(self) -> tuple[Any, ...]:
+        return tuple(sorted((k, v.get()) for k, v in self._legion_vars.items()))
+
+    def _snapshot_shop_form(self) -> tuple[Any, ...]:
+        return tuple(sorted((k, v.get()) for k, v in self.s_vars.items()))
+
+    def _snapshot_lottery_form(self) -> tuple[Any, ...]:
+        return tuple(sorted((k, v.get()) for k, v in self.l_vars.items()))
+
+    def _snapshot_val_form(self) -> tuple[str, str]:
+        return (self.v_req.get(), self.v_scrap.get())
+
+    def _patch_item_snapshot_field(self, key: str, new_val: str) -> None:
+        if self._item_form_snapshot is None:
+            return
+        fields_t, name_zh, help_zh = self._item_form_snapshot
+        fields_d = dict(fields_t)
+        fields_d[key] = new_val
+        self._item_form_snapshot = (tuple(sorted(fields_d.items())), name_zh, help_zh)
+
+    def _patch_art_snapshot_field(self, key: str, new_val: str) -> None:
+        if self._art_form_snapshot is None:
+            return
+        art_d = dict(self._art_form_snapshot)
+        art_d[key] = new_val
+        self._art_form_snapshot = tuple(sorted(art_d.items()))
+
+    def _has_item_main_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_item_idx is not None
+            and self._item_form_snapshot is not None
+            and self._snapshot_item_form() != self._item_form_snapshot
+        )
+
+    def _has_art_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_art_sid
+            and self._art_form_snapshot is not None
+            and self._snapshot_art_form() != self._art_form_snapshot
+        )
+
+    def _has_legion_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_legion_lid
+            and self._legion_form_snapshot is not None
+            and self._snapshot_legion_form() != self._legion_form_snapshot
+        )
+
+    def _has_shop_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_shop_group
+            and self._cur_shop_idx is not None
+            and self._shop_form_snapshot is not None
+            and self._snapshot_shop_form() != self._shop_form_snapshot
+        )
+
+    def _has_lottery_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_lot_group
+            and self._cur_lot_idx is not None
+            and self._lottery_form_snapshot is not None
+            and self._snapshot_lottery_form() != self._lottery_form_snapshot
+        )
+
+    def _has_val_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_val_idx is not None
+            and self._val_form_snapshot is not None
+            and self._snapshot_val_form() != self._val_form_snapshot
+        )
+
+    def has_unapplied_draft(self) -> bool:
+        if not self.session:
+            return False
+        return (
+            self._has_item_main_draft()
+            or self._has_art_draft()
+            or self._has_legion_draft()
+            or self._has_shop_draft()
+            or self._has_lottery_draft()
+            or self._has_val_draft()
+        )
+
+    def _guard_item_switch_draft(self, action_label: str) -> bool:
+        parts: list[str] = []
+        has_main = self._has_item_main_draft()
+        has_art = self._has_art_draft()
+        has_leg = self._has_legion_draft()
+        if has_main:
+            parts.append("道具主表单")
+        if has_art:
+            parts.append(f"关联战技 ({self._cur_art_sid})")
+        if has_leg:
+            parts.append(f"关联军团 ({self._cur_legion_lid})")
+        if not parts:
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的表单修改",
+            f"当前{'、'.join(parts)}有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前条目",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True:
+            if has_art and not self._apply_art_edit():
+                return False
+            if has_leg and not self._apply_legion_edit():
+                return False
+            if has_main and not self._apply_item_edit():
+                return False
+        return True
+
     def has_unsaved_changes(self) -> bool:
-        return bool(self.session and self.session.has_unsaved_changes())
+        return bool((self.session and self.session.has_unsaved_changes()) or self.has_unapplied_draft())
+
+    def _reset_item_filters(self, *, keep_iid: str | None = None) -> None:
+        self._suppress_search_trace = True
+        try:
+            self._item_cat.set("全部")
+            self._hide_derived.set(False)
+            self._item_q.set("")
+        finally:
+            self._suppress_search_trace = False
+        self._refresh_item_list(keep_iid=keep_iid)
 
     def select_item_by_id(self, iid: str) -> bool:
         """Locate and select an item row by IID (switching to items subview and clearing filters if hidden)."""
@@ -173,20 +338,39 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         idx = next((i for i, r in enumerate(tbl.rows) if r.key == iid), None)
         if idx is None:
             return False
+        if self._cur_item_idx == idx:
+            if self._subview.get() != "items":
+                self._subview.set("items")
+                self._on_subview_change()
+            tree_iid = f"I:{idx}"
+            if not self.item_tree.exists(tree_iid):
+                self._reset_item_filters(keep_iid=tree_iid)
+            if self.item_tree.exists(tree_iid):
+                self._suppress_select_guard = True
+                try:
+                    self.item_tree.selection_set(tree_iid)
+                    self.item_tree.focus(tree_iid)
+                    self.item_tree.see(tree_iid)
+                finally:
+                    self._suppress_select_guard = False
+            return True
+        if not self._guard_item_switch_draft(f"切换至道具 {iid}"):
+            return False
         if self._subview.get() != "items":
             self._subview.set("items")
             self._on_subview_change()
         tree_iid = f"I:{idx}"
         if not self.item_tree.exists(tree_iid):
-            self._search_var.set("")
-            self._kind_filter.set("全部")
-            self._status_filter.set("全部")
-            self._refresh_item_list(keep_iid=tree_iid)
+            self._reset_item_filters(keep_iid=tree_iid)
         if not self.item_tree.exists(tree_iid):
             return False
-        self.item_tree.selection_set(tree_iid)
-        self.item_tree.focus(tree_iid)
-        self.item_tree.see(tree_iid)
+        self._suppress_select_guard = True
+        try:
+            self.item_tree.selection_set(tree_iid)
+            self.item_tree.focus(tree_iid)
+            self.item_tree.see(tree_iid)
+        finally:
+            self._suppress_select_guard = False
         self._cur_item_idx = idx
         self._populate_item_form(idx)
         return True
@@ -250,7 +434,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         f1.pack(fill="x")
         ttk.Label(f1, text="搜索:", style="Muted.TLabel").pack(side="left")
         self._item_q = tk.StringVar()
-        self._item_q.trace_add("write", lambda *_a: self._refresh_item_list())
+        self._item_q.trace_add("write", lambda *_a: None if self._suppress_search_trace else self._refresh_item_list())
         ttk.Entry(f1, textvariable=self._item_q).pack(side="left", fill="x", expand=True, padx=(6, 8))
 
         self._item_cat = tk.StringVar(value="全部")
@@ -1111,22 +1295,52 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
         self._item_count_lbl.configure(text=f"显示 {shown} / {len(tbl.rows)} 条")
         if keep_iid and self.item_tree.exists(keep_iid):
-            self.item_tree.selection_set(keep_iid)
-            self.item_tree.see(keep_iid)
+            self._suppress_select_guard = True
+            try:
+                self.item_tree.selection_set(keep_iid)
+                self.item_tree.see(keep_iid)
+            finally:
+                self._suppress_select_guard = False
         if pending_thumbs:
             self._thumb_hydrator.enqueue(pending_thumbs)
 
     def _on_item_select(self, _e=None) -> None:
+        if self._suppress_select_guard:
+            return
         sel = self.item_tree.selection()
         if not sel or not self.session:
             return
-        idx = int(sel[0][2:])
+        sel_iid = sel[0]
+        idx = int(sel_iid[2:])
         if idx == self._cur_item_idx:
             return
+        rows = self.session.items_table().rows
+        target_key = rows[idx].key if 0 <= idx < len(rows) else f"#{idx}"
+        if not self._guard_item_switch_draft(f"切换至道具 {target_key}"):
+            self._suppress_select_guard = True
+            try:
+                prev_iid = f"I:{self._cur_item_idx}" if self._cur_item_idx is not None else ""
+                if prev_iid and self.item_tree.exists(prev_iid):
+                    self.item_tree.selection_set(prev_iid)
+                    self.item_tree.focus(prev_iid)
+                    self.item_tree.see(prev_iid)
+                else:
+                    self.item_tree.selection_remove(*self.item_tree.selection())
+            finally:
+                self._suppress_select_guard = False
+            return
         self._cur_item_idx = idx
+        if self.item_tree.exists(sel_iid):
+            self._suppress_select_guard = True
+            try:
+                self.item_tree.selection_set(sel_iid)
+                self.item_tree.focus(sel_iid)
+                self.item_tree.see(sel_iid)
+            finally:
+                self._suppress_select_guard = False
         self._populate_item_form(idx)
 
-    def _populate_item_form(self, idx: int) -> None:
+    def _populate_item_form(self, idx: int, *, preserve_linked_drafts: bool = False) -> None:
         if not self.session:
             return
         tbl = self.session.items_table()
@@ -1173,7 +1387,11 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self._combat_hint_lbl.configure(text="")
 
         self._refresh_item_skill_and_ref_labels()
-        self._populate_linked_entity_tab(row)
+        self._populate_linked_entity_tab(
+            row,
+            preserve_art_draft=preserve_linked_drafts,
+            preserve_legion_draft=preserve_linked_drafts,
+        )
 
         # Cross-references
         refs = self.session.find_item_references(row.key)
@@ -1202,6 +1420,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             flabel = self.session.field_label(uname)
             self._raw_cache.append((flabel, fdef.ftype, str(vv), str(cv), changed))
         self._filter_raw_fields()
+        self._item_form_snapshot = self._snapshot_item_form()
 
     def _filter_raw_fields(self) -> None:
         filter_raw_fields_tree(self.raw_field_tree, self._raw_q, self._raw_cache)
@@ -1228,9 +1447,21 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             iid = self._var(field).get().strip()
             lbl.configure(text=self.session.item_name(iid) if iid else "")
 
-    def _populate_linked_entity_tab(self, row: gb.Row) -> None:
+    def _populate_linked_entity_tab(
+        self,
+        row: gb.Row,
+        *,
+        preserve_art_draft: bool = False,
+        preserve_legion_draft: bool = False,
+    ) -> None:
         if not self.session:
             return
+        keep_art_sid = self._cur_art_sid if (preserve_art_draft and self._has_art_draft()) else None
+        keep_art_vals = {k: v.get() for k, v in self._art_vars.items()} if keep_art_sid else None
+        keep_art_snap = self._art_form_snapshot if keep_art_sid else None
+        keep_leg_lid = self._cur_legion_lid if (preserve_legion_draft and self._has_legion_draft()) else None
+        keep_leg_vals = {k: v.get() for k, v in self._legion_vars.items()} if keep_leg_lid else None
+        keep_leg_snap = self._legion_form_snapshot if keep_leg_lid else None
         info = self.session.linked_entity_info(row)
         crest_info = self.session.crest_weapon_analysis(row)
         self._legion_edit_box.pack_forget()
@@ -1351,6 +1582,20 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             "1.0",
             "\n".join(lines) if lines else "当前道具为标准条目，无跨表关联的军团/特技/抽奖/角色实体。",
         )
+        if keep_art_sid and self._cur_art_sid == keep_art_sid and keep_art_vals is not None:
+            for k, val in keep_art_vals.items():
+                if k in self._art_vars:
+                    self._art_vars[k].set(val)
+            self._art_form_snapshot = keep_art_snap
+        else:
+            self._art_form_snapshot = self._snapshot_art_form() if self._cur_art_sid else None
+        if keep_leg_lid and self._cur_legion_lid == keep_leg_lid and keep_leg_vals is not None:
+            for k, val in keep_leg_vals.items():
+                if k in self._legion_vars:
+                    self._legion_vars[k].set(val)
+            self._legion_form_snapshot = keep_leg_snap
+        else:
+            self._legion_form_snapshot = self._snapshot_legion_form() if self._cur_legion_lid else None
 
     def _pick_legion_gambit(self) -> None:
         if not self.session:
@@ -1366,24 +1611,28 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if dlg.result is not None:
             self._legion_vars["計略"].set(dlg.result)
 
-    def _apply_legion_edit(self) -> None:
+    def _apply_legion_edit(self) -> bool:
         if not self.session or not self._cur_legion_lid:
-            return
+            return False
         try:
             updates = {k: var.get() for k, var in self._legion_vars.items()}
             self.session.update_legion_row(self._cur_legion_lid, updates)
         except Exception as exc:
             messagebox.showerror("保存军团修改失败", str(exc))
-            return
+            return False
         if self._cur_item_idx is not None:
-            self._populate_linked_entity_tab(self.session.items_table().rows[self._cur_item_idx])
+            self._populate_linked_entity_tab(
+                self.session.items_table().rows[self._cur_item_idx],
+                preserve_art_draft=True,
+            )
         self._update_dirty_lbl()
         self._set_status(f"已更新关联军团 {self._cur_legion_lid} (Legion.bin)")
+        return True
 
-    def _apply_art_edit(self) -> None:
+    def _apply_art_edit(self) -> bool:
         if not self.session or not self._cur_art_sid:
             messagebox.showinfo("提示", "当前道具没有可编辑的专属战技 (使用スキル)。")
-            return
+            return False
         try:
             a1 = _parse_code_combo(self._art_vars["引数１"].get())
             updates = {
@@ -1401,11 +1650,14 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self.session.update_skill_row(self._cur_art_sid, updates)
         except Exception as exc:
             messagebox.showerror("保存战技修改失败", str(exc))
-            return
+            return False
         if self._cur_item_idx is not None:
-            self._populate_item_form(self._cur_item_idx)
+            row = self.session.items_table().rows[self._cur_item_idx]
+            self._refresh_item_skill_and_ref_labels()
+            self._populate_linked_entity_tab(row, preserve_legion_draft=True)
         self._update_dirty_lbl()
         self._set_status(f"已更新专属战技 {self._cur_art_sid} (Skill.bin)")
+        return True
 
     def _open_art_in_skill_editor(self) -> None:
         if self._on_open_skill and self._cur_art_sid:
@@ -1420,8 +1672,14 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_art_sid:
             return
         self.session.update_skill_row(self._cur_art_sid, {"引数１": 0, "比較": 0})
+        if "引数１" in self._art_vars:
+            new_a1 = "0 - 无纹章限制"
+            self._art_vars["引数１"].set(new_a1)
+            self._patch_art_snapshot_field("引数１", new_a1)
         if self._cur_item_idx is not None:
-            self._populate_item_form(self._cur_item_idx)
+            row = self.session.items_table().rows[self._cur_item_idx]
+            self._refresh_item_skill_and_ref_labels()
+            self._populate_linked_entity_tab(row, preserve_art_draft=True, preserve_legion_draft=True)
         self._update_dirty_lbl()
         self._set_status(f"已解除 {self._cur_art_sid} 的纹章限制")
 
@@ -1434,17 +1692,39 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         currently_locked = int(cr.values.get("引数１", 0) or 0) != 0
         self.session.set_creator_range_unlocked(currently_locked)
         if self._cur_item_idx is not None:
-            self._populate_item_form(self._cur_item_idx)
+            row = self.session.items_table().rows[self._cur_item_idx]
+            self._refresh_item_skill_and_ref_labels()
+            self._populate_linked_entity_tab(row, preserve_art_draft=True, preserve_legion_draft=True)
         self._update_dirty_lbl()
         self._set_status("已" + ("解锁" if currently_locked else "恢复") + "天帝剑无纹章 1～2 格射程")
 
     def _toggle_recoil(self) -> None:
         if not self.session or self._cur_item_idx is None:
             return
+        recoil_sid = "SID_G0_TH_WeaponEffect_RelicRecoil"
         row = self.session.items_table().rows[self._cur_item_idx]
-        has_recoil = "SID_G0_TH_WeaponEffect_RelicRecoil" in (row.values.get("装備スキル", []) or [])
-        self.session.set_item_recoil_enabled(self._cur_item_idx, not has_recoil)
-        self._populate_item_form(self._cur_item_idx)
+        pre_eq = [str(x) for x in (row.values.get("装備スキル", []) or [])]
+        has_recoil = recoil_sid in pre_eq
+        enable_recoil = not has_recoil
+        self.session.set_item_recoil_enabled(self._cur_item_idx, enable_recoil)
+        row = self.session.items_table().rows[self._cur_item_idx]
+
+        def _toggle_skill_token(tokens: list[str], sid: str, enable: bool) -> list[str]:
+            if enable:
+                return tokens if sid in tokens else [*tokens, sid]
+            return [s for s in tokens if s != sid]
+
+        form_eq = [s.strip() for s in self._var("装備スキル").get().replace("，", ",").split(",") if s.strip()]
+        new_form_eq = ", ".join(_toggle_skill_token(form_eq, recoil_sid, enable_recoil))
+        self._var("装備スキル").set(new_form_eq)
+        if self._item_form_snapshot is not None:
+            snap_raw = dict(self._item_form_snapshot[0]).get("装備スキル", "")
+            snap_eq = [s.strip() for s in snap_raw.replace("，", ",").split(",") if s.strip()]
+            new_snap_eq = ", ".join(_toggle_skill_token(snap_eq, recoil_sid, enable_recoil))
+            self._patch_item_snapshot_field("装備スキル", new_snap_eq)
+
+        self._refresh_item_skill_and_ref_labels()
+        self._populate_linked_entity_tab(row, preserve_art_draft=True, preserve_legion_draft=True)
         self._refresh_item_list(keep_iid=f"I:{self._cur_item_idx}")
         self._update_dirty_lbl()
         self._set_status("已" + ("移除" if has_recoil else "恢复") + "无纹章遗产反噬 (-10HP)")
@@ -1531,26 +1811,79 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                 updates[uname] = raw
         return updates
 
-    def _apply_item_edit(self) -> None:
+    def _apply_item_edit(self) -> bool:
         if not self.session or self._cur_item_idx is None:
-            return
+            return False
         idx = self._cur_item_idx
+        tbl = self.session.items_table()
+        cur_row = tbl.rows[idx]
+        fmap = {f.unique_name: f for f in tbl.fields}
         try:
             updates = self._collect_item_form_updates()
+            preview_values = dict(cur_row.values)
+            for fname, raw_val in updates.items():
+                fdef = fmap.get(fname)
+                if fdef is not None:
+                    preview_values[fname] = ic.coerce_field_value(fdef.ftype, raw_val)
             n_lbl = updates.get("名前", "")
             h_lbl = updates.get("ヘルプ", "")
             name_zh = self._name_zh_var.get().strip() if n_lbl else None
             help_zh = self._help_zh_text.get("1.0", "end-1c").strip() if h_lbl else None
+        except Exception as exc:
+            messagebox.showerror("保存道具字段失败", str(exc))
+            return False
+
+        preview_row = gb.Row(
+            key=cur_row.key,
+            idx=cur_row.idx,
+            kind_flag=cur_row.kind_flag,
+            sub_flag=cur_row.sub_flag,
+            excel_row=cur_row.excel_row,
+            extra_q3=cur_row.extra_q3,
+            values=preview_values,
+            in_sheet_tbl=cur_row.in_sheet_tbl,
+        )
+        new_crest = self.session.crest_weapon_analysis(preview_row)
+        new_art_sid = (new_crest.get("art_sid") or None) if new_crest.get("has_resonance") else None
+        new_leg = self.session.linked_entity_info(preview_row).get("legion")
+        new_leg_lid = new_leg["lid"] if new_leg is not None else None
+        art_will_change = bool(self._has_art_draft() and new_art_sid != self._cur_art_sid)
+        leg_will_change = bool(self._has_legion_draft() and new_leg_lid != self._cur_legion_lid)
+        if art_will_change or leg_will_change:
+            parts: list[str] = []
+            if art_will_change:
+                parts.append(f"关联战技 ({self._cur_art_sid})")
+            if leg_will_change:
+                parts.append(f"关联军团 ({self._cur_legion_lid})")
+            ans = messagebox.askyesnocancel(
+                "存在未应用的关联表单修改",
+                f"应用道具主表修改后关联对象将会变化，但当前{'、'.join(parts)}有尚未应用的修改。\n"
+                "在继续应用道具主表修改前，是否先应用原关联对象的修改？\n\n"
+                "• 是：先应用原关联修改再继续\n"
+                "• 否：放弃原关联草稿并继续\n"
+                "• 取消：保留当前全部表单，不应用主表修改",
+                parent=self,
+            )
+            if ans is None:
+                return False
+            if ans is True:
+                if art_will_change and not self._apply_art_edit():
+                    return False
+                if leg_will_change and not self._apply_legion_edit():
+                    return False
+
+        try:
             self.session.update_item_row(idx, updates, name_zh=name_zh, help_zh=help_zh)
         except Exception as exc:
             messagebox.showerror("保存道具字段失败", str(exc))
-            return
+            return False
 
         self._refresh_item_list(keep_iid=f"I:{idx}")
-        self._populate_item_form(idx)
+        self._populate_item_form(idx, preserve_linked_drafts=True)
         self._update_dirty_lbl()
         row = self.session.items_table().rows[idx]
         self._set_status(f"已更新道具 {row.key}")
+        return True
 
     def _clone_item(self) -> None:
         if not self.session or self._cur_item_idx is None:
@@ -1606,6 +1939,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("无法删除", str(exc))
             return
         self._cur_item_idx = None
+        self._item_form_snapshot = None
+        self._art_form_snapshot = None
+        self._legion_form_snapshot = None
         self._refresh_item_list()
         self._update_dirty_lbl()
         self._set_status(f"已删除 {row.key}")
@@ -1637,6 +1973,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return
         self._cur_shop_group = sel[0]
         self._cur_shop_idx = None
+        self._shop_form_snapshot = None
         self._refresh_shop_items()
 
     def _refresh_shop_items(self) -> None:
@@ -1670,6 +2007,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             v = r.values.get(k, "")
             var.set(", ".join(str(x) for x in v) if isinstance(v, list) else str(v))
         self.s_item_lbl.configure(text=self.session.item_name(iid))
+        self._shop_form_snapshot = self._snapshot_shop_form()
 
     def _pick_shop_item(self) -> None:
         if not self.session:
@@ -1696,6 +2034,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("商店编辑失败", str(exc))
             return
         keep = f"S:{self._cur_shop_idx}"
+        self._shop_form_snapshot = self._snapshot_shop_form()
         self._refresh_shop_items()
         if self.shop_item_tree.exists(keep):
             self.shop_item_tree.selection_set(keep)
@@ -1721,6 +2060,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return
         self.session.remove_shop_row(self._cur_shop_group, self._cur_shop_idx)
         self._cur_shop_idx = None
+        self._shop_form_snapshot = None
         self._refresh_shop_items()
         self._refresh_shop_groups()
         self._update_dirty_lbl()
@@ -1752,6 +2092,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return
         self._cur_lot_group = sel[0]
         self._cur_lot_idx = None
+        self._lottery_form_snapshot = None
         self._refresh_lottery_items()
 
     def _refresh_lottery_items(self) -> None:
@@ -1786,6 +2127,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self.l_vars["比重"].set(str(r.values.get("比重", 0)))
         self.l_vars["条件"].set(", ".join(r.values.get("条件", [])))
         self.l_item_lbl.configure(text=self.session.item_name(iid))
+        self._lottery_form_snapshot = self._snapshot_lottery_form()
 
     def _pick_lottery_item(self) -> None:
         if not self.session:
@@ -1812,6 +2154,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("抽奖池编辑失败", str(exc))
             return
         keep = f"L:{self._cur_lot_idx}"
+        self._lottery_form_snapshot = self._snapshot_lottery_form()
         self._refresh_lottery_items()
         if self.lot_item_tree.exists(keep):
             self.lot_item_tree.selection_set(keep)
@@ -1837,6 +2180,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return
         self.session.remove_lottery_row(self._cur_lot_group, self._cur_lot_idx)
         self._cur_lot_idx = None
+        self._lottery_form_snapshot = None
         self._refresh_lottery_items()
         self._refresh_lottery_groups()
         self._update_dirty_lbl()
@@ -1872,6 +2216,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         r = self.session.value_table().rows[idx]
         self.v_req.set(str(r.values.get("必要因果値", 0)))
         self.v_scrap.set(str(r.values.get("廃棄因果値", 0)))
+        self._val_form_snapshot = self._snapshot_val_form()
 
     def _apply_val_edit(self) -> None:
         if not self.session or self._cur_val_idx is None:
@@ -1882,6 +2227,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("修改失败", str(exc))
             return
         keep = f"V:{self._cur_val_idx}"
+        self._val_form_snapshot = self._snapshot_val_form()
         self._refresh_value_and_category()
         if self.val_tree.exists(keep):
             self.val_tree.selection_set(keep)

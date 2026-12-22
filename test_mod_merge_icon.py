@@ -1463,6 +1463,121 @@ class TestIconMergeCodexReviewR2(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertTrue(any("JID_VarTest" in w and "男→小" in w for w in warns + wdets))
 
+    def test_icon_system_q_suffix_skill_fallback_and_nonexistent_still_blocks(self) -> None:
+        """Icon_System.arc.zst + ^q fallback resolves skill icons while genuinely missing tokens still block."""
+        sys_arc_p = HERE / "Layout" / "Textures" / "Icon_System.arc.zst"
+        if not sys_arc_p.is_file():
+            self.skipTest("Icon_System.arc.zst not present")
+
+        # 1. Direct GameAssetResolver lookup & decode from Icon_System.arc.zst with ^q suffix
+        resolver = ga.GameAssetResolver(vanilla_root=HERE)
+        tex, mode, miss = resolver.resolve_skill_icon_detail(
+            "SID_[e]DraconicHex", disp_icon="OnMap_IconBadStatus_Debuff"
+        )
+        self.assertEqual(tex, "OnMap_IconBadStatus_Debuff^q")
+        self.assertEqual(mode, "explicit")
+        self.assertEqual(miss, "")
+        img_res = resolver.load_skill_icon(
+            "SID_[e]DraconicHex", disp_icon="OnMap_IconBadStatus_Debuff"
+        )
+        self.assertIsNotNone(img_res)
+        self.assertEqual(img_res.match_mode, "explicit")
+
+        # 2. Isolated validator: passes with Icon_System fallback, blocks without fallback or for nonexistent icon
+        sys_names = frozenset(
+            mmi.build_tex_names_from_archive(sys_arc_p.read_bytes(), mmi.ICON_SYSTEM_ARC_REL, "sys")
+        )
+        sk_bf = gb.read_bin(VAN_GD / "Skill.bin")
+        van_sk = copy.deepcopy(sk_bf)
+        fin_sk = copy.deepcopy(sk_bf)
+        st_fin = fin_sk.table("スキル")
+        new_ok = copy.deepcopy(st_fin.rows[0])
+        new_ok.key = "SID_Test_SysFallback_OK"
+        new_ok.values["表示アイコン"] = "OnMap_IconBadStatus_Debuff"
+        st_fin.rows.append(new_ok)
+
+        errs_no_fb, _w0, _d0 = mmi.validate_icon_bin_references(
+            "skill",
+            mmi.ICON_SKILL_ARC_REL,
+            frozenset(),
+            frozenset(),
+            [("GameData/Skill.bin", "スキル", False, van_sk, fin_sk)],
+        )
+        self.assertEqual(len(errs_no_fb), 1)
+        self.assertIn("OnMap_IconBadStatus_Debuff", errs_no_fb[0])
+
+        errs_with_fb, _w1, _d1 = mmi.validate_icon_bin_references(
+            "skill",
+            mmi.ICON_SKILL_ARC_REL,
+            frozenset(),
+            frozenset(),
+            [("GameData/Skill.bin", "スキル", False, van_sk, fin_sk)],
+            van_fallback_arc_textures={mmi.ICON_SYSTEM_ARC_REL: sys_names},
+            final_fallback_arc_textures={mmi.ICON_SYSTEM_ARC_REL: sys_names},
+        )
+        self.assertEqual(errs_with_fb, [])
+
+        # Genuinely nonexistent token MUST still block even with Icon_System fallback enabled
+        new_bad = copy.deepcopy(st_fin.rows[0])
+        new_bad.key = "SID_Test_SysFallback_MISSING"
+        new_bad.values["表示アイコン"] = "Totally_Nonexistent_Skill_Icon_XYZ"
+        st_fin.rows.append(new_bad)
+        errs_bad, _w2, _d2 = mmi.validate_icon_bin_references(
+            "skill",
+            mmi.ICON_SKILL_ARC_REL,
+            frozenset(),
+            frozenset(),
+            [("GameData/Skill.bin", "スキル", False, van_sk, fin_sk)],
+            van_fallback_arc_textures={mmi.ICON_SYSTEM_ARC_REL: sys_names},
+            final_fallback_arc_textures={mmi.ICON_SYSTEM_ARC_REL: sys_names},
+        )
+        self.assertEqual(len(errs_bad), 1)
+        self.assertIn("Totally_Nonexistent_Skill_Icon_XYZ", errs_bad[0])
+
+    def test_r1_p2_03_corrupt_final_icon_system_never_falls_back_to_vanilla(self) -> None:
+        """Round 1 P2-03: Corrupt overridden Icon_System.arc.zst must block fallback-dependent skill refs."""
+        import mod_merge_preflight as mmpf
+
+        sys_arc_p = HERE / "Layout" / "Textures" / "Icon_System.arc.zst"
+        if not sys_arc_p.is_file():
+            self.skipTest("Icon_System.arc.zst not present")
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            van = _make_mini_vanilla(t, include_bins=True)
+            _write_bytes(van, mmi.ICON_SYSTEM_ARC_REL, sys_arc_p.read_bytes())
+
+            # Mod A overrides Icon_System with corrupt bytes AND adds a skill depending on Icon_System ^q
+            sk_bf = gb.read_bin(VAN_GD / "Skill.bin")
+            st = sk_bf.table("スキル")
+            new_row = copy.deepcopy(st.rows[0])
+            new_row.key = "SID_R1_P203_SysFallback"
+            new_row.values["表示アイコン"] = "OnMap_IconBadStatus_Debuff"
+            st.rows.append(new_row)
+            _write_bytes(t / "a", "GameData/Skill.bin", gb.write_bin(sk_bf))
+            _write_bytes(t / "a", mmi.ICON_SYSTEM_ARC_REL, b"CORRUPT_SYS_ARCHIVE")
+            (t / "b").mkdir()
+
+            plan = mm.analyze_merge(van, t / "a", t / "b")
+            self.assertEqual(plan.files[mmi.ICON_SYSTEM_ARC_REL].category, "resource")
+            self.assertEqual(plan.blocker_count, 0)
+
+            van_names, fin_names, fin_err = mm._resolve_system_icon_tex_names_best_effort(
+                plan, {mmi.ICON_SYSTEM_ARC_REL: b"CORRUPT_SYS_ARCHIVE"}
+            )
+            self.assertIsNotNone(van_names)
+            self.assertIsNone(fin_names)
+            self.assertTrue(fin_err and "Icon_System.arc.zst" in fin_err)
+
+            rep = mmpf.preflight_merge(plan, {})
+            self.assertEqual(rep.status, mmpf.STATUS_VALIDATION_FAILED)
+            fatal_msgs = [i.reason for i in rep.issues if i.severity in (mmpf.SEV_BLOCKER, mmpf.SEV_ERROR)]
+            self.assertTrue(any("Icon_System.arc.zst" in m for m in fatal_msgs), fatal_msgs)
+            self.assertTrue(any("OnMap_IconBadStatus_Debuff" in m for m in fatal_msgs), fatal_msgs)
+
+            with self.assertRaises(mm.MergeValidationError):
+                mm.export_merge(plan, {}, t / "out_bad")
+
 
 if __name__ == "__main__":
     unittest.main()

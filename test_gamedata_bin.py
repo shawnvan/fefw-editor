@@ -2529,6 +2529,299 @@ class GameDataBinTests(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_build_mod_atomic_staging_readback_and_rollback(self) -> None:
+        """build_mod stages in sibling temp dir, readback-verifies, swaps atomically, and rolls back on failure."""
+        import os
+        import shutil
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            proj = t / "proj"
+            (proj / "assets" / "romfs" / "Custom").mkdir(parents=True)
+            (proj / "assets" / "romfs" / "Custom" / "hello.bin").write_bytes(b"NEW_ASSET_V2")
+
+            # Seed a real minimal GameData patch + Terrain patch
+            item_p = GAMEDATA / "Item.bin"
+            if item_p.is_file():
+                van_bf = gb.read_bin(item_p)
+                mod_bf = copy.deepcopy(van_bf)
+                mod_bf.table("アイテム").rows[0].values["値段"] = 777
+                (proj / "patches" / "gamedata").mkdir(parents=True)
+                (proj / "patches" / "gamedata" / "Item.bin.patch.json").write_text(
+                    json.dumps(mp.build_bin_patch(van_bf, mod_bf), ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            (proj / "patches" / "terrains").mkdir(parents=True)
+            (proj / "patches" / "terrains" / "t1.txt.patch.json").write_text(
+                json.dumps({"grid": [[1, 2]]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            out = t / "out_romfs"
+            sentinel = out / "old_keep.txt"
+            out.mkdir()
+            sentinel.write_bytes(b"OLD_GOOD_DATA")
+
+            # 1. Dangerous overlap & symlink target rejection
+            with self.assertRaises(ValueError):
+                mp.build_mod(ROOT, proj, proj)
+            with self.assertRaises(ValueError):
+                mp.build_mod(ROOT, proj, t)  # ancestor of project_dir
+            with self.assertRaises(ValueError):
+                mp.build_mod(ROOT, proj, ROOT)  # vanilla root
+            link_out = t / "link_out"
+            link_out.symlink_to(out)
+            with self.assertRaises(ValueError):
+                mp.build_mod(ROOT, proj, link_out)
+            self.assertEqual(sentinel.read_bytes(), b"OLD_GOOD_DATA")
+
+            # 2. Mid-build failure (missing vanilla bin) leaves old out_romfs untouched & cleans temp dir
+            bad_proj = t / "bad_proj"
+            shutil.copytree(proj, bad_proj)
+            (bad_proj / "patches" / "gamedata" / "DoesNotExist.bin.patch.json").write_text(
+                json.dumps({"tables": {}}), encoding="utf-8"
+            )
+            with self.assertRaises(FileNotFoundError):
+                mp.build_mod(ROOT, bad_proj, out)
+            self.assertEqual(sentinel.read_bytes(), b"OLD_GOOD_DATA")
+            leftovers = [p.name for p in t.iterdir() if ".build-" in p.name or ".bak-" in p.name]
+            self.assertEqual(leftovers, [])
+
+            # 3. Readback failure aborts BEFORE touching old out_romfs
+            orig_write_bin = gb.write_bin
+            with mock.patch("gamedata_bin.write_bin", side_effect=lambda bf: b"CORRUPT_BYTES"):
+                with self.assertRaises(Exception):
+                    mp.build_mod(ROOT, proj, out)
+            self.assertEqual(sentinel.read_bytes(), b"OLD_GOOD_DATA")
+            leftovers = [p.name for p in t.iterdir() if ".build-" in p.name or ".bak-" in p.name]
+            self.assertEqual(leftovers, [])
+
+            # 4. Atomic swap failure (2nd os.rename fails) rolls back backup -> out_romfs
+            real_rename = os.rename
+            call_count = [0]
+
+            def _fail_second_rename(src, dst):
+                call_count[0] += 1
+                if call_count[0] == 2:
+                    raise OSError("simulated swap failure")
+                return real_rename(src, dst)
+
+            with mock.patch("mod_project.os.rename", side_effect=_fail_second_rename):
+                with self.assertRaises(OSError):
+                    mp.build_mod(ROOT, proj, out)
+            self.assertTrue(out.is_dir())
+            self.assertEqual(sentinel.read_bytes(), b"OLD_GOOD_DATA")
+            leftovers = [p.name for p in t.iterdir() if ".build-" in p.name or ".bak-" in p.name]
+            self.assertEqual(leftovers, [])
+
+            # 5. clean=False preserves unrelated files while writing new ones
+            counts_nc = mp.build_mod(ROOT, proj, out, clean=False)
+            self.assertEqual(counts_nc["assets"], 1)
+            self.assertEqual(sentinel.read_bytes(), b"OLD_GOOD_DATA")
+            self.assertEqual((out / "Custom" / "hello.bin").read_bytes(), b"NEW_ASSET_V2")
+
+            # 6. clean=True replaces cleanly, removes old sentinel & leaves no temp/bak dirs
+            counts_c = mp.build_mod(ROOT, proj, out, clean=True)
+            self.assertEqual(counts_c["assets"], 1)
+            self.assertEqual(counts_c["terrains"], 1)
+            self.assertFalse(sentinel.exists())
+            self.assertEqual((out / "Custom" / "hello.bin").read_bytes(), b"NEW_ASSET_V2")
+            leftovers = [p.name for p in t.iterdir() if ".build-" in p.name or ".bak-" in p.name]
+            self.assertEqual(leftovers, [])
+
+    def test_r1_build_mod_overlap_symlink_and_msbt_readback(self) -> None:
+        """Round 1 P1-01, P1-02, P2-02: bidirectional overlap, clean=False symlink guard, and full MSBT byte readback."""
+        import shutil
+        import zstandard
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            van = t / "van"
+            (van / "GameData").mkdir(parents=True)
+            (van / "Msg" / "CNzh").mkdir(parents=True)
+            (van / "Layout" / "Textures").mkdir(parents=True)
+            van_item = GAMEDATA / "Item.bin"
+            if van_item.is_file():
+                shutil.copy2(van_item, van / "GameData" / "Item.bin")
+            van_msg_src = CNZH / "Item.msbt.zst"
+            if van_msg_src.is_file():
+                shutil.copy2(van_msg_src, van / "Msg" / "CNzh" / "Item.msbt.zst")
+            van_msg_sentinel = van / "Msg" / "keep.txt"
+            van_msg_sentinel.write_bytes(b"VAN_MSG_KEEP")
+            van_layout_sentinel = van / "Layout" / "keep.txt"
+            van_layout_sentinel.write_bytes(b"VAN_LAYOUT_KEEP")
+            van_gd_sentinel = van / "GameData" / "keep.bin"
+            van_gd_sentinel.write_bytes(b"VAN_GD_KEEP")
+
+            proj = t / "proj"
+            (proj / "patches" / "gamedata").mkdir(parents=True)
+            (proj / "assets" / "romfs" / "Custom").mkdir(parents=True)
+            (proj / "assets" / "romfs" / "Custom" / "x.bin").write_bytes(b"NEW_X_CONTENT")
+            patch_sentinel = proj / "patches" / "keep.json"
+            patch_sentinel.write_text("{}", encoding="utf-8")
+
+            # P1-01: bidirectional overlap with project subdirs and vanilla resource dirs MUST be rejected
+            alias_to_msg = t / "alias_to_msg"
+            alias_to_msg.symlink_to(van / "Msg")
+            for bad_out in (
+                proj / "patches",
+                proj / "assets",
+                van / "Msg",
+                van / "Msg" / "sub",
+                van / "Layout",
+                van / "GameData",
+                van / "GameData" / ".." / "Msg",
+                alias_to_msg,
+            ):
+                with self.assertRaises(ValueError, msg=f"Should reject {bad_out}"):
+                    mp.build_mod(van, proj, bad_out)
+            self.assertEqual(patch_sentinel.read_text(encoding="utf-8"), "{}")
+            self.assertEqual(van_msg_sentinel.read_bytes(), b"VAN_MSG_KEEP")
+            self.assertEqual(van_layout_sentinel.read_bytes(), b"VAN_LAYOUT_KEEP")
+            self.assertEqual(van_gd_sentinel.read_bytes(), b"VAN_GD_KEEP")
+
+            # Normal sibling subdir inside vanilla root (repo-layout compatibility) still succeeds
+            repo_out = van / "out_mod_ok"
+            counts_ok = mp.build_mod(van, proj, repo_out)
+            self.assertEqual(counts_ok["assets"], 1)
+            self.assertEqual((repo_out / "Custom" / "x.bin").read_bytes(), b"NEW_X_CONTENT")
+
+            # P1-02: clean=False MUST reject symlinked ancestor pointing to vanilla GameData or external dir
+            ext_dir = t / "ext_target"
+            ext_dir.mkdir()
+            (ext_dir / "x.bin").write_bytes(b"EXT_ORIG")
+            for link_target, target_file, expected_bytes in (
+                (van / "GameData", van / "GameData" / "x.bin", None),
+                (ext_dir, ext_dir / "x.bin", b"EXT_ORIG"),
+            ):
+                out_nc = t / f"out_nc_{link_target.name}"
+                out_nc.mkdir()
+                (out_nc / "Custom").symlink_to(link_target)
+                with self.assertRaises(ValueError):
+                    mp.build_mod(van, proj, out_nc, clean=False)
+                if expected_bytes is None:
+                    self.assertFalse(target_file.exists())
+                else:
+                    self.assertEqual(target_file.read_bytes(), expected_bytes)
+
+            # P2-02: MSBT readback MUST reject trailing garbage, truncated Zstd, and aux-section mutation
+            if van_msg_src.is_file():
+                msg_proj = t / "msg_proj"
+                (msg_proj / "patches" / "msg" / "CNzh").mkdir(parents=True)
+                van_doc = msbt.load_doc(str(van_msg_src))
+                first_lbl = next(iter(van_doc.labels))
+                (msg_proj / "patches" / "msg" / "CNzh" / "Item.msbt.zst.json").write_text(
+                    json.dumps({"modified": {first_lbl: "测试文本改"}}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                out_msbt = t / "out_msbt"
+                out_msbt.mkdir()
+                msbt_sentinel = out_msbt / "old_sentinel.txt"
+                msbt_sentinel.write_bytes(b"KEEP_ME")
+
+                orig_write_bytes = Path.write_bytes
+
+                def _make_corrupt_writer(mode: str):
+                    def _wrapped(self_p: Path, data: bytes) -> int:
+                        if self_p.name == "Item.msbt.zst" and ".build-" in str(self_p):
+                            if mode == "tail":
+                                return orig_write_bytes(self_p, data + b"bad")
+                            if mode == "trunc":
+                                return orig_write_bytes(self_p, data[:-4])
+                            if mode == "aux":
+                                raw = zstandard.ZstdDecompressor().decompress(data)
+                                mut = bytearray(raw)
+                                # Flip a version/reserved header byte without altering labels or txt_entries
+                                mut[0x0D] ^= 0x01
+                                re_z = zstandard.ZstdCompressor(level=19).compress(bytes(mut))
+                                return orig_write_bytes(self_p, re_z)
+                        return orig_write_bytes(self_p, data)
+                    return _wrapped
+
+                for mode in ("tail", "trunc", "aux"):
+                    with mock.patch.object(Path, "write_bytes", _make_corrupt_writer(mode)):
+                        with self.assertRaises(RuntimeError, msg=f"MSBT readback should catch {mode}"):
+                            mp.build_mod(van, msg_proj, out_msbt)
+                    self.assertEqual(msbt_sentinel.read_bytes(), b"KEEP_ME")
+
+                # Uncorrupted build succeeds cleanly
+                counts_m = mp.build_mod(van, msg_proj, out_msbt)
+                self.assertEqual(counts_m["msg"], 1)
+                self.assertFalse(msbt_sentinel.exists())
+
+    def test_r2_symlink_dotdot_and_atomic_commit_tmp_symlink(self) -> None:
+        """Round 2 P1-01 & P1-02: symlink+`..` path resolution and exclusive mkstemp temp/rollback files."""
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            van = t / "van"
+            (van / "GameData").mkdir(parents=True)
+            (van / "Msg").mkdir(parents=True)
+            van_msg_sentinel = van / "Msg" / "keep.txt"
+            van_msg_sentinel.write_bytes(b"VAN_MSG_KEEP")
+            van_victim = van / "GameData" / "victim.bin"
+            van_victim.write_bytes(b"VAN_ORIG")
+
+            proj = t / "proj"
+            (proj / "patches" / "gamedata").mkdir(parents=True)
+            (proj / "assets" / "romfs" / "Custom").mkdir(parents=True)
+            (proj / "assets" / "romfs" / "Custom" / "x.bin").write_bytes(b"NEW_X")
+
+            # P1-01: link -> van/GameData, then link/../Msg resolves to van/Msg and MUST be rejected
+            link = t / "link"
+            link.symlink_to(van / "GameData")
+            with self.assertRaises(ValueError):
+                mp.build_mod(van, proj, link / ".." / "Msg")
+            self.assertEqual(van_msg_sentinel.read_bytes(), b"VAN_MSG_KEEP")
+
+            # Non-overlapping sibling reached via link/../out_ok still succeeds
+            counts_ok = mp.build_mod(van, proj, link / ".." / "out_ok")
+            self.assertEqual(counts_ok["assets"], 1)
+            self.assertEqual((van / "out_ok" / "Custom" / "x.bin").read_bytes(), b"NEW_X")
+
+            # P1-02: predictable .tmp-{pid} symlink MUST NOT be followed during clean=False build
+            out_nc = t / "out_nc"
+            (out_nc / "Custom").mkdir(parents=True)
+            decoy_tmp = out_nc / "Custom" / f".x.bin.tmp-{os.getpid()}"
+            decoy_tmp.symlink_to(van_victim)
+            counts_nc = mp.build_mod(van, proj, out_nc, clean=False)
+            self.assertEqual(counts_nc["assets"], 1)
+            self.assertEqual(van_victim.read_bytes(), b"VAN_ORIG")
+            out_x = out_nc / "Custom" / "x.bin"
+            self.assertFalse(out_x.is_symlink())
+            self.assertTrue(out_x.is_file())
+            self.assertEqual(out_x.read_bytes(), b"NEW_X")
+
+            # P1-02: predictable .rb-{pid} symlink MUST NOT be followed during atomic_commit_files rollback
+            commit_dir = t / "commit_dir"
+            commit_dir.mkdir()
+            f1 = commit_dir / "f1.bin"
+            f2 = commit_dir / "f2.bin"
+            f1.write_bytes(b"OLD1")
+            decoy_rb = commit_dir / f".f1.bin.rb-{os.getpid()}"
+            decoy_rb.symlink_to(van_victim)
+
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def _fail_second_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("injected replace failure")
+                return real_replace(src, dst)
+
+            with mock.patch("mod_project.os.replace", side_effect=_fail_second_replace):
+                with self.assertRaisesRegex(RuntimeError, "injected replace failure"):
+                    mp.atomic_commit_files([(f1, b"NEW1"), (f2, b"NEW2")])
+            self.assertEqual(van_victim.read_bytes(), b"VAN_ORIG")
+            self.assertFalse(f1.is_symlink())
+            self.assertEqual(f1.read_bytes(), b"OLD1")
+            self.assertFalse(f2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

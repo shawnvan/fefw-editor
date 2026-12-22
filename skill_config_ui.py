@@ -68,7 +68,11 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._cur_blessing_key: str | None = None
         self._syncing_display_bits = False
         self._suppress_icon_trace = False
+        self._suppress_select_guard = False
         self._rendered_rev: int = -1
+        self._skill_form_snapshot: tuple[Any, ...] | None = None
+        self._range_grid_snapshot: tuple[tuple[int, ...], ...] | None = None
+        self._blessing_form_snapshot: tuple[Any, ...] | None = None
         self._skill_search_after_id: str | None = None
         self._thumb_hydrator = self._register_hydrator(
             TreeThumbHydrator(
@@ -120,6 +124,9 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._cur_range_grid = []
         self._cur_blessing_key = None
         self._rendered_rev = -1
+        self._skill_form_snapshot = None
+        self._range_grid_snapshot = None
+        self._blessing_form_snapshot = None
         self._populated_tabs.clear()
         self._raw_row_iids.clear()
         self.s_raw_tree.delete(*self.s_raw_tree.get_children())
@@ -151,6 +158,15 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         if not force and self._rendered_rev == cur_rev:
             self._update_dirty_lbl()
             return
+        if not force and self.has_unapplied_draft():
+            self._rendered_rev = cur_rev
+            keep = f"S:{self._cur_skill_idx}" if self._cur_skill_idx is not None else None
+            self._refresh_skill_list(keep_iid=keep)
+            self._refresh_range_list()
+            self._refresh_blessing_list()
+            self._refresh_dlc_list()
+            self._update_dirty_lbl()
+            return
         self._rendered_rev = cur_rev
         keep = f"S:{self._cur_skill_idx}" if self._cur_skill_idx is not None else None
         self._refresh_skill_list(keep_iid=keep)
@@ -162,8 +178,60 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._refresh_dlc_list()
         self._update_dirty_lbl()
 
+    def _snapshot_skill_form(self) -> tuple[Any, ...]:
+        return (
+            tuple(sorted((k, v.get()) for k, v in self.s_vars.items())),
+            self._s_name_zh_var.get(),
+            self._s_help_zh_text.get("1.0", "end-1c"),
+        )
+
+    def _snapshot_range_grid(self) -> tuple[tuple[int, ...], ...]:
+        return tuple(tuple(r) for r in self._cur_range_grid)
+
+    def _snapshot_blessing_form(self) -> tuple[Any, ...]:
+        return tuple(sorted((k, v.get()) for k, v in self.b_vars.items()))
+
+    def _has_skill_main_draft(self) -> bool:
+        return bool(
+            self.session
+            and self._cur_skill_idx is not None
+            and self._skill_form_snapshot is not None
+            and self._snapshot_skill_form() != self._skill_form_snapshot
+        )
+
+    def has_unapplied_draft(self) -> bool:
+        if not self.session:
+            return False
+        if self._has_skill_main_draft():
+            return True
+        if self._cur_range_name and self._range_grid_snapshot is not None:
+            if self._snapshot_range_grid() != self._range_grid_snapshot:
+                return True
+        if self._cur_blessing_key and self._blessing_form_snapshot is not None:
+            if self._snapshot_blessing_form() != self._blessing_form_snapshot:
+                return True
+        return False
+
     def has_unsaved_changes(self) -> bool:
-        return bool(self.session and self.session.has_unsaved_changes())
+        return bool((self.session and self.session.has_unsaved_changes()) or self.has_unapplied_draft())
+
+    def _guard_skill_switch_draft(self, action_label: str) -> bool:
+        if not self._has_skill_main_draft():
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的表单修改",
+            f"当前特技表单有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前特技",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True and not self._apply_skill_edit():
+            return False
+        return True
 
     def select_skill_by_id(self, sid: str) -> bool:
         if not self.session or not sid:
@@ -173,6 +241,30 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             return False
         idx = next((i for i, r in enumerate(tbl.rows) if r.key == sid), None)
         if idx is None:
+            return False
+        if self._cur_skill_idx == idx:
+            self._subview.set("skills")
+            self._on_subview_change()
+            iid = f"S:{idx}"
+            if not self.skill_tree.exists(iid):
+                self._suppress_search_trace = True
+                try:
+                    self._skill_cat.set("全部")
+                    self._hide_internal.set(False)
+                    self._skill_q.set("")
+                finally:
+                    self._suppress_search_trace = False
+                self._refresh_skill_list(keep_iid=iid)
+            if self.skill_tree.exists(iid):
+                self._suppress_select_guard = True
+                try:
+                    self.skill_tree.selection_set(iid)
+                    self.skill_tree.see(iid)
+                finally:
+                    self._suppress_select_guard = False
+                return True
+            return False
+        if not self._guard_skill_switch_draft(f"切换至特技 {sid}"):
             return False
         self._subview.set("skills")
         self._on_subview_change()
@@ -188,8 +280,12 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             self._refresh_skill_list(keep_iid=iid)
         if self.skill_tree.exists(iid):
             self._cur_skill_idx = idx
-            self.skill_tree.selection_set(iid)
-            self.skill_tree.see(iid)
+            self._suppress_select_guard = True
+            try:
+                self.skill_tree.selection_set(iid)
+                self.skill_tree.see(iid)
+            finally:
+                self._suppress_select_guard = False
             self._populate_skill_form(idx)
             return True
         return False
@@ -1088,19 +1184,49 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
 
         self._skill_count_lbl.configure(text=f"显示 {shown} / {len(tbl.rows)} 条")
         if keep_iid and self.skill_tree.exists(keep_iid):
-            self.skill_tree.selection_set(keep_iid)
-            self.skill_tree.see(keep_iid)
+            self._suppress_select_guard = True
+            try:
+                self.skill_tree.selection_set(keep_iid)
+                self.skill_tree.see(keep_iid)
+            finally:
+                self._suppress_select_guard = False
         if pending_thumbs:
             self._thumb_hydrator.enqueue(pending_thumbs)
 
     def _on_skill_select(self, _e=None) -> None:
+        if self._suppress_select_guard:
+            return
         sel = self.skill_tree.selection()
         if not sel or not self.session:
             return
-        idx = int(sel[0][2:])
+        sel_iid = sel[0]
+        idx = int(sel_iid[2:])
         if idx == self._cur_skill_idx:
             return
+        tbl = self.session.skill_table()
+        target_key = tbl.rows[idx].key if (tbl is not None and 0 <= idx < len(tbl.rows)) else f"#{idx}"
+        if not self._guard_skill_switch_draft(f"切换至特技 {target_key}"):
+            self._suppress_select_guard = True
+            try:
+                prev_iid = f"S:{self._cur_skill_idx}" if self._cur_skill_idx is not None else ""
+                if prev_iid and self.skill_tree.exists(prev_iid):
+                    self.skill_tree.selection_set(prev_iid)
+                    self.skill_tree.focus(prev_iid)
+                    self.skill_tree.see(prev_iid)
+                else:
+                    self.skill_tree.selection_remove(*self.skill_tree.selection())
+            finally:
+                self._suppress_select_guard = False
+            return
         self._cur_skill_idx = idx
+        if self.skill_tree.exists(sel_iid):
+            self._suppress_select_guard = True
+            try:
+                self.skill_tree.selection_set(sel_iid)
+                self.skill_tree.focus(sel_iid)
+                self.skill_tree.see(sel_iid)
+            finally:
+                self._suppress_select_guard = False
         self._populate_skill_form(idx)
 
     def _on_skill_tab_changed(self, _e=None) -> None:
@@ -1199,6 +1325,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         except tk.TclError:
             cur_tab = 0
         self._ensure_skill_tab_populated(idx, cur_tab)
+        self._skill_form_snapshot = self._snapshot_skill_form()
 
     def _populate_skill_raw_tab(self, tbl: gb.Table, row: gb.Row) -> None:
         assert self.session is not None
@@ -1379,12 +1506,12 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
                 updates[uname] = raw
         return updates
 
-    def _apply_skill_edit(self) -> None:
+    def _apply_skill_edit(self) -> bool:
         if not self.session or self._cur_skill_idx is None:
-            return
+            return False
         tbl = self.session.skill_table()
         if tbl is None:
-            return
+            return False
         idx = self._cur_skill_idx
         row = tbl.rows[idx]
         try:
@@ -1396,13 +1523,14 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             self.session.update_skill_row(row.key, updates, name_zh=name_zh, help_zh=help_zh)
         except Exception as exc:
             messagebox.showerror("保存特技字段失败", str(exc), parent=self)
-            return
+            return False
 
         self._refresh_skill_list(keep_iid=f"S:{idx}")
         self._populate_skill_form(idx)
         self._rendered_rev = self.session._session_rev
         self._update_dirty_lbl()
         self._set_status(f"已更新特技 {row.key}")
+        return True
 
     def _clone_skill(self) -> None:
         if not self.session or self._cur_skill_idx is None:
@@ -1472,6 +1600,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("无法删除", str(exc), parent=self)
             return
         self._cur_skill_idx = None
+        self._skill_form_snapshot = None
         self._refresh_skill_list()
         self._rendered_rev = self.session._session_rev
         self._update_dirty_lbl()
@@ -1508,6 +1637,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._cur_range_name = grp.name
         info = skc.parse_range_grid(grp)
         self._cur_range_grid = [list(r) for r in info["rows"]]
+        self._range_grid_snapshot = self._snapshot_range_grid()
         self.r_title.configure(text=f"{grp.name} · {info['width']}x{info['height']} (生效格 {info['active_count']})")
         self._draw_range_canvas()
 
@@ -1577,6 +1707,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("保存范围失败", str(exc), parent=self)
             return
         keep = self._cur_range_name
+        self._range_grid_snapshot = self._snapshot_range_grid()
         self._refresh_range_list()
         if self.range_tree.exists(keep):
             self.range_tree.selection_set(keep)
@@ -1696,6 +1827,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         for fname, var in self.b_vars.items():
             var.set(str(row.values.get(fname, "")))
         self._refresh_blessing_detail(row)
+        self._blessing_form_snapshot = self._snapshot_blessing_form()
 
     def _pick_blessing_skill(self, field_name: str) -> None:
         if not self.session:
@@ -1723,6 +1855,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             messagebox.showerror("保存加护失败", str(exc), parent=self)
             return
         keep = self._cur_blessing_key
+        self._blessing_form_snapshot = self._snapshot_blessing_form()
         self._refresh_blessing_list()
         if self.blessing_tree.exists(keep):
             self.blessing_tree.selection_set(keep)

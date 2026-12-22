@@ -612,21 +612,32 @@ class ModViewerApp(tk.Tk):
         editors: tuple[str, ...] = ("item_edit", "skill_edit", "job_edit", "person_edit", "map_edit"),
     ) -> list[str]:
         parts: list[str] = []
-        item_skill_checked = False
-        if "item_edit" in editors and self._item_editor is not None and self._item_editor.has_unsaved_changes():
-            assert self._item_editor.session is not None
-            items = ", ".join(self._item_editor.session.unsaved_summary())
-            parts.append(f"• Item / Skill 编辑器: {items}")
-            item_skill_checked = True
-        if (
-            not item_skill_checked
-            and "skill_edit" in editors
-            and self._skill_editor is not None
-            and self._skill_editor.has_unsaved_changes()
-        ):
-            assert self._skill_editor.session is not None
-            items = ", ".join(self._skill_editor.session.unsaved_summary())
-            parts.append(f"• Item / Skill 编辑器: {items}")
+        item_skill_summary: list[str] = []
+        item_skill_included = False
+        if "item_edit" in editors and self._item_editor is not None:
+            has_item_draft = bool(
+                callable(getattr(self._item_editor, "has_unapplied_draft", None))
+                and self._item_editor.has_unapplied_draft()
+            )
+            if self._item_editor.has_unsaved_changes():
+                if self._item_editor.session is not None and not item_skill_included:
+                    item_skill_summary.extend(self._item_editor.session.unsaved_summary())
+                    item_skill_included = True
+                if has_item_draft:
+                    item_skill_summary.append("道具与商店表单有未应用草稿")
+        if "skill_edit" in editors and self._skill_editor is not None:
+            has_skill_draft = bool(
+                callable(getattr(self._skill_editor, "has_unapplied_draft", None))
+                and self._skill_editor.has_unapplied_draft()
+            )
+            if self._skill_editor.has_unsaved_changes():
+                if self._skill_editor.session is not None and not item_skill_included:
+                    item_skill_summary.extend(self._skill_editor.session.unsaved_summary())
+                    item_skill_included = True
+                if has_skill_draft:
+                    item_skill_summary.append("特技与加护表单有未应用草稿")
+        if item_skill_summary:
+            parts.append(f"• Item / Skill 编辑器: {', '.join(item_skill_summary)}")
         if "job_edit" in editors and self._job_editor is not None and self._job_editor.has_unsaved_changes():
             assert self._job_editor.session is not None
             job_parts = list(self._job_editor.session.unsaved_summary())
@@ -636,12 +647,24 @@ class ModViewerApp(tk.Tk):
             parts.append(f"• 兵种与转职编辑器: {items}")
         if "person_edit" in editors and self._person_editor is not None and self._person_editor.has_unsaved_changes():
             assert self._person_editor.session is not None
-            items = ", ".join(self._person_editor.session.unsaved_summary())
+            person_parts = list(self._person_editor.session.unsaved_summary())
+            if callable(getattr(self._person_editor, "has_unapplied_draft", None)) and self._person_editor.has_unapplied_draft():
+                person_parts.append("当前表单有未应用草稿")
+            items = ", ".join(person_parts) or "未保存修改"
             parts.append(f"• 角色与立绘编辑器: {items}")
         if "map_edit" in editors and self._map_editor is not None and self._map_editor.session is not None:
             nb, nt = self._map_editor.session.dirty_summary()
+            has_map_draft = bool(
+                callable(getattr(self._map_editor, "has_unapplied_draft", None))
+                and self._map_editor.has_unapplied_draft()
+            )
+            map_parts: list[str] = []
             if nb or nt:
-                parts.append(f"• 地图配置编辑器: {nb} 个 .bin / {nt} 张地形")
+                map_parts.append(f"{nb} 个 .bin / {nt} 张地形")
+            if has_map_draft:
+                map_parts.append("当前表单有未应用草稿")
+            if map_parts:
+                parts.append(f"• 地图配置编辑器: {', '.join(map_parts)}")
         return parts
 
     def _confirm_discard_unsaved(

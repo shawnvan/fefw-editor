@@ -731,6 +731,98 @@ def resolve_project_gamedata_bin(
     return None
 
 
+def _canonical_fs_path(path: Path) -> Path:
+    """Resolve symlinks and `..` in OS traversal order, normalizing case on case-insensitive OSes."""
+    resolved = str(Path(path).resolve(strict=False))
+    if sys.platform in ("darwin", "win32"):
+        resolved = resolved.lower()
+    return Path(resolved)
+
+
+_VANILLA_RESOURCE_DIR_NAMES = frozenset({
+    "gamedata",
+    "msg",
+    "layout",
+    "ui",
+    "character",
+    "movie",
+    "sound",
+    "romfs",
+    "cnzh",
+    "jpja",
+    "usen",
+    "euen",
+    "eude",
+    "eues",
+    "eufr",
+    "euit",
+    "krko",
+    "twzh",
+    "uses",
+    "usfr",
+})
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if `a` equals `b`, or either directory is an ancestor of the other."""
+    if a == b:
+        return True
+    try:
+        a.relative_to(b)
+        return True
+    except ValueError:
+        pass
+    try:
+        b.relative_to(a)
+        return True
+    except ValueError:
+        return False
+
+
+def _collect_protected_vanilla_dirs(vanilla_root: Path, van_gd: Path) -> list[Path]:
+    """Collect protected vanilla data/resource directories without banning unrelated repo subdirs."""
+    protected: list[Path] = [van_gd]
+    roots_to_scan: list[Path] = [van_gd.parent]
+    if vanilla_root != van_gd.parent:
+        roots_to_scan.append(vanilla_root)
+    for base in roots_to_scan:
+        if not base.is_dir():
+            continue
+        try:
+            children = list(base.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.lower() in _VANILLA_RESOURCE_DIR_NAMES and (child.is_dir() or child.is_symlink()):
+                protected.append(child)
+    return protected
+
+
+def _validate_clean_false_targets(
+    out_romfs_dir: Path,
+    canon_out: Path,
+    expected_files: dict[Path, Any],
+) -> None:
+    """Ensure every non-clean write target stays strictly inside `out_romfs_dir` with zero symlink traversal."""
+    if out_romfs_dir.is_symlink():
+        raise ValueError(f"输出根目录为符号链接，已中止非清理构建: {out_romfs_dir}")
+    for rel_p in sorted(expected_files.keys(), key=str):
+        cur = out_romfs_dir
+        for part in rel_p.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"输出目录内存在符号链接，已中止非清理构建: {cur}")
+        if cur.exists() and cur.is_dir():
+            raise ValueError(f"输出目标路径为目录而非文件，已中止非清理构建: {cur}")
+        canon_dest = _canonical_fs_path(cur)
+        try:
+            canon_dest.relative_to(canon_out)
+        except ValueError as exc:
+            raise ValueError(f"输出目标路径逃逸出输出目录，已中止非清理构建: {cur}") from exc
+        if canon_dest == canon_out:
+            raise ValueError(f"输出目标路径不能与输出根目录相同: {cur}")
+
+
 def build_mod(
     vanilla_root: Path,
     project_dir: Path,
@@ -741,57 +833,187 @@ def build_mod(
 ) -> dict[str, int]:
     """Compile a Mod project directory back into a playable romfs/ directory."""
     van_gd = _find_vanilla_gamedata(vanilla_root)
+    out_romfs_dir = Path(out_romfs_dir)
+
+    if out_romfs_dir.is_symlink() or (out_romfs_dir.exists() and not out_romfs_dir.is_dir()):
+        raise ValueError(f"输出目录路径无效（符号链接或非目录）: {out_romfs_dir}")
+
+    canon_out = _canonical_fs_path(out_romfs_dir)
+    canon_proj = _canonical_fs_path(Path(project_dir))
+    canon_van = _canonical_fs_path(Path(vanilla_root))
+
+    if _paths_overlap(canon_out, canon_proj):
+        raise ValueError(f"输出目录不能与补丁工程目录重叠: {out_romfs_dir}")
+    if canon_out == canon_van:
+        raise ValueError(f"输出目录不能直接指向原版根目录: {out_romfs_dir}")
+    for pdir in _collect_protected_vanilla_dirs(Path(vanilla_root), van_gd):
+        canon_pdir = _canonical_fs_path(pdir)
+        if _paths_overlap(canon_out, canon_pdir):
+            raise ValueError(f"输出目录不能与原版资源目录重叠 ({pdir}): {out_romfs_dir}")
+
+    # Rebind to OS-resolved path so subsequent staging/write/rename ops match validated semantics.
+    out_romfs_dir = out_romfs_dir.resolve(strict=False)
+
     with project_export_lock(project_dir, timeout_sec=lock_timeout_sec):
         snapshot = _read_project_snapshot(project_dir)
 
-    if clean and out_romfs_dir.exists():
-        shutil.rmtree(out_romfs_dir)
-    out_romfs_dir.mkdir(parents=True, exist_ok=True)
+    out_parent = out_romfs_dir.parent
+    out_parent.mkdir(parents=True, exist_ok=True)
+    tmp_stage = Path(tempfile.mkdtemp(dir=out_parent, prefix=f".{out_romfs_dir.name}.build-"))
 
     counts = {"assets": 0, "gamedata": 0, "terrains": 0, "msg": 0}
+    expected_files: dict[Path, tuple[str, bytes | None, Any]] = {}
 
-    # 1. Write assets first
-    for rel, blob in snapshot["assets"]:
-        dest = out_romfs_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(blob)
-        counts["assets"] += 1
+    try:
+        # 1. Write assets first
+        for rel, blob in snapshot["assets"]:
+            rel_p = Path(rel)
+            dest = tmp_stage / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob)
+            expected_files[rel_p] = ("asset", blob, None)
+            counts["assets"] += 1
 
-    # 2. Apply GameData/*.bin patches
-    for gd_rel, patch in snapshot["gamedata_patches"]:
-        van_bin = van_gd / gd_rel
-        if not van_bin.is_file():
-            raise FileNotFoundError(f"Missing vanilla GameData bin: {van_bin}")
-        patched_bf = apply_bin_patch(gb.read_bin(van_bin), patch)
-        dest = out_romfs_dir / "GameData" / gd_rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(gb.write_bin(patched_bf))
-        counts["gamedata"] += 1
+        # 2. Apply GameData/*.bin patches
+        for gd_rel, patch in snapshot["gamedata_patches"]:
+            van_bin = van_gd / gd_rel
+            if not van_bin.is_file():
+                raise FileNotFoundError(f"Missing vanilla GameData bin: {van_bin}")
+            patched_bf = apply_bin_patch(gb.read_bin(van_bin), patch)
+            bin_bytes = gb.write_bin(patched_bf)
+            rel_p = Path("GameData") / gd_rel
+            dest = tmp_stage / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(bin_bytes)
+            expected_files[rel_p] = ("gamedata", bin_bytes, len(patched_bf.tables))
+            counts["gamedata"] += 1
 
-    # 3. Apply Terrains/*.txt patches
-    for t_rel, obj in snapshot["terrain_patches"]:
-        dest = out_romfs_dir / "GameData" / "Terrains" / t_rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(obj, ensure_ascii=False, indent=4), encoding="utf-8")
-        counts["terrains"] += 1
+        # 3. Apply Terrains/*.txt patches
+        for t_rel, obj in snapshot["terrain_patches"]:
+            t_bytes = json.dumps(obj, ensure_ascii=False, indent=4).encode("utf-8")
+            rel_p = Path("GameData") / "Terrains" / t_rel
+            dest = tmp_stage / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(t_bytes)
+            expected_files[rel_p] = ("terrain", t_bytes, None)
+            counts["terrains"] += 1
 
-    # 4. Apply Msg/<lang>/*.msbt.zst patches
-    for lang, fname, pdata, tpl_bytes, tpl_rel in snapshot["msg_patches"]:
-        doc = load_msg_patch_doc(
-            pdata,
-            lang=lang,
-            fname=fname,
-            vanilla_root=vanilla_root,
-            tpl_bytes=tpl_bytes,
-            tpl_rel=tpl_rel,
-        )
+        # 4. Apply Msg/<lang>/*.msbt.zst patches
+        for lang, fname, pdata, tpl_bytes, tpl_rel in snapshot["msg_patches"]:
+            doc = load_msg_patch_doc(
+                pdata,
+                lang=lang,
+                fname=fname,
+                vanilla_root=vanilla_root,
+                tpl_bytes=tpl_bytes,
+                tpl_rel=tpl_rel,
+            )
+            rel_p = Path("Msg") / lang / fname
+            dest = tmp_stage / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            is_zst = dest.name.endswith(".zst")
+            raw_msbt = doc.to_bytes()
+            if is_zst:
+                import zstandard
+                expected_msbt_bytes = zstandard.ZstdCompressor(level=19).compress(raw_msbt)
+            else:
+                expected_msbt_bytes = raw_msbt
+            dest.write_bytes(expected_msbt_bytes)
+            expected_files[rel_p] = (
+                "msg",
+                expected_msbt_bytes,
+                (raw_msbt, dict(doc.labels), list(doc.txt_entries), is_zst),
+            )
+            counts["msg"] += 1
 
-        dest = out_romfs_dir / "Msg" / lang / fname
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        msbt.save_doc(doc, str(dest))
-        counts["msg"] += 1
+        # 5. Full disk readback verification inside temp dir BEFORE touching out_romfs_dir
+        actual_files: set[Path] = set()
+        for root_str, dirnames, filenames in os.walk(tmp_stage, followlinks=False):
+            root_p = Path(root_str)
+            for dn in dirnames:
+                dp = root_p / dn
+                if dp.is_symlink():
+                    raise RuntimeError(f"构建回读校验失败（检测到非法符号链接目录）: {dp.relative_to(tmp_stage)}")
+            for fn in filenames:
+                fp = root_p / fn
+                if fp.is_symlink():
+                    raise RuntimeError(f"构建回读校验失败（检测到非法符号链接文件）: {fp.relative_to(tmp_stage)}")
+                actual_files.add(fp.relative_to(tmp_stage))
 
-    return counts
+        expected_keys = set(expected_files.keys())
+        if actual_files != expected_keys:
+            missing = sorted(str(p) for p in expected_keys - actual_files)
+            extra = sorted(str(p) for p in actual_files - expected_keys)
+            raise RuntimeError(
+                f"构建回读校验失败（暂存文件清单不一致）：缺失={missing[:5]}，多余={extra[:5]}"
+            )
+
+        for rel_p, (kind, exp_bytes, meta) in sorted(expected_files.items(), key=lambda kv: str(kv[0])):
+            staged_p = tmp_stage / rel_p
+            disk_bytes = staged_p.read_bytes()
+            if exp_bytes is not None and disk_bytes != exp_bytes:
+                raise RuntimeError(f"构建回读校验失败（字节不一致）: {rel_p}")
+            if kind == "gamedata":
+                rb_bf = gb.read_bin(disk_bytes)
+                if len(rb_bf.tables) != meta:
+                    raise RuntimeError(
+                        f"构建回读校验失败（表数量不一致）: {rel_p} 预期={meta}，实际={len(rb_bf.tables)}"
+                    )
+            elif kind == "terrain":
+                json.loads(disk_bytes.decode("utf-8"))
+            elif kind == "msg":
+                exp_raw_msbt, exp_labels, exp_txts, is_zst = meta
+                if is_zst:
+                    import zstandard
+                    dctx = zstandard.ZstdDecompressor().decompressobj()
+                    try:
+                        decompressed = dctx.decompress(disk_bytes)
+                    except Exception as exc:
+                        raise RuntimeError(f"构建回读校验失败（MSBT Zstd 解压失败）: {rel_p}: {exc}") from exc
+                    if not dctx.eof or dctx.unused_data:
+                        raise RuntimeError(
+                            f"构建回读校验失败（MSBT Zstd 帧不完整或存在尾部垃圾字节）: {rel_p}"
+                        )
+                else:
+                    decompressed = disk_bytes
+                if decompressed != exp_raw_msbt:
+                    raise RuntimeError(f"构建回读校验失败（MSBT 解压字节不一致）: {rel_p}")
+                rb_doc = msbt.MsbtDocument(decompressed)
+                if rb_doc.labels != exp_labels or rb_doc.txt_entries != exp_txts:
+                    raise RuntimeError(f"构建回读校验失败（MSBT 内容不一致）: {rel_p}")
+
+        # 6. Atomic delivery
+        if clean:
+            if not out_romfs_dir.exists():
+                os.rename(tmp_stage, out_romfs_dir)
+            else:
+                backup_dir = out_parent / f".{out_romfs_dir.name}.bak-{os.getpid()}-{time.monotonic_ns()}"
+                os.rename(out_romfs_dir, backup_dir)
+                try:
+                    os.rename(tmp_stage, out_romfs_dir)
+                except BaseException as swap_exc:
+                    try:
+                        os.rename(backup_dir, out_romfs_dir)
+                    except Exception as rb_exc:
+                        raise RuntimeError(
+                            f"替换输出目录失败且自动回滚失败，旧目录保留在 {backup_dir}: {rb_exc}"
+                        ) from swap_exc
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        else:
+            _validate_clean_false_targets(out_romfs_dir, canon_out, expected_files)
+            writes = [
+                (out_romfs_dir / rel_p, (tmp_stage / rel_p).read_bytes())
+                for rel_p in sorted(expected_files.keys(), key=str)
+            ]
+            out_romfs_dir.mkdir(parents=True, exist_ok=True)
+            if writes:
+                atomic_commit_files(writes)
+
+        return counts
+    finally:
+        if tmp_stage.exists():
+            shutil.rmtree(tmp_stage, ignore_errors=True)
 
 
 def load_and_validate_manifest(manifest_path: Path) -> dict[str, Any]:
@@ -965,6 +1187,19 @@ def project_export_lock(project_dir: Path, *, timeout_sec: float | None = None) 
         tlock.release()
 
 
+def _write_exclusive_temp_file(dest: Path, blob: bytes, *, tag: str) -> Path:
+    """Create a unique temp file beside `dest` exclusively via mkstemp and write `blob` via fd."""
+    fd, raw_path = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.{tag}-")
+    tmp_path = Path(raw_path)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
+
+
 def atomic_commit_files(
     writes: list[tuple[Path, bytes]],
     unlinks: list[Path] = (),
@@ -1001,9 +1236,8 @@ def atomic_commit_files(
         for dest, blob in writes:
             dest.parent.mkdir(parents=True, exist_ok=True)
             _record_original(dest)
-            tmp_path = dest.with_name(f".{dest.name}.tmp-{os.getpid()}")
+            tmp_path = _write_exclusive_temp_file(dest, blob, tag="tmp")
             tmp_paths.append((dest, tmp_path))
-            tmp_path.write_bytes(blob)
 
         for dest in unlinks:
             _record_original(dest)
@@ -1028,9 +1262,8 @@ def atomic_commit_files(
                 os.symlink(orig[1], dest)
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                rb_tmp = dest.with_name(f".{dest.name}.rb-{os.getpid()}")
+                rb_tmp = _write_exclusive_temp_file(dest, orig[1], tag="rb")
                 try:
-                    rb_tmp.write_bytes(orig[1])
                     os.replace(rb_tmp, dest)
                 finally:
                     rb_tmp.unlink(missing_ok=True)

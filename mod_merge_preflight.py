@@ -111,6 +111,7 @@ CAT_TERRAIN_UNKNOWN_TID = "terrain_unknown_tid"
 CAT_ICON_JOB_LAYER = "icon_job_layer"
 CAT_ICON_EXPLICIT_REF = "icon_explicit_ref"
 CAT_ICON_WARNING = "icon_warning"
+CAT_MSBT_WARNING = "msbt_warning"
 CAT_COMPANION_DEP = "companion_dep"
 CAT_HISTORICAL_WARNING = "historical_warning"
 CAT_UNEXPECTED_ERROR = "unexpected_error"
@@ -1277,6 +1278,8 @@ def preflight_merge(
             prep.staged_bins,
             staged_terrains=prep.staged_terrains,
             staged_icons=prep.staged_icons,
+            staged_bytes=prep.staged_bytes,
+            msbt_warnings=prep.msbt_warnings,
             warning_details_out=val_warning_details,
             vanilla_bins=prep.staged_vanilla_bins,
             choices=choices_snap,

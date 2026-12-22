@@ -2101,6 +2101,7 @@ class PersonAndMergeTests(unittest.TestCase):
                 _mock_patch("person_config_ui.messagebox.showerror", side_effect=_fail_unexpected),
                 _mock_patch("person_config_ui.messagebox.showwarning", side_effect=_fail_unexpected),
                 _mock_patch("person_config_ui.messagebox.askyesno", side_effect=_fail_unexpected),
+                _mock_patch("person_config_ui.messagebox.askyesnocancel", side_effect=_fail_unexpected),
             ):
                 app.update_idletasks()
                 ed = app._person_editor
@@ -2191,8 +2192,13 @@ class PersonAndMergeTests(unittest.TestCase):
 
                         ed._search_var.set("PID_SC00_05_カイ")
                         ed._refresh_person_list()
-                        ed.person_tree.selection_set("PID_SC00_05_カイ")
-                        ed._on_person_select(tk.Event())
+                        with _mock_patch(
+                            "person_config_ui.messagebox.askyesnocancel",
+                            return_value=False,
+                        ) as mock_switch_draft:
+                            ed.person_tree.selection_set("PID_SC00_05_カイ")
+                            ed._on_person_select(tk.Event())
+                        self.assertEqual(mock_switch_draft.call_count, 1)
                         # Shared prefix '017' -> askyesno returns False -> cancelled, nothing staged
                         with (
                             _mock_patch("person_config_ui.filedialog.askdirectory", return_value=str(sp_root / "017")),

@@ -37,6 +37,7 @@ TARGET_BNTX_ENTRY = mmf.TARGET_BNTX_ENTRY
 
 ICON_ITEM_ARC_REL = ga.ICON_ITEM_ARC_REL
 ICON_SKILL_ARC_REL = ga.ICON_SKILL_ARC_REL
+ICON_SYSTEM_ARC_REL = ga.ICON_SYSTEM_ARC_REL
 ICON_JOB_ARC_REL = ga.ICON_JOB_ARC_REL
 
 ICON_ARC_CANONICAL_NAMES: dict[str, str] = {
@@ -438,20 +439,35 @@ class _IsolatedIconArcResolver(ga.GameAssetResolver):
     Never reads disk, never falls back to vanilla, another pack, or bundled `icons/jobs/*.png`.
     """
 
-    def __init__(self, target_arc_rel: str, texture_names: frozenset[str] | set[str]) -> None:
+    def __init__(
+        self,
+        target_arc_rel: str,
+        texture_names: frozenset[str] | set[str],
+        *,
+        fallback_arc_textures: dict[str, frozenset[str] | set[str]] | None = None,
+    ) -> None:
         super().__init__(vanilla_root=None, mod_root=None, romfs_root=None)
         self._target_arc_rel = canonical_icon_arc_rel(target_arc_rel)
         self._target_arc_low = self._target_arc_rel.lower()
         self._isolated_map: dict[str, None] = {str(n): None for n in texture_names}
+        self._fallback_maps: dict[str, dict[str, None]] = {
+            str(k).lower(): {str(n): None for n in v}
+            for k, v in (fallback_arc_textures or {}).items()
+            if v
+        }
         self._pack_kind = icon_pack_kind(self._target_arc_rel)
 
     def _load_arc_layers(self, rel_path: str) -> list[tuple[str, str, dict[str, Any]]]:
-        if str(rel_path or "").lower() == self._target_arc_low:
+        rel_low = str(rel_path or "").lower()
+        if rel_low == self._target_arc_low:
             if not self._isolated_map:
                 # Preserve non-empty layer list marker vs missing archive distinction:
                 # an existing empty archive MUST report missing_explicit rather than ""!
                 return [("isolated", "effective", self._isolated_map)]
             return [("isolated", "effective", self._isolated_map)]
+        fb_map = self._fallback_maps.get(rel_low)
+        if fb_map:
+            return [("isolated_fallback", "fallback", fb_map)]
         return []
 
     def detect_job_icon_arc(self) -> str:
@@ -1126,6 +1142,8 @@ def validate_icon_bin_references(
     bin_pairs: list[tuple[str, str, bool, gb.BinFile | None, gb.BinFile | None]],
     *,
     conflict_hint_fn: Callable[[str], str] | None = None,
+    van_fallback_arc_textures: dict[str, frozenset[str]] | None = None,
+    final_fallback_arc_textures: dict[str, frozenset[str]] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Validate final effective BIN references against final effective icon texture set.
 
@@ -1143,8 +1161,20 @@ def validate_icon_bin_references(
     warnings: list[str] = []
     warning_details: list[str] = []
     van_set = van_tex_names if van_tex_names is not None else frozenset()
-    van_resolver = _IsolatedIconArcResolver(arc_rel, van_set) if van_tex_names is not None else None
-    fin_resolver = _IsolatedIconArcResolver(arc_rel, final_tex_names)
+    van_resolver = (
+        _IsolatedIconArcResolver(
+            arc_rel,
+            van_set,
+            fallback_arc_textures=van_fallback_arc_textures,
+        )
+        if van_tex_names is not None
+        else None
+    )
+    fin_resolver = _IsolatedIconArcResolver(
+        arc_rel,
+        final_tex_names,
+        fallback_arc_textures=final_fallback_arc_textures,
+    )
 
     def _resolve_one(res: _IsolatedIconArcResolver, rid: str, vals: dict[str, Any]) -> tuple[str | None, str, str]:
         if pack_kind == "item":
