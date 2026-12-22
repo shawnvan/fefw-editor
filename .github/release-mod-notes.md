@@ -1,24 +1,36 @@
-## Mod 工作台 v0.2.1-beta 更新内容 / What's New
+## Mod 工作台 v0.2.2-beta 更新内容 / What's New
 
 > **Beta 阶段说明 / Beta Notice**：Mod 编辑器与 Mod 工作台（Fortune's Weave Mod Workbench）**目前仍处于 Beta 测试阶段（still in Beta）**。新增的双 Mod 合并、普通资源冲突选边、导出前预检与最终差分预览，以及界面上标有「推断」的字段，大多尚未逐项在游戏内完成实测；请在导出或合并前务必备份原 Mod 目录，并在游戏内验证最终结果。
 
-本版本在 `v0.2.0-beta` 双 Mod 合并工作台与零写入预检的基础上，新增了**普通 RomFS 资源冲突整文件人工选边**与**导出前最终差分预览**，让你在正式导出前能够完整看清每个文件的最终写入结果、省略原因、来源与 SHA-256 摘要。
+本版本为 **`v0.2.1-beta` 的 Bug 修复版本**，重点加固了补丁工程构建的原子替换与路径/符号链接安全、修复了真实复杂 Mod（如 `FEFW-Veyle`）在合并预检中的图标回退与新增 MSBT 兼容性阻断，并补齐了道具、特技、角色、地图四个编辑器的未应用草稿保护与跨页/快捷操作防丢稿机制。
 
 安装包不含任何游戏数据，也不读写存档；使用时以你自己解包的游戏 RomFS 为基线。
 本仓库的 `main` 分支是简体中文版存档编辑器，Mod 工作台是与它相互独立的另一个工具。
 
-### v0.2.1-beta 新增与改进 / New in v0.2.1-beta
+### v0.2.2-beta 修复与改进 / Fixes in v0.2.2-beta
 
-- **普通 RomFS 资源冲突整文件人工选边**：
+- **构建原子替换与路径/符号链接安全加固**：
+  - `build_mod()` 改为在输出目录同级临时目录构建、执行全量磁盘回读校验（包含严格单帧 Zstd 解压与 MSBT 完整字节及语义核验），校验通过后再执行原子替换与失败回滚，避免预清理阶段破坏旧输出。
+  - 补全工程目录与原版实际资源目录（`Msg`、`Layout`、`GameData` 等）的双向重叠保护，修复符号链接与 `..` 组合路径绕过问题。
+  - 非清理构建（`clean=False`）拒绝输出目录内的符号链接祖先路径；`atomic_commit_files()` 正常提交与回滚统一改用 `tempfile.mkstemp` 排他创建随机临时文件并经文件描述符写入，防止跟随预置符号链接。
+- **Mod 合并兼容性修复（含 FEFW-Veyle 实测场景）**：
+  - 技能图标引用校验与预览补齐 `Icon_System.arc.zst` 及 `^q` 后缀回退，消除合法图标误报；当最终覆盖的系统图标包损坏时严格阻断，不误用原版集合兜底。
+  - 单边或字节一致新增的 MSBT 文件若仅触发辅助区段（`ATO1` / `ATR1` / `TSY1` / `AOCM`）语义兼容异常，支持降级为告警并原样透传；严格拆分核心结构/正文校验，确保损坏 `TXT2`、重复区段或声明长度越界等异常仍保持阻断。
+- **全编辑器未应用草稿保护补齐**：
+  - 为道具、特技、角色、地图四个编辑器补齐 `has_unapplied_draft()`，打通跨页切换、刷新、全局保存与统一导出前的未应用草稿检测。
+  - 补齐跨编辑器关联跳转（同对象静默保留、异对象三选一确认；同时修复道具被筛选隐藏时跳转报错 `AttributeError` 的既有缺陷）、道具/特技/角色列表点击切换草稿保护与选中行恢复。
+  - 优化道具编辑器的快捷操作（解除纹章限制、天帝剑射程、遗产反噬）与局部应用，保留主表其他字段（包括未应用的 `装備スキル` 增删）与关联战技/军团草稿；应用道具主表变更关联战技或军团前新增三选一草稿保护（主表字段非法时提前拦截）。
+
+### 既有功能 / Core Features (v0.2.1-beta, v0.2.0-beta & v0.1.0)
+
+- **普通 RomFS 资源冲突整文件人工选边（v0.2.1-beta）**：
   - 支持对普通资源文件的内容冲突按整文件进行三选一人工决策（采用 Mod A / 采用 Mod B / 恢复原版或放弃新增），完整复用方案保存与跨版本复用、批量操作、撤销、预检定位与正式导出链路。
   - 复用扫描摘要防 TOCTOU 篡改，在正式导出阶段独立回读核对暂存文件与自动复制结果；超长或含控制字符路径转为文件级阻断，不影响其他正常文件分析。
-- **导出前最终差分预览**：
+- **导出前最终差分预览（v0.2.1-beta）**：
   - 复用同一次零写入内存预检构建结果生成不可变轻量快照，在预检报告窗口新增「最终差分」页签及快捷入口，零额外构建、零暂存写入。
   - 按文件汇总写出数、总字节以及新增 / 修改 / 恢复原版 / 放弃新增 / 未变数量，区分「成功空集（0 文件 0 B）」与「预检未通过」；支持动作筛选、默认折叠未变项与路径 / 文件名 / SHA-256 搜索。
   - 详情页展示完整 64 位原版与输出 SHA-256、整文件复用或混合重建来源（包含部分 `BASE` 并存与 `Person.bin` 实际通行编号重排）、关联自动合并项与冲突决策，支持单/多冲突精准定位（不默认猜第一项）。
-  - 改选、批量、撤销、重新预检或取消后自动标记过期并清空禁用旧详情、旧定位与各处复制入口（报告、明细、选中项、最终差分与文件详情）；预检摘要与报告统一将 `reverted_paths` 表述为「省略写出」并细分「恢复原版」与「放弃新增」。
-
-### 既有功能 / Core Features (v0.2.0-beta & v0.1.0)
+  - 改选、批量、撤销、重新预检或取消后自动标记过期并清空禁用旧详情、旧定位与各处复制入口；预检摘要与报告统一将 `reverted_paths` 表述为「省略写出」并细分「恢复原版」与「放弃新增」。
 
 - **全局保存与统一 RomFS 导出**：顶部工具栏新增「保存全部」与「统一导出 RomFS…」，支持跨编辑页统一校验、三路合并、原子写入与回滚保护；加载 G0 增量 Mod 时会自动提示沿用各编辑页原有导出入口。
 - **双 Mod 可视化合并工作台（Mod 合并，Beta）**：
@@ -62,7 +74,7 @@
 | **FEFW-Mod-Workbench-…-linux-x86_64.tar.gz** | Linux (glibc 2.35+: Arch, Fedora, Debian 12, Ubuntu 22.04 and newer) — no Python needed. Extract and run `./fefw-mod-workbench`. |
 | FEFW-Mod-Workbench-…-source.zip | macOS / anyone with Python 3.10+: `pip install -r requirements.txt`, then `python mod_viewer.py`. |
 
-**Beta notice:** The Mod Editor / Workbench is **still in Beta**. This release builds on the v0.2.0-beta global save / unified RomFS export and two-Mod three-way merge workbench by adding whole-file manual conflict resolution for plain RomFS resources (with digest verification and independent readback) and a zero-overhead final diff preview inside the preflight report (per-file action totals, full SHA-256 hashes, whole-file vs. merged-rebuild origins, decision links, exact conflict locator, and stale-state guards). Back up your mods before exporting or merging, and verify results in game.
+**Beta notice:** The Mod Editor / Workbench is **still in Beta**. This bugfix release strengthens atomic staged builds and readback verification (including strict Zstd/MSBT byte checks, bidirectional vanilla/project overlap guards, symlink+`..` resolution, and exclusive `mkstemp` temp/rollback files), fixes real-world merge compatibility issues (`Icon_System.arc.zst` + `^q` skill icon fallback with strict blocking on corrupt overrides, and two-phase MSBT auxiliary-section warning passthrough), and completes unapplied-draft protection across Item, Skill, Person, and Map editors (including cross-editor jumps with hidden-filter reset, list-click guards, shortcut actions preserving unapplied equipment-skill drafts, and linked art/legion change prompts). Back up your mods before exporting or merging, and verify results in game.
 
 The interface is in Simplified Chinese. No game data is included: on first start use
 **切换基线…** to pick your own extracted game dump (the original `GameData/`, `Msg/`
