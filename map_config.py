@@ -363,6 +363,7 @@ class MapConfigSession:
 
         self._stages: list[StageInfo] | None = None
         self._edit_seq = 0
+        self._bin_revs: dict[str, int] = {}
         self._exported_project_snapshots: dict[tuple[int, int], dict[str, gb.BinFile]] = {}
         self._export_lock = threading.Lock()
 
@@ -407,6 +408,7 @@ class MapConfigSession:
 
     def mark_bin_dirty(self, rel: str) -> None:
         self._dirty_bins.add(rel)
+        self._bin_revs[rel] = self._bin_revs.get(rel, 0) + 1
         self._edit_seq += 1
 
     def _sync_bin_dirty(self, rel: str) -> None:
@@ -416,6 +418,7 @@ class MapConfigSession:
             self._dirty_bins.discard(rel)
         else:
             self._dirty_bins.add(rel)
+        self._bin_revs[rel] = self._bin_revs.get(rel, 0) + 1
         self._edit_seq += 1
 
     def mark_terrain_dirty(self, terrain_name: str) -> None:
@@ -435,6 +438,7 @@ class MapConfigSession:
             base = self._base_bins.get(rel)
             if cur is not None and base is not None and not gb.diff_bins(base, cur).get("tables"):
                 self._dirty_bins.discard(rel)
+                self._bin_revs[rel] = self._bin_revs.get(rel, 0) + 1
         for fname in list(self._dirty_terrains):
             cur = self._cur_terrains.get(fname)
             base = self._base_terrains.get(fname)

@@ -16,8 +16,10 @@ from mod_ui_widgets import BaseModEditorFrame, ITEM_FILTER_OPTIONS, ItemPickerDi
 class MapConfigEditorFrame(BaseModEditorFrame):
     """Full 3-pane map configuration editor embedded inside ModViewerApp."""
 
-    def __init__(self, master: tk.Misc, palette: dict[str, str], status_cb):
+    def __init__(self, master: tk.Misc, palette: dict[str, str], status_cb, *, on_open_global_ref=None, on_data_changed=None):
         super().__init__(master, palette, status_cb)
+        self._on_open_global_ref = on_open_global_ref
+        self._on_data_changed = on_data_changed
         self.session: mc.MapConfigSession | None = None
         self._stages: list[mc.StageInfo] = []
         self._stage_map: dict[str, mc.StageInfo] = {}
@@ -193,7 +195,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                 if uid in self._unit_rows and self.unit_tree.exists(uid):
                     self.unit_tree.selection_set(uid)
                     self.unit_tree.see(uid)
-                    self._on_unit_select()
+                    self._on_unit_select(force=True)
             chest_key = snap.get("chest_key")
             if chest_key is not None:
                 is_edit, u_idx, cx, cz = chest_key
@@ -231,6 +233,138 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self._u_ride_name_lbl.configure(text=self.session.catalog.ride_name(rid) if rid else "")
 
     # ------------------------------------------------------------------ UI build
+    def _notify_data_changed(self) -> None:
+        if callable(self._on_data_changed):
+            self._on_data_changed()
+
+    def _guard_map_switch_draft(self, action_label: str) -> bool:
+        if not self.has_unapplied_draft():
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的表单修改",
+            f"当前地图/单位表单有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前条目",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True:
+            if (
+                self._cur_stage is not None
+                and self._stage_lv_snapshot is not None
+                and self._snapshot_stage_levels() != self._stage_lv_snapshot
+            ):
+                if not self._apply_stage_levels():
+                    return False
+            if (
+                self._cur_unit is not None
+                and self._unit_form_snapshot is not None
+                and self._snapshot_unit_form() != self._unit_form_snapshot
+            ):
+                if not self._apply_unit_edit():
+                    return False
+            if (
+                self._cur_person is not None
+                and self._person_form_snapshot is not None
+                and self._snapshot_person_form() != self._person_form_snapshot
+            ):
+                if not self._apply_person_edit():
+                    return False
+            if (
+                self._cur_chest is not None
+                and self._cur_chest.get("editable")
+                and self._chest_form_snapshot is not None
+                and self._snapshot_chest_form() != self._chest_form_snapshot
+            ):
+                if not self._update_chest():
+                    return False
+        return True
+
+    def find_stage_by_dispos(self, dispos_name: str) -> mc.StageInfo | None:
+        if not dispos_name:
+            return None
+        return next((s for s in self._stages if s.dispos_name == dispos_name), None)
+
+    def select_stage_unit(self, dispos_name: str, group_name: str = "", row_idx: int | None = None) -> bool:
+        if not self.session:
+            return False
+        st = self.find_stage_by_dispos(dispos_name)
+        if st is None:
+            return False
+        same_stage = self._cur_stage is not None and self._cur_stage.stage_id == st.stage_id
+        same_unit = (
+            same_stage
+            and group_name
+            and row_idx is not None
+            and self._cur_unit is not None
+            and self._cur_unit[0] == group_name
+            and self._cur_unit[1] == row_idx
+        )
+        if same_unit:
+            if self.stage_search.get() and not self.stage_tree.exists(st.stage_id):
+                self.stage_search.set("")
+                self._refresh_stages()
+            if self.stage_tree.exists(st.stage_id):
+                self.stage_tree.selection_set(st.stage_id)
+                self.stage_tree.focus(st.stage_id)
+                self.stage_tree.see(st.stage_id)
+            uid = f"U:{group_name}:{row_idx}"
+            if self.only_enemies.get() and not self.unit_tree.exists(uid):
+                self.only_enemies.set(False)
+                self._refresh_stage_units(redraw_map=True)
+            self._list_subview.set("units")
+            self._on_list_subview_change()
+            self.nb.select(0)
+            if uid in self._unit_rows and self.unit_tree.exists(uid):
+                self.unit_tree.selection_set(uid)
+                self.unit_tree.focus(uid)
+                self.unit_tree.see(uid)
+                return True
+            return False
+        if not self._guard_map_switch_draft(f"跳转至关卡 {st.stage_id}"):
+            return False
+        if self.stage_search.get():
+            self.stage_search.set("")
+            self._refresh_stages()
+        if self.only_enemies.get():
+            self.only_enemies.set(False)
+        if not same_stage:
+            if self.stage_tree.exists(st.stage_id):
+                self.stage_tree.selection_set(st.stage_id)
+                self.stage_tree.focus(st.stage_id)
+                self.stage_tree.see(st.stage_id)
+            self._on_stage_select()
+        else:
+            self._refresh_stage_units(redraw_map=False)
+        self._list_subview.set("units")
+        self._on_list_subview_change()
+        if group_name and row_idx is not None:
+            uid = f"U:{group_name}:{row_idx}"
+            if uid in self._unit_rows and self.unit_tree.exists(uid):
+                self.unit_tree.selection_set(uid)
+                self.unit_tree.focus(uid)
+                self.unit_tree.see(uid)
+                self._on_unit_select()
+                self.nb.select(0)
+                return True
+            return False
+        return True
+
+    def _on_click_global_ref(self) -> None:
+        if self._on_open_global_ref is None:
+            return
+        if self._cur_unit is None:
+            messagebox.showinfo("提示", "请先在关卡中选择一个配置单位，再查询其角色 (PID_) 全局引用。", parent=self)
+            return
+        pid = str(self._cur_unit[2].values.get("個人", "") or "").strip()
+        if not pid:
+            messagebox.showinfo("提示", "当前选中的配置单位未绑定角色 (PID_)。", parent=self)
+            return
+        self._on_open_global_ref(pid)
+
     def _build_ui(self) -> None:
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True)
@@ -263,6 +397,10 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self.stage_lbl = ttk.Label(stage_bar, text="请选择左侧关卡", style="SectionTitle.TLabel")
         self.stage_lbl.pack(side="left")
         self.only_enemies = tk.BooleanVar(value=True)
+        if self._on_open_global_ref is not None:
+            ttk.Button(stage_bar, text="查全局引用", style="Small.TButton", command=self._on_click_global_ref).pack(
+                side="right", padx=(8, 0)
+            )
         ttk.Checkbutton(
             stage_bar, text="仅显示敌方", variable=self.only_enemies,
             command=self._refresh_stage_units,
@@ -609,7 +747,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         if not sel or not self.session:
             return
         st = self._stage_map.get(sel[0])
-        if st is None:
+        if st is None or (self._cur_stage is not None and st.stage_id == self._cur_stage.stage_id):
             return
         self._cur_stage = st
         self._cur_unit = None
@@ -695,11 +833,13 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self._refresh_map_canvas()
         self._update_list_count_lbl()
 
-    def _on_unit_select(self, _e=None) -> None:
+    def _on_unit_select(self, _e=None, *, force: bool = False) -> None:
         sel = self.unit_tree.selection()
         if not sel or sel[0] not in self._unit_rows or not self.session or not self._cur_stage:
             return
         gname, r_idx, row = self._unit_rows[sel[0]]
+        if not force and self._cur_unit is not None and self._cur_unit[0] == gname and self._cur_unit[1] == r_idx:
+            return
         self._cur_unit = (gname, r_idx, row)
         pid = row.values.get("個人", "")
         pname = self.session.catalog.person_name(pid) if pid else "(空位)"
@@ -808,6 +948,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self._refresh_stage_units()
             self._update_dirty_lbl()
             self._set_status(f"已将 {gname}[{r_idx}] 移动到 ({x}, {z})")
+            self._notify_data_changed()
         elif mode == "move_chest":
             if not self._cur_chest or not self._cur_chest.get("editable"):
                 messagebox.showinfo("提示", "请先选中一个「子图可编辑」宝箱，再点击地图移动。")
@@ -878,23 +1019,25 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         if dlg.result is not None:
             self.b_add_drop.set(dlg.result)
 
-    def _apply_stage_levels(self) -> None:
+    def _apply_stage_levels(self) -> bool:
         if not self.session or not self._cur_stage:
-            return
+            return False
         try:
             rel_lv = int(self.st_rel_lv.get())
             abs_lv = int(self.st_abs_lv.get())
             self.session.set_stage_levels(self._cur_stage, rel_lv, abs_lv)
         except ValueError as exc:
-            messagebox.showerror("输入错误", f"关卡等级输入无效：{exc}")
-            return
+            messagebox.showerror("输入错误", f"关卡等级输入无效：{exc}", parent=self)
+            return False
         self._stage_lv_snapshot = self._snapshot_stage_levels()
         self._update_dirty_lbl()
         self._set_status(f"已更新 {self._cur_stage.stage_id} 关卡等级")
+        self._notify_data_changed()
+        return True
 
-    def _apply_unit_edit(self) -> None:
+    def _apply_unit_edit(self) -> bool:
         if not self.session or not self._cur_stage or not self._cur_unit:
-            return
+            return False
         _, _, row = self._cur_unit
         try:
             lv = int(self.u_vars["lv"].get())
@@ -914,8 +1057,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                 if not (-128 <= cv <= 127):
                     raise ValueError(f"坐标 ({lbl_c}, s8) 需在 -128..127 范围内：{cv}")
         except ValueError as exc:
-            messagebox.showerror("输入错误", f"单位配置输入无效：{exc}")
-            return
+            messagebox.showerror("输入错误", f"单位配置输入无效：{exc}", parent=self)
+            return False
         row.values["レベル"] = lv
         row.values["軍"] = army
         row.values["ノーマル"] = diff
@@ -935,10 +1078,12 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self._refresh_stage_units()
         self._update_dirty_lbl()
         self._set_status(f"已更新单位 {row.values.get('個人', '')} 的配置与道具")
+        self._notify_data_changed()
+        return True
 
-    def _apply_person_edit(self) -> None:
+    def _apply_person_edit(self) -> bool:
         if not self.session or not self._cur_stage or not self._cur_unit or self._cur_person is None:
-            return
+            return False
         prow = self._cur_person
         try:
             rel_g = int(self.p_rel_g.get())
@@ -955,8 +1100,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                         raise ValueError(f"属性 ({sk + suf}, s16) 需在 -32768..32767 范围内：{val}")
                     parsed_stats[sk + suf] = val
         except ValueError as exc:
-            messagebox.showerror("输入错误", f"角色模板数值输入无效：{exc}")
-            return
+            messagebox.showerror("输入错误", f"角色模板数值输入无效：{exc}", parent=self)
+            return False
         prow.values["相対成長"] = rel_g
         prow.values["固定成長"] = fix_g
         for k, v in parsed_stats.items():
@@ -968,6 +1113,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self._person_form_snapshot = self._snapshot_person_form()
         self._update_dirty_lbl()
         self._set_status(f"已更新模板 {prow.key} 的强度/技能/掉落")
+        self._notify_data_changed()
+        return True
 
     def _add_chest(self) -> None:
         if not self.session or not self._cur_stage:
@@ -976,34 +1123,37 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             x, z = int(self.c_x.get()), int(self.c_z.get())
             self.session.add_chest(self._cur_stage, x, z, self.c_tid.get())
         except Exception as exc:
-            messagebox.showerror("添加宝箱失败", str(exc))
+            messagebox.showerror("添加宝箱失败", str(exc), parent=self)
             return
         self._refresh_stage_chests()
         self._update_dirty_lbl()
         self._set_status(f"已在 ({x}, {z}) 添加宝箱 {self.c_tid.get()}")
+        self._notify_data_changed()
 
-    def _update_chest(self) -> None:
+    def _update_chest(self) -> bool:
         if not self.session or not self._cur_stage or not self._cur_chest:
-            return
+            return False
         if not self._cur_chest.get("editable"):
-            messagebox.showinfo("提示", "基础地图固有宝箱暂为只读；请直接选中子图宝箱或点击「新增宝箱」。")
-            return
+            messagebox.showinfo("提示", "基础地图固有宝箱暂为只读；请直接选中子图宝箱或点击「新增宝箱」。", parent=self)
+            return False
         try:
             x, z = int(self.c_x.get()), int(self.c_z.get())
             self.session.update_chest(self._cur_stage, self._cur_chest["under_index"], x, z, self.c_tid.get())
         except Exception as exc:
-            messagebox.showerror("更新宝箱失败", str(exc))
-            return
+            messagebox.showerror("更新宝箱失败", str(exc), parent=self)
+            return False
         self._chest_form_snapshot = self._snapshot_chest_form()
         self._refresh_stage_chests()
         self._update_dirty_lbl()
         self._set_status(f"已更新宝箱 -> ({x}, {z}) {self.c_tid.get()}")
+        self._notify_data_changed()
+        return True
 
     def _delete_chest(self) -> None:
         if not self.session or not self._cur_stage or not self._cur_chest:
             return
         if not self._cur_chest.get("editable"):
-            messagebox.showinfo("提示", "基础地图固有宝箱暂不支持直接删除。")
+            messagebox.showinfo("提示", "基础地图固有宝箱暂不支持直接删除。", parent=self)
             return
         self.session.remove_chest(self._cur_stage, self._cur_chest["under_index"])
         self._cur_chest = None
@@ -1011,6 +1161,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self._refresh_stage_chests()
         self._update_dirty_lbl()
         self._set_status("已删除选中的子图宝箱")
+        self._notify_data_changed()
 
     def _run_batch(self) -> None:
         if not self.session:
@@ -1028,6 +1179,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                 messagebox.showinfo("提示", "请先在左侧选择一个关卡。")
                 return
             stage_ids = [self._cur_stage.stage_id]
+        if not self._guard_map_switch_draft("执行批量预设"):
+            return
         rep = self.session.apply_preset(
             stage_ids,
             level_delta=lv_d, stat_add=st_add, stat_scale=st_scale,
@@ -1039,13 +1192,16 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self.st_abs_lv.set(str(self._cur_stage.abs_level))
             self._stage_lv_snapshot = self._snapshot_stage_levels()
         if self._cur_unit:
-            self._on_unit_select()
+            self._on_unit_select(force=True)
+        if self._cur_chest is not None:
+            self._on_chest_select()
         self._update_dirty_lbl()
         msg = (
             f"批量处理完成：关卡 {rep['stages']} 个，扫描敌兵 {rep['enemies']} 名，"
             f"调整模板 {rep['persons_tuned']} 个，新增掉落 {rep['drops_set']} 处"
         )
         self._set_status(msg)
+        self._notify_data_changed()
         messagebox.showinfo("批量预设完成", msg)
 
     def _update_dirty_lbl(self) -> None:

@@ -21,6 +21,7 @@ from typing import Any, Callable
 import g0_plan
 import game_assets as ga
 import job_config as jc
+import mod_ref_index as mri
 from mod_ui_theme import ModernTabs, ScrollablePanel, ScrolledTreeview, SectionCard, style_text_widget
 from mod_ui_widgets import (
     BaseModEditorFrame,
@@ -1037,12 +1038,16 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         on_job_changed: Callable[[], None] | None = None,
         romfs_dir: Path | None = None,
         on_romfs_change: Callable[[Path | None], None] | None = None,
+        on_open_global_ref: Callable[[str], None] | None = None,
+        on_jump_ref: Callable[[mri.RefJumpTarget], Any] | None = None,
     ) -> None:
         super().__init__(parent, palette, set_status, on_romfs_change=on_romfs_change)
         self._on_open_skill = on_open_skill
         self._on_open_item = on_open_item
         self._on_open_person = on_open_person
         self._on_job_changed = on_job_changed
+        self._on_open_global_ref = on_open_global_ref
+        self._on_jump_ref = on_jump_ref
 
         self.session: jc.JobConfigSession | None = None
         self._cur_jid: str | None = None
@@ -1522,6 +1527,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             side="left", padx=(0, 10)
         )
         ttk.Button(btns, text="批量修改…", style="Small.TButton", command=self._open_batch_edit_dialog).pack(side="left")
+        if self._on_open_global_ref is not None:
+            ttk.Button(btns, text="查全局引用", style="Small.TButton", command=self._on_click_global_ref).pack(
+                side="left", padx=(10, 0)
+            )
 
         # 9 Tabs (keeping 全部字段与引用 as the rightmost tab)
         self.tabs = ModernTabs(parent, style="Card.TFrame")
@@ -1535,6 +1544,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.tabs.add(self._tab_skills, text="技能与战技")
         self._tab_cc = self._make_scroll_tab("转职与限制")
         self._tab_mount = self._make_scroll_tab("坐骑与移动")
+        self._tab_mount_panel = self._scroll_panels[-1]
         self._tab_support = self._make_scroll_tab("支援效果")
         self._tab_support_panel = self._scroll_panels[-1]
         self._tab_appearance = self._make_scroll_tab("外观与资源")
@@ -2906,8 +2916,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         paned.add(lo, weight=2)
         lbar = ttk.Frame(lo, style="Card.TFrame")
         lbar.pack(fill="x", pady=(0, 4))
-        ttk.Label(lbar, text="反向引用查询（双击可跳转兵种/角色编辑器）", style="SectionTitle.TLabel").pack(side="left")
+        ttk.Label(lbar, text="反向引用查询（双击可跳转兵种/角色/只读表）", style="SectionTitle.TLabel").pack(side="left")
         ttk.Button(lbar, text="刷新引用", style="Small.TButton", command=self._refresh_refs_tree).pack(side="right")
+        if self._on_open_global_ref is not None:
+            ttk.Button(lbar, text="在全局引用中打开", style="Small.TButton", command=self._on_click_global_ref).pack(
+                side="right", padx=(0, 6)
+            )
 
         ref_wrap = ScrolledTreeview(lo, columns=("table", "key", "field", "detail"), show="tree headings", selectmode="browse")
         ref_wrap.pack(fill="both", expand=True)
@@ -5194,6 +5208,38 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 values=(hit["table"], hit["key"], hit["field"], hit["detail"]),
             )
 
+    def _on_click_global_ref(self) -> None:
+        if self._on_open_global_ref is None:
+            return
+        if not self._cur_jid:
+            messagebox.showinfo("提示", "请先选中一个兵种后再查询全局引用。", parent=self)
+            return
+        self._on_open_global_ref(self._cur_jid)
+
+    def select_ride_by_id(self, rid: str) -> bool:
+        if not self.session or not rid or self.session.find_ride_row(rid) is None:
+            return False
+        if rid == self._cur_ride_id:
+            self.tabs.select(self._tab_mount_panel)
+            return True
+        if not self._guard_ride_draft(f"定位至坐骑 {rid}"):
+            return False
+        self.tabs.select(self._tab_mount_panel)
+        self._populate_ride_editor(rid)
+        return True
+
+    def select_support_group(self, group_name: str) -> bool:
+        if not self.session or not group_name or group_name not in self.session.support_group_names():
+            return False
+        if group_name == self._cur_support_group:
+            self.tabs.select(self._tab_support_panel)
+            return True
+        if not self._guard_support_draft(f"定位至支援组 {group_name}"):
+            return False
+        self.tabs.select(self._tab_support_panel)
+        self._populate_support_group(group_name)
+        return True
+
     def _jump_selected_ref(self) -> None:
         sel = self.refs_tree.selection()
         if not sel:
@@ -5202,10 +5248,34 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not (0 <= idx < len(self._refs_cache)):
             return
         hit = self._refs_cache[idx]
-        if hit["target_mode"] == "job_edit":
+        tmode = hit.get("target_mode", "")
+        if tmode == "job_edit":
             self.select_job_by_id(hit["key"])
-        elif hit["target_mode"] == "person_edit" and self._on_open_person is not None and hit["key"].startswith("PID_"):
-            self._on_open_person(hit["key"])
+        elif tmode == "person_edit":
+            if hit["file"] == "Growth.bin" and hit["table"] == "成長リスト" and self._on_jump_ref is not None:
+                self._on_jump_ref(mri.RefJumpTarget(
+                    mode="person_edit",
+                    subview="growth",
+                    entity_id=hit["key"],
+                    file_rel=hit["file"],
+                    table=hit["table"],
+                    group=hit["key"],
+                    row_key=hit["key"],
+                    field=hit.get("field", ""),
+                ))
+            elif self._on_open_person is not None and hit["key"].startswith("PID_"):
+                self._on_open_person(hit["key"])
+        elif tmode == "browse" and self._on_jump_ref is not None:
+            self._on_jump_ref(mri.RefJumpTarget(
+                mode="browse",
+                subview="",
+                entity_id="",
+                file_rel=hit["file"],
+                table=hit["table"],
+                group="",
+                row_key=hit["key"],
+                field=hit.get("field", ""),
+            ))
 
     # ------------------------------------------------------------------
     # Save & Export actions

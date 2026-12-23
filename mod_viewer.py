@@ -14,6 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
 from item_config_ui import ItemConfigEditorFrame
@@ -24,6 +25,8 @@ from map_config_ui import MapConfigEditorFrame
 import mod_global_save as mgs
 from mod_merge_ui import ModMergeFrame
 import mod_project as mp
+import mod_ref_index as mri
+from mod_ref_ui import GlobalRefBrowserFrame, GlobalRefWindow
 from mod_ui_theme import (
     FONT_PRESETS,
     THEMES,
@@ -134,6 +137,7 @@ MODE_NAV_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
     (
         "数据浏览与对比",
         (
+            ("ref_query", "全局引用查询", "跨表双向引用与精准跳转"),
             ("diff", "Mod 差分对比", "对比 Mod 与基线差异"),
             ("merge", "Mod 合并", "合并两个同基线 Mod 并处理冲突"),
             ("browse", "全量数据浏览", "浏览全部 GameData/*.bin"),
@@ -252,6 +256,7 @@ class ModViewerApp(tk.Tk):
 
         self._diff_cache: dict[str, dict[str, Any]] = {}
         self._bin_cache: dict[Path, gb.BinFile] = {}
+        self._bin_cache_sig: dict[Path, tuple[int, int]] = {}
         self._current_file_rel: str | None = None
         self._current_entries: list[dict[str, Any]] = []
         self._entry_by_iid: dict[str, dict[str, Any]] = {}
@@ -265,7 +270,19 @@ class ModViewerApp(tk.Tk):
         self._bring_front_after_id: str | None = None
         self._topmost_after_id: str | None = None
         self._poll_after_id: str | None = None
+        self._ref_build_after_id: str | None = None
+        self._ref_debounce_after_id: str | None = None
         self._global_g0_blocked_reason: str = ""
+        self._ref_index_mgr: mri.GlobalRefIndexManager | None = None
+        self._ref_asset_resolver: ga.GameAssetResolver | None = None
+        self._ref_query_frame: GlobalRefBrowserFrame | None = None
+        self._ref_window: GlobalRefWindow | None = None
+        self._ref_building: bool = False
+        self._ref_dirty_pending: bool = False
+        self._ref_active_gen: int = 0
+        self._ref_worker_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self._ref_listeners: list[Any] = []
+        self._current_bin_is_mod: bool = False
 
         self._setup_style()
         self._build_ui()
@@ -299,6 +316,10 @@ class ModViewerApp(tk.Tk):
             self._job_editor.apply_theme(self.palette)
         if self._merge_frame is not None:
             self._merge_frame.apply_theme(self.palette)
+        if self._ref_query_frame is not None:
+            self._ref_query_frame.apply_theme(self.palette, self.fonts)
+        if self._ref_window is not None:
+            self._ref_window.apply_theme(self.palette, self.fonts)
         self._sync_nav_state()
 
     def _toggle_sidebar(self) -> None:
@@ -573,11 +594,23 @@ class ModViewerApp(tk.Tk):
         self._cancel_after_id("_bring_front_after_id")
         self._cancel_after_id("_topmost_after_id")
         self._cancel_after_id("_poll_after_id")
+        self._cancel_after_id("_ref_build_after_id")
+        self._cancel_after_id("_ref_debounce_after_id")
+        if self._ref_index_mgr is not None:
+            self._ref_index_mgr.cancel_active_build()
+        if self._ref_window is not None:
+            win = self._ref_window
+            self._ref_window = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
         super().destroy()
 
     # ------------------------------------------------------------------ loading
     def _load_initial(self) -> None:
-        if self._mode.get() in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
+        if self._mode.get() in ("ref_query", "map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
             self._on_mode_change()
         else:
             self._reload()
@@ -888,8 +921,10 @@ class ModViewerApp(tk.Tk):
                 self._map_editor._update_dirty_lbl()
 
         self._bin_cache.clear()
+        self._bin_cache_sig.clear()
         self._diff_cache.clear()
         self._sync_global_action_buttons()
+        self._notify_ref_index_changed(full=False)
         if self._mode.get() == "diff":
             self._reload()
 
@@ -1122,13 +1157,15 @@ class ModViewerApp(tk.Tk):
         self.vanilla_dir = new_van_gd
         self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir, 26)}")
         self._bin_cache.clear()
+        self._bin_cache_sig.clear()
         self._diff_cache.clear()
         self._sync_global_action_buttons()
+        self._sync_ref_roots_and_assets()
         if self._merge_frame is not None:
             self._merge_frame.set_vanilla_dir(self._vanilla_raw_dir)
         if self._mode.get() == "diff":
             self._reload()
-        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge", "ref_query"):
             self._reload()
         return True
 
@@ -1159,13 +1196,15 @@ class ModViewerApp(tk.Tk):
         self.mod_dir = new_mod_dir
         self.mod_lbl.configure(text=f"Mod: {_short_path(self.mod_dir, 26)}")
         self._bin_cache.clear()
+        self._bin_cache_sig.clear()
         self._diff_cache.clear()
         self._sync_global_action_buttons()
+        self._sync_ref_roots_and_assets()
         if self._merge_frame is not None:
             self._merge_frame.set_active_mod_dir(self.mod_dir)
         if self._mode.get() == "diff":
             self._reload()
-        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge"):
+        if self._mode.get() not in ("map_edit", "item_edit", "skill_edit", "job_edit", "person_edit", "merge", "ref_query"):
             self._mode.set("diff")
             self._reload()
         return True
@@ -1203,6 +1242,16 @@ class ModViewerApp(tk.Tk):
             self._job_editor.set_romfs_dir(self._romfs_dir, notify_parent=False)
         if self._merge_frame is not None:
             self._merge_frame.set_romfs_dir(self._romfs_dir)
+        if self._ref_asset_resolver is not None:
+            self._ref_asset_resolver.set_roots(
+                vanilla_root=self._vanilla_raw_dir,
+                mod_root=mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None,
+                romfs_root=self._romfs_dir,
+            )
+            if self._ref_query_frame is not None:
+                self._ref_query_frame.set_asset_resolver(self._ref_asset_resolver)
+            if self._ref_window is not None:
+                self._ref_window.browser.set_asset_resolver(self._ref_asset_resolver)
         return True
 
     def _pick_vanilla(self) -> None:
@@ -1241,6 +1290,31 @@ class ModViewerApp(tk.Tk):
             if self._merge_frame is not None:
                 self._merge_frame.on_hidden()
                 self._merge_frame.pack_forget()
+            if self._ref_query_frame is not None:
+                self._ref_query_frame.pack_forget()
+
+        if mode == "ref_query":
+            _hide_all_editors()
+            if self._ref_query_frame is None:
+                self._ref_query_frame = GlobalRefBrowserFrame(
+                    self._body,
+                    self.palette,
+                    on_jump_target=self.open_reference_target,
+                    on_request_refresh=lambda force=True: self.request_ref_index_build(force_full=force),
+                    on_popout=lambda st: self.open_global_ref_query(popout=True, initial_state=st),
+                    asset_resolver=self._get_ref_asset_resolver(),
+                    status_cb=self.status_var.set,
+                )
+            self._ref_query_frame.pack(fill="both", expand=True)
+            mgr = self.get_ref_index_manager()
+            if mgr.snapshot is not None:
+                self._ref_query_frame.apply_snapshot(mgr.snapshot)
+                self.request_ref_index_build(force_full=False)
+            elif not self._ref_building:
+                self._ref_query_frame.set_building(True, "正在后台构建全局引用索引…")
+                self.request_ref_index_build(force_full=False)
+            self._sync_nav_state()
+            return
 
         if mode == "merge":
             _hide_all_editors()
@@ -1262,7 +1336,13 @@ class ModViewerApp(tk.Tk):
         if mode == "map_edit":
             _hide_all_editors()
             if self._map_editor is None:
-                self._map_editor = MapConfigEditorFrame(self._body, self.palette, self.status_var.set)
+                self._map_editor = MapConfigEditorFrame(
+                    self._body,
+                    self.palette,
+                    self.status_var.set,
+                    on_open_global_ref=self.open_global_ref_query,
+                    on_data_changed=self.notify_editor_data_changed,
+                )
                 self._map_editor.pack(fill="both", expand=True)
                 self._load_map_editor()
             else:
@@ -1280,6 +1360,10 @@ class ModViewerApp(tk.Tk):
                     on_session_saved=self._sync_item_skill_views,
                     romfs_dir=self._romfs_dir,
                     on_romfs_change=self.set_romfs_dir,
+                    on_open_global_ref=self.open_global_ref_query,
+                    on_jump_ref=self.open_reference_target,
+                    ref_index_provider=self._ensure_ref_snapshot_for_inline,
+                    on_data_changed=self.notify_editor_data_changed,
                 )
                 self._item_editor.pack(fill="both", expand=True)
                 self._load_item_editor()
@@ -1298,6 +1382,10 @@ class ModViewerApp(tk.Tk):
                     on_session_saved=self._sync_item_skill_views,
                     romfs_dir=self._romfs_dir,
                     on_romfs_change=self.set_romfs_dir,
+                    on_open_global_ref=self.open_global_ref_query,
+                    on_jump_ref=self.open_reference_target,
+                    ref_index_provider=self._ensure_ref_snapshot_for_inline,
+                    on_data_changed=self.notify_editor_data_changed,
                 )
                 self._skill_editor.pack(fill="both", expand=True)
                 self._load_skill_editor()
@@ -1319,6 +1407,8 @@ class ModViewerApp(tk.Tk):
                     on_job_changed=self._sync_job_views,
                     romfs_dir=self._romfs_dir,
                     on_romfs_change=self.set_romfs_dir,
+                    on_open_global_ref=self.open_global_ref_query,
+                    on_jump_ref=self.open_reference_target,
                 )
                 self._job_editor.pack(fill="both", expand=True)
                 self._load_job_editor()
@@ -1336,6 +1426,8 @@ class ModViewerApp(tk.Tk):
                     self.status_var.set,
                     romfs_dir=self._romfs_dir,
                     on_romfs_change=self.set_romfs_dir,
+                    on_open_global_ref=self.open_global_ref_query,
+                    on_data_changed=self.notify_editor_data_changed,
                 )
                 self._person_editor.pack(fill="both", expand=True)
                 self._load_person_editor()
@@ -1392,12 +1484,476 @@ class ModViewerApp(tk.Tk):
             self._job_editor.refresh_all_views()
         if self._person_editor is not None and self._person_editor.session is not None:
             self._person_editor.refresh_item_skill_references()
+        self._notify_ref_index_changed(full=False)
 
     def _sync_job_views(self) -> None:
         if self._person_editor is not None and self._person_editor.session is not None:
             self._person_editor.refresh_job_references()
         if self._map_editor is not None and self._map_editor.session is not None:
             self._map_editor.refresh_job_references()
+        self._notify_ref_index_changed(full=False)
+
+    # ------------------------------------------------------------------ global ref query & jump routing
+    def _current_sessions_snapshot(self) -> mri.LoadedSessionsSnapshot:
+        return mri.LoadedSessionsSnapshot(
+            item_skill_session=self._shared_item_skill_session,
+            job_session=self._job_editor.session if self._job_editor is not None else None,
+            person_session=self._person_editor.session if self._person_editor is not None else None,
+            map_session=self._map_editor.session if self._map_editor is not None else None,
+        )
+
+    def get_ref_index_manager(self) -> mri.GlobalRefIndexManager:
+        if self._ref_index_mgr is None:
+            self._ref_index_mgr = mri.GlobalRefIndexManager(
+                self._vanilla_raw_dir,
+                self.mod_dir,
+                session_provider=self._current_sessions_snapshot,
+            )
+        return self._ref_index_mgr
+
+    def _get_ref_asset_resolver(self) -> ga.GameAssetResolver:
+        if self._ref_asset_resolver is None:
+            self._ref_asset_resolver = ga.GameAssetResolver(
+                vanilla_root=self._vanilla_raw_dir,
+                mod_root=mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None,
+                romfs_root=self._romfs_dir,
+            )
+        return self._ref_asset_resolver
+
+    def _reset_ref_runtime_state(self, *, clear_views: bool = True) -> None:
+        self._cancel_after_id("_ref_debounce_after_id")
+        self._cancel_after_id("_ref_build_after_id")
+        self._ref_building = False
+        self._ref_dirty_pending = False
+        if self._ref_index_mgr is not None:
+            self._ref_active_gen = self._ref_index_mgr.build_generation
+        else:
+            self._ref_active_gen = 0
+        while True:
+            try:
+                self._ref_worker_queue.get_nowait()
+            except queue.Empty:
+                break
+        if clear_views:
+            if self._ref_query_frame is not None:
+                try:
+                    if self._ref_query_frame.winfo_exists():
+                        self._ref_query_frame.clear_snapshot()
+                except tk.TclError:
+                    pass
+            if self._ref_window is not None:
+                try:
+                    if self._ref_window.winfo_exists():
+                        self._ref_window.browser.clear_snapshot()
+                except tk.TclError:
+                    pass
+            for ed in (self._item_editor, self._skill_editor):
+                if ed is not None and callable(getattr(ed, "on_global_ref_snapshot", None)):
+                    try:
+                        ed.on_global_ref_snapshot(None)
+                    except tk.TclError:
+                        pass
+
+    def _sync_ref_roots_and_assets(self) -> None:
+        if self._ref_asset_resolver is not None:
+            self._ref_asset_resolver.set_roots(
+                vanilla_root=self._vanilla_raw_dir,
+                mod_root=mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None,
+                romfs_root=self._romfs_dir,
+            )
+        if self._ref_index_mgr is not None:
+            changed = self._ref_index_mgr.set_roots(self._vanilla_raw_dir, self.mod_dir)
+            if changed or self._ref_index_mgr.snapshot is None:
+                self._reset_ref_runtime_state(clear_views=bool(changed))
+            need_rebuild = (
+                self._mode.get() == "ref_query"
+                or (self._ref_window is not None and self._ref_window.winfo_exists())
+                or (self._item_editor is not None and self._item_editor.session is not None)
+                or (self._skill_editor is not None and self._skill_editor.session is not None)
+            )
+            if need_rebuild:
+                self.request_ref_index_build(force_full=True)
+
+    def notify_editor_data_changed(self) -> None:
+        """Schedule a debounced incremental ref-index refresh after any editor mutation."""
+        if self._ref_index_mgr is None:
+            return
+        if self._ref_building:
+            self._ref_dirty_pending = True
+            return
+        if self._ref_index_mgr.snapshot is None:
+            return
+        self._cancel_after_id("_ref_debounce_after_id")
+        try:
+            if self.winfo_exists():
+                self._ref_debounce_after_id = self.after(120, self._run_debounced_ref_refresh)
+        except tk.TclError:
+            pass
+
+    def _run_debounced_ref_refresh(self) -> None:
+        self._ref_debounce_after_id = None
+        if self._ref_index_mgr is None or self._ref_index_mgr.snapshot is None:
+            return
+        if self._ref_building:
+            self._ref_dirty_pending = True
+            return
+        self.request_ref_index_build(force_full=False)
+
+    def _notify_ref_index_changed(self, *, full: bool = False) -> None:
+        if self._ref_index_mgr is None:
+            return
+        if self._ref_building:
+            self._ref_dirty_pending = True
+            return
+        if self._ref_index_mgr.snapshot is not None:
+            if full:
+                self._cancel_after_id("_ref_debounce_after_id")
+                self._ref_dirty_pending = False
+                self.request_ref_index_build(force_full=True)
+            else:
+                self.notify_editor_data_changed()
+
+    def _ensure_ref_snapshot_for_inline(self) -> mri.GlobalRefSnapshot | None:
+        mgr = self.get_ref_index_manager()
+        if mgr.snapshot is not None:
+            if (self._ref_dirty_pending or self._ref_debounce_after_id is not None) and not self._ref_building:
+                self._cancel_after_id("_ref_debounce_after_id")
+                self._ref_dirty_pending = False
+                self.request_ref_index_build(force_full=False)
+            return mgr.snapshot
+        if not self._ref_building:
+            self.request_ref_index_build(force_full=False)
+        return None
+
+    def _set_ref_building_ui(self, active: bool, text: str = "") -> None:
+        if self._ref_query_frame is not None:
+            self._ref_query_frame.set_building(active, text)
+        if self._ref_window is not None:
+            try:
+                if self._ref_window.winfo_exists():
+                    self._ref_window.browser.set_building(active, text)
+            except tk.TclError:
+                pass
+
+    def _broadcast_ref_snapshot(self, snap: mri.GlobalRefSnapshot) -> None:
+        if self._ref_query_frame is not None:
+            try:
+                if self._ref_query_frame.winfo_exists():
+                    self._ref_query_frame.apply_snapshot(snap)
+            except tk.TclError:
+                pass
+        if self._ref_window is not None:
+            try:
+                if self._ref_window.winfo_exists():
+                    self._ref_window.browser.apply_snapshot(snap)
+            except tk.TclError:
+                pass
+        for ed in (self._item_editor, self._skill_editor):
+            if ed is not None and callable(getattr(ed, "on_global_ref_snapshot", None)):
+                try:
+                    ed.on_global_ref_snapshot(snap)
+                except tk.TclError:
+                    pass
+        for cb in list(self._ref_listeners):
+            try:
+                cb(snap)
+            except Exception:
+                pass
+
+    def request_ref_index_build(self, *, force_full: bool = False) -> int:
+        mgr = self.get_ref_index_manager()
+        self._ref_building = True
+        self._set_ref_building_ui(True, "正在后台构建全局引用索引…")
+
+        def _on_progress(done: int, total: int, rel: str, gen: int) -> None:
+            # Pure queue push — never call Tk methods from background threads
+            self._ref_worker_queue.put(("progress", (gen, done, total, rel)))
+
+        def _on_done(snap: mri.GlobalRefSnapshot | None, gen: int, err: BaseException | None) -> None:
+            # Pure queue push — never call Tk methods from background threads
+            self._ref_worker_queue.put(("done", (gen, snap, err)))
+
+        gen = mgr.start_async_build(_on_done, _on_progress, force_full=force_full)
+        self._ref_active_gen = gen
+        self._cancel_after_id("_ref_build_after_id")
+        self._ref_build_after_id = self.after(40, self._poll_ref_worker)
+        return gen
+
+    def _poll_ref_worker(self) -> None:
+        self._ref_build_after_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        mgr_gen = self._ref_index_mgr.build_generation if self._ref_index_mgr is not None else -1
+        last_prog: tuple[int, int, str] | None = None
+        while True:
+            try:
+                kind, payload = self._ref_worker_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                gen, done, total, rel = payload
+                if gen == self._ref_active_gen and gen == mgr_gen:
+                    last_prog = (done, total, rel)
+            elif kind == "done":
+                gen, snap, err = payload
+                if gen != self._ref_active_gen or gen != mgr_gen:
+                    continue
+                if snap is not None and snap.generation != mgr_gen:
+                    continue
+                self._ref_building = False
+                if err is not None:
+                    self._set_ref_building_ui(False, f"索引构建失败: {err}")
+                    self.status_var.set(f"全局引用索引构建失败：{err}")
+                    return
+                if snap is None:
+                    continue
+                self._set_ref_building_ui(False, "")
+                self._broadcast_ref_snapshot(snap)
+                st = snap.stats
+                self.status_var.set(
+                    f"全局引用索引就绪（{st.build_mode}）：{st.entity_count} 实体 · {st.parsed_bin_count} .bin · 跳过 {st.skipped_count}"
+                )
+        if self._ref_building:
+            if last_prog is not None:
+                done, total, rel = last_prog
+                self._set_ref_building_ui(True, f"正在扫描 ({done}/{total}): {rel}")
+            self._ref_build_after_id = self.after(40, self._poll_ref_worker)
+        elif self._ref_dirty_pending:
+            self._ref_dirty_pending = False
+            self.request_ref_index_build(force_full=False)
+
+    def open_global_ref_query(
+        self,
+        entity_id: str | None = None,
+        *,
+        popout: bool = False,
+        initial_state: dict[str, Any] | None = None,
+    ) -> None:
+        if popout:
+            if self._ref_window is not None:
+                try:
+                    if self._ref_window.winfo_exists():
+                        self._ref_window.deiconify()
+                        self._ref_window.lift()
+                        self._ref_window.focus_force()
+                        if entity_id:
+                            self._ref_window.browser.focus_entity(entity_id)
+                        return
+                except tk.TclError:
+                    self._ref_window = None
+            state = initial_state
+            if state is None and self._ref_query_frame is not None:
+                state = self._ref_query_frame.export_state()
+            def _on_win_close() -> None:
+                self._ref_window = None
+            self._ref_window = GlobalRefWindow(
+                self,
+                self.palette,
+                on_jump_target=self.open_reference_target,
+                on_request_refresh=lambda force=True: self.request_ref_index_build(force_full=force),
+                on_close=_on_win_close,
+                asset_resolver=self._get_ref_asset_resolver(),
+                initial_state=state,
+            )
+            mgr = self.get_ref_index_manager()
+            if mgr.snapshot is not None:
+                self._ref_window.browser.apply_snapshot(mgr.snapshot)
+            elif not self._ref_building:
+                self._ref_window.browser.set_building(True, "正在后台构建全局引用索引…")
+                self.request_ref_index_build(force_full=False)
+            if entity_id:
+                self._ref_window.browser.focus_entity(entity_id)
+            return
+
+        self._mode.set("ref_query")
+        self._on_mode_change()
+        if self._ref_query_frame is not None and entity_id:
+            self._ref_query_frame.focus_entity(entity_id)
+
+    def _can_fallback_to_browse(self, target: mri.RefJumpTarget) -> bool:
+        return bool(target.file_rel)
+
+    def _fallback_browse_from_target(self, target: mri.RefJumpTarget) -> bool:
+        if not self._can_fallback_to_browse(target):
+            return False
+        return self.open_in_browser(
+            target.file_rel,
+            table_name=target.table or None,
+            group_name=target.group or None,
+            row_key=target.row_key or None,
+            row_idx=target.row_idx,
+            field_name=target.field or None,
+        )
+
+    def open_reference_target(self, target: mri.RefJumpTarget) -> bool:
+        """Unified router for jumping to any editor subview/row or read-only `browse` location."""
+        mode = target.mode
+        sub = target.subview
+        snap = self._ref_index_mgr.snapshot if self._ref_index_mgr is not None else None
+        if mode == "item_edit":
+            if sub == "legion" and self._item_editor is None and snap is not None:
+                lid = target.entity_id or target.row_key
+                target_iid = lid if lid.startswith("IID_G0_Legion_") else f"IID_G0_Legion_{lid}"
+                if target_iid not in snap.entities:
+                    return self._fallback_browse_from_target(target)
+            self._mode.set("item_edit")
+            self._on_mode_change()
+            ed = self._item_editor
+            if ed is None:
+                return False
+            if sub == "shop":
+                return ed.select_shop_row(target.group, target.row_idx if target.row_idx is not None else 0)
+            if sub == "lottery":
+                return ed.select_lottery_row(target.group, target.row_idx if target.row_idx is not None else 0)
+            if sub == "legion":
+                lid = target.entity_id or target.row_key
+                if not ed.has_linked_legion_item(lid):
+                    return self._fallback_browse_from_target(target)
+                return ed.select_legion_by_id(lid)
+            iid = target.entity_id or target.row_key
+            return ed.select_item_by_id(iid)
+
+        if mode == "skill_edit":
+            self._mode.set("skill_edit")
+            self._on_mode_change()
+            ed = self._skill_editor
+            if ed is None:
+                return False
+            if sub == "blessing":
+                return ed.select_blessing_by_id(target.entity_id or target.row_key)
+            return ed.select_skill_by_id(target.entity_id or target.row_key)
+
+        if mode == "job_edit":
+            self._mode.set("job_edit")
+            self._on_mode_change()
+            ed = self._job_editor
+            if ed is None:
+                return False
+            if sub == "ride" or target.table == "乗り物":
+                return ed.select_ride_by_id(target.entity_id or target.row_key)
+            if sub == "support" or target.table in ("支援効果", "支援テーブル"):
+                return ed.select_support_group(target.group or target.entity_id or target.row_key)
+            return ed.select_job_by_id(target.entity_id or target.row_key)
+
+        if mode == "person_edit":
+            if (sub == "growth" or target.table == "成長リスト") and self._person_editor is None and snap is not None:
+                glid = target.group or target.entity_id or target.row_key
+                if glid not in snap.glid_to_pid:
+                    return self._fallback_browse_from_target(target)
+            self._mode.set("person_edit")
+            self._on_mode_change()
+            ed = self._person_editor
+            if ed is None:
+                return False
+            if sub == "growth" or target.table == "成長リスト":
+                glid = target.group or target.entity_id or target.row_key
+                if ed.find_person_for_growth_group(glid) is None:
+                    return self._fallback_browse_from_target(target)
+                return ed.select_growth_group(glid)
+            return ed.select_person_by_id(target.entity_id or target.row_key)
+
+        if mode == "map_edit":
+            disp = target.dispos_name or (Path(target.file_rel).stem if target.file_rel.startswith("Dispos/") else "")
+            if self._map_editor is None and snap is not None and disp not in snap.playable_dispos:
+                return self._fallback_browse_from_target(target)
+            self._mode.set("map_edit")
+            self._on_mode_change()
+            ed = self._map_editor
+            if ed is None:
+                return False
+            if ed.find_stage_by_dispos(disp) is None:
+                return self._fallback_browse_from_target(target)
+            return ed.select_stage_unit(disp, target.group, target.row_idx)
+
+        return self._fallback_browse_from_target(target)
+
+    def _resolve_browse_bin_path(self, file_rel: str) -> tuple[Path | None, bool]:
+        if self.mod_dir is not None:
+            mod_p = self.mod_dir / file_rel
+            if mod_p.is_file():
+                return mod_p, True
+        van_p = self.vanilla_dir / file_rel
+        if van_p.is_file():
+            return van_p, False
+        return None, False
+
+    def open_in_browser(
+        self,
+        file_rel: str,
+        *,
+        table_name: str | None = None,
+        group_name: str | None = None,
+        row_key: str | None = None,
+        row_idx: int | None = None,
+        field_name: str | None = None,
+    ) -> bool:
+        """Open a `.bin` file in `browse` mode (preferring active Mod version) and locate row/field."""
+        rel = Path(file_rel).as_posix()
+        resolved_path, is_mod = self._resolve_browse_bin_path(rel)
+        if resolved_path is None:
+            self.status_var.set(f"未在当前基线或 Mod 目录找到文件：{rel}")
+            return False
+
+        self._mode.set("browse")
+        self._on_mode_change()
+        if self.file_search.get():
+            self.file_search.delete(0, "end")
+        self._search_var.set("")
+        self._filter_status.set("全部")
+        self._refresh_file_tree()
+
+        target_tree_iid = f"bin:{rel}"
+        if self.file_tree.exists(target_tree_iid):
+            self.file_tree.selection_set(target_tree_iid)
+            self.file_tree.focus(target_tree_iid)
+            self.file_tree.see(target_tree_iid)
+
+        self._open_bin_file(resolved_path, file_rel=rel, is_mod_effective=is_mod, refresh_entries=False)
+
+        # Match entry index
+        want_specific_row = bool(row_key) or (row_idx is not None)
+        match_idx: int | None = None
+        for idx, ent in enumerate(self._current_entries):
+            if table_name and ent.get("table") != table_name:
+                continue
+            if group_name is not None and group_name != "" and ent.get("group") != group_name:
+                continue
+            if row_idx is not None and ent.get("row_idx") == row_idx:
+                if not row_key or ent.get("raw_key", ent.get("key")) == row_key:
+                    match_idx = idx
+                    break
+            if row_key and (ent.get("raw_key") == row_key or ent.get("key") == row_key):
+                match_idx = idx
+                break
+        if match_idx is None and not want_specific_row and table_name:
+            for idx, ent in enumerate(self._current_entries):
+                if ent.get("table") == table_name and (not group_name or ent.get("group") == group_name):
+                    match_idx = idx
+                    break
+
+        self._refresh_entry_tree(ensure_entry_idx=match_idx)
+        if want_specific_row and match_idx is None:
+            self.status_var.set(f"已打开 {rel}，但未找到目标记录 ({table_name or ''}/{row_key or row_idx})")
+            return False
+        if match_idx is not None:
+            eiid = f"E:{match_idx}"
+            if self.entry_tree.exists(eiid):
+                self.entry_tree.selection_set(eiid)
+                self.entry_tree.focus(eiid)
+                self.entry_tree.see(eiid)
+                self._selected_entry = self._entry_by_iid.get(eiid)
+                self._render_selected_entry()
+                if field_name:
+                    for fiid in self.field_tree.get_children():
+                        if self.field_tree.item(fiid, "text") == field_name:
+                            self.field_tree.selection_set(fiid)
+                            self.field_tree.focus(fiid)
+                            self.field_tree.see(fiid)
+                            break
+        return True
 
     def _open_skill_in_editor(self, sid: str) -> None:
         self._mode.set("skill_edit")
@@ -1518,6 +2074,9 @@ class ModViewerApp(tk.Tk):
                 if self._merge_frame._mod_a_dir is not None and self._merge_frame._mod_b_dir is not None:
                     self._merge_frame.start_analysis()
             return
+        if mode == "ref_query":
+            self.request_ref_index_build(force_full=True)
+            return
         if mode == "diff" and self.mod_dir and self.mod_dir.is_dir():
             self._loading = True
             self.status_var.set("正在解析并对比 Mod 与原版 GameData/*.bin …")
@@ -1563,6 +2122,12 @@ class ModViewerApp(tk.Tk):
                 self._poll_after_id = self.after(50, self._poll_worker)
             return
         self._bin_cache.update(loaded_bins)
+        for p in loaded_bins:
+            try:
+                st = p.stat()
+                self._bin_cache_sig[p] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._bin_cache_sig.pop(p, None)
         self._on_diff_loaded(results)
 
     def _on_diff_loaded(self, results: dict[str, dict[str, Any]]) -> None:
@@ -1572,9 +2137,23 @@ class ModViewerApp(tk.Tk):
         self.status_var.set(f"Mod 差分解析完成：共扫描 {len(results)} 个 .bin，其中 {changed} 个有变动")
         self._refresh_file_tree()
 
-    def _get_bin(self, path: Path) -> gb.BinFile:
-        if path not in self._bin_cache:
+    def _get_bin(self, path: Path, *, force_reload: bool = False) -> gb.BinFile:
+        sig: tuple[int, int] | None = None
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+        if (
+            force_reload
+            or path not in self._bin_cache
+            or (sig is not None and self._bin_cache_sig.get(path) != sig)
+        ):
             self._bin_cache[path] = gb.read_bin(path)
+            if sig is not None:
+                self._bin_cache_sig[path] = sig
+            else:
+                self._bin_cache_sig.pop(path, None)
         return self._bin_cache[path]
 
     def _ensure_battle_titles(self) -> None:
@@ -1682,17 +2261,30 @@ class ModViewerApp(tk.Tk):
                     desc = f"{len(tables)} 张表改动"
                 self.file_tree.insert("", "end", iid=f"diff:{rel}", text=rel, values=(file_desc, desc))
         elif mode == "browse":
+            self._current_file_rel = None
+            files_map: dict[str, tuple[Path, bool]] = {}
             base = self.vanilla_dir
             if base.is_dir():
                 for p in sorted(base.rglob("*.bin")):
                     if p.name == "Data.bin":
                         continue
                     rel = p.relative_to(base).as_posix()
-                    file_desc = self._describe_file(rel)
-                    if q and q not in rel.lower() and q not in file_desc.lower():
+                    files_map[rel] = (p, False)
+            if self.mod_dir and self.mod_dir.is_dir():
+                for p in sorted(self.mod_dir.rglob("*.bin")):
+                    if p.name == "Data.bin":
                         continue
-                    sz = f"{p.stat().st_size // 1024} KB"
-                    self.file_tree.insert("", "end", iid=f"bin:{p}", text=rel, values=(file_desc, sz))
+                    rel = p.relative_to(self.mod_dir).as_posix()
+                    files_map[rel] = (p, True)
+            for rel in sorted(files_map.keys()):
+                p, is_mod = files_map[rel]
+                file_desc = self._describe_file(rel)
+                if q and q not in rel.lower() and q not in file_desc.lower():
+                    continue
+                sz = f"{p.stat().st_size // 1024} KB"
+                if is_mod:
+                    sz = f"[Mod生效] {sz}"
+                self.file_tree.insert("", "end", iid=f"bin:{rel}", text=rel, values=(file_desc, sz))
         else:
             tdir = self.vanilla_dir / "Terrains"
             if tdir.is_dir():
@@ -1711,7 +2303,14 @@ class ModViewerApp(tk.Tk):
         if iid.startswith("diff:"):
             self._open_diff_file(iid[5:])
         elif iid.startswith("bin:"):
-            self._open_bin_file(Path(iid[4:]))
+            rel = iid[4:]
+            if self._mode.get() == "browse" and self._current_file_rel == rel:
+                return
+            resolved, is_mod = self._resolve_browse_bin_path(rel)
+            if resolved is not None:
+                self._open_bin_file(resolved, file_rel=rel, is_mod_effective=is_mod)
+            elif Path(rel).is_file():
+                self._open_bin_file(Path(rel))
         elif iid.startswith("txt:"):
             self._open_terrain_file(Path(iid[4:]))
 
@@ -1797,8 +2396,17 @@ class ModViewerApp(tk.Tk):
                 "fields": fields, "v_row": vr, "m_row": None, "diff": None,
             })
 
-    def _open_bin_file(self, path: Path) -> None:
-        self.status_var.set(f"正在读取 {path.name} …")
+    def _open_bin_file(
+        self,
+        path: Path,
+        *,
+        file_rel: str | None = None,
+        is_mod_effective: bool = False,
+        refresh_entries: bool = True,
+    ) -> None:
+        self._current_file_rel = file_rel or path.name
+        self._current_bin_is_mod = is_mod_effective
+        self.status_var.set(f"正在读取 {self._current_file_rel} …")
         self.update_idletasks()
         bf = self._get_bin(path)
         entries: list[dict[str, Any]] = []
@@ -1807,7 +2415,8 @@ class ModViewerApp(tk.Tk):
                 for i, r in enumerate(t.rows):
                     entries.append({
                         "table": t.name, "group": "", "status": "数据", "tag": "",
-                        "key": r.key or f"[{i}]", "summary": self._row_hint(r),
+                        "key": r.key or f"[{i}]", "raw_key": r.key or "", "row_idx": i,
+                        "summary": self._row_hint(r),
                         "fields": t.fields, "v_row": None, "m_row": r, "diff": None,
                     })
             else:
@@ -1815,12 +2424,15 @@ class ModViewerApp(tk.Tk):
                     for i, r in enumerate(g.rows):
                         entries.append({
                             "table": t.name, "group": g.name, "status": "数据", "tag": "",
-                            "key": f"{r.key or g.name}[{i}]", "summary": self._row_hint(r),
+                            "key": f"{r.key or g.name}[{i}]", "raw_key": r.key or "", "row_idx": i,
+                            "summary": self._row_hint(r),
                             "fields": t.fields, "v_row": None, "m_row": r, "diff": None,
                         })
         self._current_entries = entries
-        self._refresh_entry_tree()
-        self.status_var.set(f"{path.name}：共 {len(bf.tables)} 张表，{len(entries)} 条记录")
+        if refresh_entries:
+            self._refresh_entry_tree()
+        mod_tag = " [Mod生效版本]" if is_mod_effective else ""
+        self.status_var.set(f"{self._current_file_rel}{mod_tag}：共 {len(bf.tables)} 张表，{len(entries)} 条记录")
 
     def _open_terrain_file(self, path: Path) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1863,7 +2475,7 @@ class ModViewerApp(tk.Tk):
         return ""
 
     # ------------------------------------------------------------------ entry tree
-    def _refresh_entry_tree(self) -> None:
+    def _refresh_entry_tree(self, *, ensure_entry_idx: int | None = None) -> None:
         self.entry_tree.delete(*self.entry_tree.get_children())
         self._entry_by_iid.clear()
         q = self._search_var.get().strip().lower()
@@ -1872,15 +2484,9 @@ class ModViewerApp(tk.Tk):
 
         parent_nodes: dict[tuple[str, str], str] = {}
         shown = 0
-        for idx, ent in enumerate(self._current_entries):
-            if mode == "diff" and want_status != "全部" and ent["status"] != want_status:
-                continue
-            if q:
-                hay = f"{ent['table']} {ent['group']} {ent['key']} {ent['summary']}".lower()
-                if q not in hay:
-                    m_row = ent.get("m_row")
-                    if not (m_row and any(q in str(v).lower() for v in m_row.values.values())):
-                        continue
+        ensured_inserted = False
+
+        def _insert_one(idx: int, ent: dict[str, Any]) -> None:
             t_key = (ent["table"], "")
             if t_key not in parent_nodes:
                 tiid = f"T:{len(parent_nodes)}"
@@ -1902,9 +2508,26 @@ class ModViewerApp(tk.Tk):
                 p_iid, "end", iid=iid, text=ent["key"],
                 values=(ent["status"], ent["summary"]), tags=tags,
             )
-            shown += 1
+
+        for idx, ent in enumerate(self._current_entries):
+            if mode == "diff" and want_status != "全部" and ent["status"] != want_status:
+                continue
+            if q and idx != ensure_entry_idx:
+                hay = f"{ent['table']} {ent['group']} {ent['key']} {ent['summary']}".lower()
+                if q not in hay:
+                    m_row = ent.get("m_row")
+                    if not (m_row and any(q in str(v).lower() for v in m_row.values.values())):
+                        continue
             if mode == "browse" and shown >= 2000:
-                break
+                if ensure_entry_idx is not None and not ensured_inserted and idx == ensure_entry_idx:
+                    _insert_one(idx, ent)
+                    shown += 1
+                    ensured_inserted = True
+                continue
+            _insert_one(idx, ent)
+            shown += 1
+            if idx == ensure_entry_idx:
+                ensured_inserted = True
         self.entry_count_lbl.configure(text=f"显示 {shown} / {len(self._current_entries)} 条")
 
     def _on_entry_select(self, _event=None) -> None:
@@ -1912,7 +2535,7 @@ class ModViewerApp(tk.Tk):
         if not sel:
             return
         ent = self._entry_by_iid.get(sel[0])
-        if ent is None:
+        if ent is None or ent is self._selected_entry:
             return
         self._selected_entry = ent
         self._render_selected_entry()
@@ -1950,7 +2573,8 @@ class ModViewerApp(tk.Tk):
             self.json_text.insert("1.0", json.dumps(obj, ensure_ascii=False, indent=2))
             return
 
-        title = f"{ent['table']}  /  {ent['group'] + ' / ' if ent['group'] else ''}{ent['key']}  [{ent['status']}]"
+        mod_suffix = "  [Mod生效版本]" if (self._mode.get() == "browse" and self._current_bin_is_mod) else ""
+        title = f"{ent['table']}  /  {ent['group'] + ' / ' if ent['group'] else ''}{ent['key']}  [{ent['status']}]{mod_suffix}"
         self.detail_title.configure(text=title)
         v_row: gb.Row | None = ent.get("v_row")
         m_row: gb.Row | None = ent.get("m_row")
@@ -1987,7 +2611,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mod", type=Path, default=None, help="Mod 目录（支持 romfs/、g0-data/ 或 GameData/）")
     parser.add_argument(
         "--mode",
-        choices=("diff", "merge", "browse", "terrain", "map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"),
+        choices=("ref_query", "diff", "merge", "browse", "terrain", "map_edit", "item_edit", "skill_edit", "job_edit", "person_edit"),
         default=None,
         help="启动时直接进入的视图模式",
     )

@@ -358,8 +358,12 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         *,
         romfs_dir: Path | None = None,
         on_romfs_change=None,
+        on_open_global_ref=None,
+        on_data_changed=None,
     ) -> None:
         super().__init__(master, palette, status_cb, on_romfs_change=on_romfs_change)
+        self._on_open_global_ref = on_open_global_ref
+        self._on_data_changed = on_data_changed
         self.session: pc.PersonConfigSession | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
@@ -614,6 +618,36 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_visual_previews()
 
     # ------------------------------------------------------------------ UI Build
+    def _notify_data_changed(self) -> None:
+        if callable(self._on_data_changed):
+            self._on_data_changed()
+
+    def _on_click_global_ref(self) -> None:
+        if self._on_open_global_ref is None:
+            return
+        if not self._cur_pid:
+            messagebox.showinfo("提示", "请先选中一个角色后再查询全局引用。", parent=self)
+            return
+        self._on_open_global_ref(self._cur_pid)
+
+    def find_person_for_growth_group(self, glid: str) -> str | None:
+        if not self.session or not glid:
+            return None
+        pt = self.session.person_table()
+        for r in pt.rows:
+            if str(r.values.get("成長リスト", "") or "") == glid and r.key:
+                return r.key
+        return None
+
+    def select_growth_group(self, glid: str) -> bool:
+        owner = self.find_person_for_growth_group(glid)
+        if owner is None:
+            return False
+        if not self.select_person_by_id(owner):
+            return False
+        self._jump_to_growth_tab()
+        return True
+
     def _build_ui(self) -> None:
         top = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
         top.pack(fill="x")
@@ -702,6 +736,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         act.pack(fill="x", pady=(0, 8))
         ttk.Button(act, text="应用修改", style="Accent.TButton", command=self._apply_edits).pack(side="left")
         ttk.Button(act, text="还原当前角色", style="Small.TButton", command=self._revert_person).pack(side="left", padx=(6, 0))
+        if self._on_open_global_ref is not None:
+            ttk.Button(act, text="查全局引用", style="Small.TButton", command=self._on_click_global_ref).pack(
+                side="left", padx=(8, 0)
+            )
         ttk.Button(act, text="删除新增角色", style="Small.TButton", command=self._delete_person).pack(side="right")
 
         self.nb = ModernTabs(right)
@@ -2317,6 +2355,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_person_list(keep_pid=self._cur_pid)
             self._update_dirty_lbl()
             self._set_status(f"已为 {self._cur_pid} 创建并绑定独立成长表 {grp.name}")
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("创建成长表失败", str(exc), parent=self)
 
@@ -2333,6 +2372,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_growth_list_tree()
             self._update_dirty_lbl()
             self._set_status(f"已还原成长表 {glid}")
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("还原成长表失败", str(exc), parent=self)
 
@@ -2361,6 +2401,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_identity_hints()
             self._refresh_growth_list_tree()
             self._update_dirty_lbl()
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("添加节点失败", str(exc), parent=self)
 
@@ -2396,6 +2437,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_identity_hints()
             self._refresh_growth_list_tree()
             self._update_dirty_lbl()
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("修改节点失败", str(exc), parent=self)
 
@@ -2411,6 +2453,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self._refresh_identity_hints()
         self._refresh_growth_list_tree()
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     def _refresh_raw_cache_for_current(self) -> None:
         if not self.session or not self._cur_pid:
@@ -2492,6 +2535,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         )
         self._populate_person_form(self._cur_pid)
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     def _remove_costume_rule(self) -> None:
         if not self.session or not self._cur_pid:
@@ -2502,6 +2546,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         self.session.remove_costume_restriction(int(sel[0]))
         self._populate_person_form(self._cur_pid)
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     def _edit_raw_field(self) -> None:
         if not self.session or not self._cur_pid:
@@ -2523,6 +2568,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._populate_person_form(self._cur_pid)
             self._refresh_person_list(keep_pid=self._cur_pid)
             self._update_dirty_lbl()
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("字段赋值失败", str(exc), parent=self)
 
@@ -2584,6 +2630,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._rendered_rev = self.session._session_rev
             self._update_dirty_lbl()
             self._set_status(f"已应用角色 {pid} 的修改")
+            self._notify_data_changed()
             return True
         except Exception as exc:
             messagebox.showerror("应用修改失败", str(exc), parent=self)
@@ -2608,6 +2655,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._populate_person_form(self._cur_pid)
             self._update_dirty_lbl()
             self._set_status(f"已新建角色 {res['pid']} (通し番号={res['serial']})")
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("新建角色失败", str(exc), parent=self)
 
@@ -2620,6 +2668,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._refresh_person_list(keep_pid=self._cur_pid)
             self._populate_person_form(self._cur_pid)
             self._update_dirty_lbl()
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("还原失败", str(exc), parent=self)
 
@@ -2635,6 +2684,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             self._person_form_snapshot = None
             self._refresh_person_list()
             self._update_dirty_lbl()
+            self._notify_data_changed()
         except Exception as exc:
             messagebox.showerror("删除失败", str(exc), parent=self)
 
@@ -2648,6 +2698,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             if self._cur_pid:
                 self._refresh_visual_previews()
             self._update_dirty_lbl()
+            self._notify_data_changed()
 
         def _fmt(res: dict[str, Any]) -> str:
             msg = (

@@ -10,6 +10,7 @@ from typing import Any
 import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
+from mod_ref_ui import build_ref_tree_and_raw_tab
 from mod_ui_theme import (
     ModernTabs,
     ScrollablePanel,
@@ -25,7 +26,6 @@ from mod_ui_widgets import (
     SkillPickerDialog,
     TreeThumbHydrator,
     build_entry_grid,
-    build_ref_and_raw_tab,
     filter_raw_fields_tree,
     format_code_combo as _format_code_combo,
     parse_code_combo as _parse_code_combo,
@@ -48,6 +48,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         on_session_saved=None,
         romfs_dir: Path | None = None,
         on_romfs_change=None,
+        on_open_global_ref=None,
+        on_jump_ref=None,
+        ref_index_provider=None,
+        on_data_changed=None,
     ):
         super().__init__(
             master,
@@ -57,6 +61,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             on_romfs_change=on_romfs_change,
         )
         self._on_open_skill = on_open_skill
+        self._on_open_global_ref = on_open_global_ref
+        self._on_jump_ref = on_jump_ref
+        self._ref_index_provider = ref_index_provider
+        self._on_data_changed = on_data_changed
         self.session: ic.ItemConfigSession | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
@@ -120,6 +128,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def apply_theme(self, palette: dict[str, str]) -> None:
         self.p = palette
         self._restyle_canvases(getattr(self, "_item_icon_canvas", None))
+        if hasattr(self, "ref_panel"):
+            self.ref_panel.apply_theme(palette)
         if hasattr(self, "_item_icon_canvas") and self._cur_item_idx is not None:
             self._render_item_icon_preview()
 
@@ -376,6 +386,215 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         return True
 
     # ------------------------------------------------------------------ UI Build
+    def _notify_data_changed(self) -> None:
+        if callable(self._on_data_changed):
+            self._on_data_changed()
+
+    def _guard_any_item_subview_draft(self, action_label: str) -> bool:
+        parts: list[str] = []
+        has_main = self._has_item_main_draft()
+        has_art = self._has_art_draft()
+        has_leg = self._has_legion_draft()
+        has_shop = self._has_shop_draft()
+        has_lot = self._has_lottery_draft()
+        has_val = self._has_val_draft()
+        if has_main:
+            parts.append("道具主表单")
+        if has_art:
+            parts.append(f"关联战技 ({self._cur_art_sid})")
+        if has_leg:
+            parts.append(f"关联军团 ({self._cur_legion_lid})")
+        if has_shop:
+            parts.append(f"商店商品 ({self._cur_shop_group}[{self._cur_shop_idx}])")
+        if has_lot:
+            parts.append(f"抽奖池 ({self._cur_lot_group}[{self._cur_lot_idx}])")
+        if has_val:
+            parts.append("因果价值")
+        if not parts:
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的表单修改",
+            f"当前{'、'.join(parts)}有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前条目",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True:
+            if has_art and not self._apply_art_edit():
+                return False
+            if has_leg and not self._apply_legion_edit():
+                return False
+            if has_main and not self._apply_item_edit():
+                return False
+            if has_shop and not self._apply_shop_edit():
+                return False
+            if has_lot and not self._apply_lottery_edit():
+                return False
+            if has_val and not self._apply_val_edit():
+                return False
+        return True
+
+    def _current_global_ref_id(self) -> str | None:
+        if not self.session:
+            return None
+        sv = self._subview.get()
+        if sv == "shops" and self._cur_shop_group and self._cur_shop_idx is not None:
+            iid = self.s_vars["アイテム"].get().strip()
+            if iid:
+                return iid
+        elif sv == "lottery" and self._cur_lot_group and self._cur_lot_idx is not None:
+            iid = self.l_vars["アイテム"].get().strip()
+            if iid:
+                return iid
+        if self._cur_item_idx is not None:
+            rows = self.session.items_table().rows
+            if 0 <= self._cur_item_idx < len(rows):
+                return rows[self._cur_item_idx].key
+        return None
+
+    def _on_click_global_ref(self) -> None:
+        if self._on_open_global_ref is None:
+            return
+        eid = self._current_global_ref_id()
+        if not eid:
+            messagebox.showinfo("提示", "请先选中一个道具条目后再查询全局引用。", parent=self)
+            return
+        self._on_open_global_ref(eid)
+
+    def select_shop_row(self, group_name: str, row_idx: int) -> bool:
+        if not self.session or not group_name:
+            return False
+        tbl = self.session.shops_table()
+        grp = next((g for g in tbl.groups if g.name == group_name), None) if tbl else None
+        if grp is None or not (0 <= row_idx < len(grp.rows)):
+            return False
+        siid = f"S:{row_idx}"
+        if self._cur_shop_group == group_name and self._cur_shop_idx == row_idx:
+            self._subview.set("shops")
+            self._on_subview_change()
+            if self.shop_grp_tree.exists(group_name):
+                self.shop_grp_tree.selection_set(group_name)
+                self.shop_grp_tree.see(group_name)
+            if self.shop_item_tree.exists(siid):
+                self.shop_item_tree.selection_set(siid)
+                self.shop_item_tree.focus(siid)
+                self.shop_item_tree.see(siid)
+            return True
+        if not self._guard_any_item_subview_draft(f"切换至商店 {group_name}[{row_idx}]"):
+            return False
+        self._subview.set("shops")
+        self._on_subview_change()
+        if self._shop_q.get():
+            self._shop_q.set("")
+        self._refresh_shop_groups()
+        if self.shop_grp_tree.exists(group_name):
+            self.shop_grp_tree.selection_set(group_name)
+            self.shop_grp_tree.see(group_name)
+        self._cur_shop_group = group_name
+        self._refresh_shop_items()
+        if self.shop_item_tree.exists(siid):
+            self.shop_item_tree.selection_set(siid)
+            self.shop_item_tree.focus(siid)
+            self.shop_item_tree.see(siid)
+            self._on_shop_item_select(force=True)
+            return True
+        return False
+
+    def select_lottery_row(self, group_name: str, row_idx: int) -> bool:
+        if not self.session or not group_name:
+            return False
+        tbl = self.session.lottery_table()
+        grp = next((g for g in tbl.groups if g.name == group_name), None) if tbl else None
+        if grp is None or not (0 <= row_idx < len(grp.rows)):
+            return False
+        liid = f"L:{row_idx}"
+        if self._cur_lot_group == group_name and self._cur_lot_idx == row_idx:
+            self._subview.set("lottery")
+            self._on_subview_change()
+            if self.lot_grp_tree.exists(group_name):
+                self.lot_grp_tree.selection_set(group_name)
+                self.lot_grp_tree.see(group_name)
+            if self.lot_item_tree.exists(liid):
+                self.lot_item_tree.selection_set(liid)
+                self.lot_item_tree.focus(liid)
+                self.lot_item_tree.see(liid)
+            return True
+        if not self._guard_any_item_subview_draft(f"切换至抽奖池 {group_name}[{row_idx}]"):
+            return False
+        self._subview.set("lottery")
+        self._on_subview_change()
+        if self._lot_q.get():
+            self._lot_q.set("")
+        self._refresh_lottery_groups()
+        if self.lot_grp_tree.exists(group_name):
+            self.lot_grp_tree.selection_set(group_name)
+            self.lot_grp_tree.see(group_name)
+        self._cur_lot_group = group_name
+        self._refresh_lottery_items()
+        if self.lot_item_tree.exists(liid):
+            self.lot_item_tree.selection_set(liid)
+            self.lot_item_tree.focus(liid)
+            self.lot_item_tree.see(liid)
+            self._on_lottery_item_select(force=True)
+            return True
+        return False
+
+    def has_linked_legion_item(self, lid: str) -> bool:
+        if not self.session or not lid:
+            return False
+        target_iid = lid if lid.startswith("IID_G0_Legion_") else f"IID_G0_Legion_{lid}"
+        return any(r.key == target_iid for r in self.session.items_table().rows)
+
+    def select_legion_by_id(self, lid: str) -> bool:
+        if not self.session or not lid:
+            return False
+        target_iid = lid if lid.startswith("IID_G0_Legion_") else f"IID_G0_Legion_{lid}"
+        if not self.select_item_by_id(target_iid):
+            return False
+        try:
+            self.i_nb.select(self._linked_tab_frame)
+        except Exception:
+            pass
+        return True
+
+    def on_global_ref_snapshot(self, snapshot: Any) -> None:
+        if not self.session or self._cur_item_idx is None or not hasattr(self, "ref_panel"):
+            return
+        rows = self.session.items_table().rows
+        if 0 <= self._cur_item_idx < len(rows):
+            iid = rows[self._cur_item_idx].key
+            if snapshot is None:
+                self._populate_local_fallback_item_refs(iid, note="目录已切换，正在重建全局引用索引（暂显示局部引用）")
+                return
+            self.ref_panel.populate_from_snapshot(iid, snapshot)
+
+    def _populate_local_fallback_item_refs(self, iid: str, note: str) -> None:
+        refs = self.session.find_item_references(iid)
+        self.ref_panel.populate_fallback_lines(
+            iid,
+            [
+                ("商店出售/兑换", refs["shops"]),
+                ("抽奖池", refs["lotteries"]),
+                ("炼成来源", refs["forge_from"]),
+                ("作为修理素材", refs["repair_for"]),
+                ("转换来源", refs["convert_from"]),
+            ],
+            note=note,
+        )
+
+    def _refresh_inline_item_refs(self, iid: str) -> None:
+        if not hasattr(self, "ref_panel") or not self.session:
+            return
+        snap = self._ref_index_provider() if callable(self._ref_index_provider) else None
+        if snap is not None:
+            self.ref_panel.populate_from_snapshot(iid, snap)
+            return
+        self._populate_local_fallback_item_refs(iid, note="正在后台构建全局引用索引（暂显示局部引用）")
+
     def _build_ui(self) -> None:
         top = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
         top.pack(fill="x")
@@ -392,6 +611,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             command=self._on_subview_change,
         ).pack(side="left")
 
+        if self._on_open_global_ref is not None:
+            ttk.Button(top, text="查全局引用", style="Small.TButton", command=self._on_click_global_ref).pack(
+                side="right", padx=(8, 0)
+            )
         self.source_lbl = ttk.Label(top, text="未加载 Item.bin", style="Muted.TLabel")
         self.source_lbl.pack(side="right")
 
@@ -776,6 +999,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
     def _build_item_linked_tab(self) -> None:
         tab = ttk.Frame(self.i_nb, style="TFrame")
+        self._linked_tab_frame = tab
         self.i_nb.add(tab, text="关联与共鸣 (军团/战技/纹章)")
 
         scroll = ScrollablePanel(tab, style="TFrame", padding=8, palette=self.p)
@@ -923,14 +1147,22 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         sb.grid(row=0, column=1, sticky="ns")
 
     def _build_item_raw_tab(self) -> None:
-        self.ref_text, self.raw_field_tree = build_ref_and_raw_tab(
+        self.ref_panel, self.raw_field_tree = build_ref_tree_and_raw_tab(
             self.i_nb,
             "全部字段 & 关联引用",
             self.p,
             self._raw_q,
-            ref_subtitle="商店 / 抽奖池 / 炼成 / 修理 / 转换",
+            ref_subtitle="双向关联 / 商店 / 抽奖池 / 锻造修理 / 关卡敌人 / DLC",
             raw_title="全部原始字段",
+            on_jump_target=self._on_jump_ref,
+            on_open_global=self._on_open_global_ref,
+            on_refresh=lambda: (
+                self._refresh_inline_item_refs(self.session.items_table().rows[self._cur_item_idx].key)
+                if (self.session and self._cur_item_idx is not None)
+                else None
+            ),
         )
+        self.ref_tree = self.ref_panel.tree
 
     # ------------------------------------------------------------------ Shops Pane
     def _build_shops_pane(self) -> None:
@@ -1393,21 +1625,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             preserve_legion_draft=preserve_linked_drafts,
         )
 
-        # Cross-references
-        refs = self.session.find_item_references(row.key)
-        lines = []
-        if refs["shops"]:
-            lines.append("【商店出售/兑换】 " + "；".join(refs["shops"][:12]))
-        if refs["lotteries"]:
-            lines.append("【抽奖池】 " + "；".join(refs["lotteries"][:12]))
-        if refs["forge_from"]:
-            lines.append("【炼成来源】 " + "；".join(refs["forge_from"]))
-        if refs["repair_for"]:
-            lines.append("【作为修理素材】 " + "；".join(refs["repair_for"][:10]))
-        if refs["convert_from"]:
-            lines.append("【转换来源】 " + "；".join(refs["convert_from"]))
-        self.ref_text.delete("1.0", "end")
-        self.ref_text.insert("1.0", "\n".join(lines) if lines else "无其他表引用记录")
+        # Cross-references (clickable global ref Treeview)
+        self._refresh_inline_item_refs(row.key)
 
         # Raw 80 fields table
         v_row = self.session.vanilla_row_for(row.key)
@@ -1627,6 +1846,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             )
         self._update_dirty_lbl()
         self._set_status(f"已更新关联军团 {self._cur_legion_lid} (Legion.bin)")
+        self._notify_data_changed()
         return True
 
     def _apply_art_edit(self) -> bool:
@@ -1657,6 +1877,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self._populate_linked_entity_tab(row, preserve_legion_draft=True)
         self._update_dirty_lbl()
         self._set_status(f"已更新专属战技 {self._cur_art_sid} (Skill.bin)")
+        self._notify_data_changed()
         return True
 
     def _open_art_in_skill_editor(self) -> None:
@@ -1728,6 +1949,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_item_list(keep_iid=f"I:{self._cur_item_idx}")
         self._update_dirty_lbl()
         self._set_status("已" + ("移除" if has_recoil else "恢复") + "无纹章遗产反噬 (-10HP)")
+        self._notify_data_changed()
 
     def _sync_flag_checks_from_entry(self) -> None:
         if self._syncing_flags:
@@ -1883,6 +2105,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._update_dirty_lbl()
         row = self.session.items_table().rows[idx]
         self._set_status(f"已更新道具 {row.key}")
+        self._notify_data_changed()
         return True
 
     def _clone_item(self) -> None:
@@ -1914,6 +2137,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._populate_item_form(new_idx)
         self._update_dirty_lbl()
         self._set_status(f"已克隆创建新道具 {new_key}")
+        self._notify_data_changed()
 
     def _revert_item(self, to_vanilla: bool) -> None:
         if not self.session or self._cur_item_idx is None:
@@ -1926,6 +2150,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._populate_item_form(self._cur_item_idx)
         self._update_dirty_lbl()
         self._set_status("已恢复该道具数值")
+        self._notify_data_changed()
 
     def _delete_item(self) -> None:
         if not self.session or self._cur_item_idx is None:
@@ -1945,6 +2170,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_item_list()
         self._update_dirty_lbl()
         self._set_status(f"已删除 {row.key}")
+        self._notify_data_changed()
 
     # ------------------------------------------------------------------ Shops Actions
     def _refresh_shop_groups(self) -> None:
@@ -1971,6 +2197,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         sel = self.shop_grp_tree.selection()
         if not sel or not self.session:
             return
+        if sel[0] == self._cur_shop_group:
+            return
         self._cur_shop_group = sel[0]
         self._cur_shop_idx = None
         self._shop_form_snapshot = None
@@ -1993,11 +2221,13 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                 values=(r.values.get("値段", 0), r.values.get("在庫数", 0), iid),
             )
 
-    def _on_shop_item_select(self, _e=None) -> None:
+    def _on_shop_item_select(self, _e=None, *, force: bool = False) -> None:
         sel = self.shop_item_tree.selection()
         if not sel or not self.session or not self._cur_shop_group:
             return
         idx = int(sel[0][2:])
+        if not force and idx == self._cur_shop_idx:
+            return
         self._cur_shop_idx = idx
         grp = next(g for g in self.session.shops_table().groups if g.name == self._cur_shop_group)
         r = grp.rows[idx]
@@ -2024,15 +2254,15 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self.s_vars["アイテム"].set(dlg.result)
             self.s_item_lbl.configure(text=self.session.item_name(dlg.result))
 
-    def _apply_shop_edit(self) -> None:
+    def _apply_shop_edit(self) -> bool:
         if not self.session or not self._cur_shop_group or self._cur_shop_idx is None:
-            return
+            return False
         try:
             vals = {k: var.get() for k, var in self.s_vars.items()}
             self.session.update_shop_row(self._cur_shop_group, self._cur_shop_idx, vals)
         except Exception as exc:
-            messagebox.showerror("商店编辑失败", str(exc))
-            return
+            messagebox.showerror("商店编辑失败", str(exc), parent=self)
+            return False
         keep = f"S:{self._cur_shop_idx}"
         self._shop_form_snapshot = self._snapshot_shop_form()
         self._refresh_shop_items()
@@ -2040,6 +2270,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self.shop_item_tree.selection_set(keep)
         self._update_dirty_lbl()
         self._set_status(f"已更新商店 {self._cur_shop_group}[{self._cur_shop_idx}]")
+        self._notify_data_changed()
+        return True
 
     def _add_shop_item(self) -> None:
         if not self.session or not self._cur_shop_group:
@@ -2052,8 +2284,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_shop_items()
         self._refresh_shop_groups()
         self.shop_item_tree.selection_set(f"S:{idx}")
-        self._on_shop_item_select()
+        self._on_shop_item_select(force=True)
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     def _remove_shop_item(self) -> None:
         if not self.session or not self._cur_shop_group or self._cur_shop_idx is None:
@@ -2064,6 +2297,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_shop_items()
         self._refresh_shop_groups()
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     # ------------------------------------------------------------------ Lottery Actions
     def _refresh_lottery_groups(self) -> None:
@@ -2090,6 +2324,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         sel = self.lot_grp_tree.selection()
         if not sel or not self.session:
             return
+        if sel[0] == self._cur_lot_group:
+            return
         self._cur_lot_group = sel[0]
         self._cur_lot_idx = None
         self._lottery_form_snapshot = None
@@ -2113,11 +2349,13 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                 values=(r.values.get("比重", 0), iid, cond),
             )
 
-    def _on_lottery_item_select(self, _e=None) -> None:
+    def _on_lottery_item_select(self, _e=None, *, force: bool = False) -> None:
         sel = self.lot_item_tree.selection()
         if not sel or not self.session or not self._cur_lot_group:
             return
         idx = int(sel[0][2:])
+        if not force and idx == self._cur_lot_idx:
+            return
         self._cur_lot_idx = idx
         grp = next(g for g in self.session.lottery_table().groups if g.name == self._cur_lot_group)
         r = grp.rows[idx]
@@ -2144,15 +2382,15 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self.l_vars["アイテム"].set(dlg.result)
             self.l_item_lbl.configure(text=self.session.item_name(dlg.result))
 
-    def _apply_lottery_edit(self) -> None:
+    def _apply_lottery_edit(self) -> bool:
         if not self.session or not self._cur_lot_group or self._cur_lot_idx is None:
-            return
+            return False
         try:
             vals = {k: var.get() for k, var in self.l_vars.items()}
             self.session.update_lottery_row(self._cur_lot_group, self._cur_lot_idx, vals)
         except Exception as exc:
-            messagebox.showerror("抽奖池编辑失败", str(exc))
-            return
+            messagebox.showerror("抽奖池编辑失败", str(exc), parent=self)
+            return False
         keep = f"L:{self._cur_lot_idx}"
         self._lottery_form_snapshot = self._snapshot_lottery_form()
         self._refresh_lottery_items()
@@ -2160,6 +2398,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             self.lot_item_tree.selection_set(keep)
         self._update_dirty_lbl()
         self._set_status(f"已更新抽奖池 {self._cur_lot_group}[{self._cur_lot_idx}]")
+        self._notify_data_changed()
+        return True
 
     def _add_lottery_item(self) -> None:
         if not self.session or not self._cur_lot_group:
@@ -2172,8 +2412,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_lottery_items()
         self._refresh_lottery_groups()
         self.lot_item_tree.selection_set(f"L:{idx}")
-        self._on_lottery_item_select()
+        self._on_lottery_item_select(force=True)
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     def _remove_lottery_item(self) -> None:
         if not self.session or not self._cur_lot_group or self._cur_lot_idx is None:
@@ -2184,6 +2425,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._refresh_lottery_items()
         self._refresh_lottery_groups()
         self._update_dirty_lbl()
+        self._notify_data_changed()
 
     # ------------------------------------------------------------------ Value & Category
     def _refresh_value_and_category(self) -> None:
@@ -2218,20 +2460,22 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self.v_scrap.set(str(r.values.get("廃棄因果値", 0)))
         self._val_form_snapshot = self._snapshot_val_form()
 
-    def _apply_val_edit(self) -> None:
+    def _apply_val_edit(self) -> bool:
         if not self.session or self._cur_val_idx is None:
-            return
+            return False
         try:
             self.session.update_value_row(self._cur_val_idx, int(self.v_req.get()), int(self.v_scrap.get()))
         except Exception as exc:
-            messagebox.showerror("修改失败", str(exc))
-            return
+            messagebox.showerror("修改失败", str(exc), parent=self)
+            return False
         keep = f"V:{self._cur_val_idx}"
         self._val_form_snapshot = self._snapshot_val_form()
         self._refresh_value_and_category()
         if self.val_tree.exists(keep):
             self.val_tree.selection_set(keep)
         self._update_dirty_lbl()
+        self._notify_data_changed()
+        return True
 
     # ------------------------------------------------------------------ Dirty & Export
     def _update_dirty_lbl(self) -> None:

@@ -10,6 +10,7 @@ from typing import Any
 import game_assets as ga
 import gamedata_bin as gb
 import item_config as ic
+from mod_ref_ui import build_ref_tree_and_raw_tab
 from mod_ui_theme import (
     ModernTabs,
     ScrollablePanel,
@@ -25,7 +26,6 @@ from mod_ui_widgets import (
     SkillPickerDialog,
     TreeThumbHydrator,
     build_entry_grid,
-    build_ref_and_raw_tab,
     filter_raw_fields_tree,
     format_code_combo as _format_code_combo,
     parse_code_combo as _parse_code_combo,
@@ -50,6 +50,10 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         on_session_saved=None,
         romfs_dir: Path | None = None,
         on_romfs_change=None,
+        on_open_global_ref=None,
+        on_jump_ref=None,
+        ref_index_provider=None,
+        on_data_changed=None,
     ):
         super().__init__(
             master,
@@ -58,6 +62,10 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             on_session_saved=on_session_saved,
             on_romfs_change=on_romfs_change,
         )
+        self._on_open_global_ref = on_open_global_ref
+        self._on_jump_ref = on_jump_ref
+        self._ref_index_provider = ref_index_provider
+        self._on_data_changed = on_data_changed
         self.session: ic.ItemConfigSession | None = None
         self.asset_resolver = ga.GameAssetResolver(romfs_root=romfs_dir)
 
@@ -291,6 +299,112 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         return False
 
     # ------------------------------------------------------------------ UI Build
+    def _notify_data_changed(self) -> None:
+        if callable(self._on_data_changed):
+            self._on_data_changed()
+
+    def _guard_blessing_switch_draft(self, action_label: str) -> bool:
+        if not (
+            self.session
+            and self._cur_blessing_key
+            and self._blessing_form_snapshot is not None
+            and self._snapshot_blessing_form() != self._blessing_form_snapshot
+        ):
+            return True
+        ans = messagebox.askyesnocancel(
+            "存在未应用的加护修改",
+            f"当前神像加护 ({self._cur_blessing_key}) 有尚未应用的修改。\n"
+            f"在「{action_label}」前是否先应用这些修改？\n\n"
+            "• 是：先应用当前修改再继续\n"
+            "• 否：放弃当前草稿并继续\n"
+            "• 取消：留在当前条目",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True and not self._apply_blessing_edit():
+            return False
+        return True
+
+    def select_blessing_by_id(self, key: str) -> bool:
+        if not self.session or not key:
+            return False
+        bt = self.session.skill_blessing_table()
+        if bt is None or not any(r.key == key for r in bt.rows):
+            return False
+        if self._cur_blessing_key == key:
+            self._subview.set("blessings")
+            self._on_subview_change()
+            if self.blessing_tree.exists(key):
+                self.blessing_tree.selection_set(key)
+                self.blessing_tree.focus(key)
+                self.blessing_tree.see(key)
+            return True
+        if not self._guard_blessing_switch_draft(f"切换至加护 {key}"):
+            return False
+        self._subview.set("blessings")
+        self._on_subview_change()
+        self._refresh_blessing_list()
+        if self.blessing_tree.exists(key):
+            self.blessing_tree.selection_set(key)
+            self.blessing_tree.focus(key)
+            self.blessing_tree.see(key)
+            self._on_blessing_select(force=True)
+            return True
+        return False
+
+    def _on_click_global_ref(self) -> None:
+        if self._on_open_global_ref is None or not self.session:
+            return
+        eid = None
+        if self._subview.get() == "blessings" and self._cur_blessing_key:
+            bt = self.session.skill_blessing_table()
+            row = next((r for r in bt.rows if r.key == self._cur_blessing_key), None) if bt else None
+            if row is not None:
+                eid = str(row.values.get("レベル１", "") or "") or None
+        if not eid and self._cur_skill_idx is not None:
+            tbl = self.session.skill_table()
+            if tbl is not None and 0 <= self._cur_skill_idx < len(tbl.rows):
+                eid = tbl.rows[self._cur_skill_idx].key
+        if not eid:
+            messagebox.showinfo("提示", "请先选中一个特技条目后再查询全局引用。", parent=self)
+            return
+        self._on_open_global_ref(eid)
+
+    def on_global_ref_snapshot(self, snapshot: Any) -> None:
+        if not self.session or self._cur_skill_idx is None or not hasattr(self, "s_ref_panel"):
+            return
+        tbl = self.session.skill_table()
+        if tbl is not None and 0 <= self._cur_skill_idx < len(tbl.rows):
+            sid = tbl.rows[self._cur_skill_idx].key
+            if snapshot is None:
+                self._populate_local_fallback_skill_refs(sid, note="目录已切换，正在重建全局引用索引（暂显示局部引用）")
+                return
+            self.s_ref_panel.populate_from_snapshot(sid, snapshot)
+
+    def _populate_local_fallback_skill_refs(self, sid: str, note: str) -> None:
+        refs = self.session.find_skill_references(sid)
+        self.s_ref_panel.populate_fallback_lines(
+            sid,
+            [
+                ("关联道具/武器/特技书 (Item.bin)", refs["items"]),
+                ("关联军团 (Legion.bin)", refs["legions"]),
+                ("关联角色 (Person.bin)", refs["persons"]),
+                ("被其他特技引用 (Skill.bin)", refs["skills"]),
+                ("神像加护 (加護)", refs["blessings"]),
+            ],
+            note=note,
+        )
+
+    def _refresh_inline_skill_refs(self, sid: str) -> None:
+        if not hasattr(self, "s_ref_panel") or not self.session:
+            return
+        snap = self._ref_index_provider() if callable(self._ref_index_provider) else None
+        if snap is not None:
+            self.s_ref_panel.populate_from_snapshot(sid, snap)
+            return
+        self._populate_local_fallback_skill_refs(sid, note="正在后台构建全局引用索引（暂显示局部引用）")
+
     def _build_ui(self) -> None:
         top = ttk.Frame(self, style="Section.TFrame", padding=(12, 8))
         top.pack(fill="x")
@@ -307,6 +421,10 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             command=self._on_subview_change,
         ).pack(side="left")
 
+        if self._on_open_global_ref is not None:
+            ttk.Button(top, text="查全局引用", style="Small.TButton", command=self._on_click_global_ref).pack(
+                side="right", padx=(8, 0)
+            )
         self.source_lbl = ttk.Label(top, text="未加载 Skill.bin", style="Muted.TLabel")
         self.source_lbl.pack(side="right")
 
@@ -859,14 +977,22 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             ).pack(side="left", padx=(0, 6))
 
     def _build_skill_raw_tab(self) -> None:
-        self.s_ref_text, self.s_raw_tree = build_ref_and_raw_tab(
+        self.s_ref_panel, self.s_raw_tree = build_ref_tree_and_raw_tab(
             self.s_nb,
             "全部 157 字段 & 关联引用",
             self.p,
             self._s_raw_q,
-            ref_subtitle="道具 / 军团 / 角色 / 特技 / 加护",
+            ref_subtitle="双向关联 / 道具 / 军团 / 角色 / 特技 / 加护 / DLC",
             raw_title="全部 157 字段明细",
+            on_jump_target=self._on_jump_ref,
+            on_open_global=self._on_open_global_ref,
+            on_refresh=lambda: (
+                self._refresh_inline_skill_refs(self.session.skill_table().rows[self._cur_skill_idx].key)
+                if (self.session and self._cur_skill_idx is not None and self.session.skill_table() is not None)
+                else None
+            ),
         )
+        self.s_ref_tree = self.s_ref_panel.tree
 
     # ------------------------------------------------------------------ Ranges Pane
     def _build_ranges_pane(self) -> None:
@@ -1037,6 +1163,8 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
 
     def apply_theme(self, palette: dict[str, str], _fonts=None) -> None:
         self.p = palette
+        if hasattr(self, "s_ref_panel"):
+            self.s_ref_panel.apply_theme(palette)
         self._restyle_canvases(
             getattr(self, "range_canvas", None),
             getattr(self, "_skill_icon_canvas", None),
@@ -1329,20 +1457,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
 
     def _populate_skill_raw_tab(self, tbl: gb.Table, row: gb.Row) -> None:
         assert self.session is not None
-        refs = self.session.find_skill_references(row.key)
-        lines: list[str] = []
-        if refs["items"]:
-            lines.append("【关联道具/武器/特技书 (Item.bin)】 " + "；".join(refs["items"][:12]))
-        if refs["legions"]:
-            lines.append("【关联军团 (Legion.bin)】 " + "；".join(refs["legions"][:10]))
-        if refs["persons"]:
-            lines.append("【关联角色 (Person.bin)】 " + "；".join(refs["persons"][:10]))
-        if refs["skills"]:
-            lines.append("【被其他特技引用 (Skill.bin)】 " + "；".join(refs["skills"][:12]))
-        if refs["blessings"]:
-            lines.append("【神像加护 (加護)】 " + "；".join(refs["blessings"]))
-        self.s_ref_text.delete("1.0", "end")
-        self.s_ref_text.insert("1.0", "\n".join(lines) if lines else "无其他表引用记录")
+        self._refresh_inline_skill_refs(row.key)
 
         v_row = self.session.vanilla_skill_row_for(row.key)
         self._s_raw_cache = []
@@ -1530,6 +1645,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._rendered_rev = self.session._session_rev
         self._update_dirty_lbl()
         self._set_status(f"已更新特技 {row.key}")
+        self._notify_data_changed()
         return True
 
     def _clone_skill(self) -> None:
@@ -1571,6 +1687,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._rendered_rev = self.session._session_rev
         self._update_dirty_lbl()
         self._set_status(f"已克隆创建新特技 {new_key}")
+        self._notify_data_changed()
 
     def _revert_skill(self, to_vanilla: bool) -> None:
         if not self.session or self._cur_skill_idx is None:
@@ -1584,6 +1701,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._rendered_rev = self.session._session_rev
         self._update_dirty_lbl()
         self._set_status("已恢复该特技数值")
+        self._notify_data_changed()
 
     def _delete_skill(self) -> None:
         if not self.session or self._cur_skill_idx is None:
@@ -1605,6 +1723,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._rendered_rev = self.session._session_rev
         self._update_dirty_lbl()
         self._set_status(f"已删除 {row.key}")
+        self._notify_data_changed()
 
     # ------------------------------------------------------------------ Ranges Actions
     def _refresh_range_list(self) -> None:
@@ -1698,14 +1817,14 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._cur_range_grid.pop()
         self._draw_range_canvas()
 
-    def _apply_range_edit(self) -> None:
+    def _apply_range_edit(self) -> bool:
         if not self.session or not self._cur_range_name or not self._cur_range_grid:
-            return
+            return False
         try:
             self.session.update_range_group(self._cur_range_name, self._cur_range_grid)
         except Exception as exc:
             messagebox.showerror("保存范围失败", str(exc), parent=self)
-            return
+            return False
         keep = self._cur_range_name
         self._range_grid_snapshot = self._snapshot_range_grid()
         self._refresh_range_list()
@@ -1713,6 +1832,8 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             self.range_tree.selection_set(keep)
         self._update_dirty_lbl()
         self._set_status(f"已更新范围矩阵 {self._cur_range_name} (Skill.bin)")
+        self._notify_data_changed()
+        return True
 
     # ------------------------------------------------------------------ Blessings Actions
     def _refresh_blessing_list(self) -> None:
@@ -1811,9 +1932,11 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
                 if sid:
                     _render_linked_skill_block(lv_lbl, sid, f"所需侍奉经验: {req_exp}")
 
-    def _on_blessing_select(self, _e=None) -> None:
+    def _on_blessing_select(self, _e=None, *, force: bool = False) -> None:
         sel = self.blessing_tree.selection()
         if not sel or not self.session:
+            return
+        if not force and sel[0] == self._cur_blessing_key:
             return
         bt = self.session.skill_blessing_table()
         if bt is None:
@@ -1843,9 +1966,9 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         if dlg.result is not None:
             self.b_vars[field_name].set(dlg.result)
 
-    def _apply_blessing_edit(self) -> None:
+    def _apply_blessing_edit(self) -> bool:
         if not self.session or not self._cur_blessing_key:
-            return
+            return False
         try:
             self.session.update_blessing_row(
                 self._cur_blessing_key,
@@ -1853,15 +1976,17 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             )
         except Exception as exc:
             messagebox.showerror("保存加护失败", str(exc), parent=self)
-            return
+            return False
         keep = self._cur_blessing_key
         self._blessing_form_snapshot = self._snapshot_blessing_form()
         self._refresh_blessing_list()
         if self.blessing_tree.exists(keep):
             self.blessing_tree.selection_set(keep)
-            self._on_blessing_select()
+            self._on_blessing_select(force=True)
         self._update_dirty_lbl()
         self._set_status(f"已更新神像加护 {self._cur_blessing_key} (Skill.bin)")
+        self._notify_data_changed()
+        return True
 
     # ------------------------------------------------------------------ DLC Read-Only Actions
     def _refresh_dlc_list(self) -> None:

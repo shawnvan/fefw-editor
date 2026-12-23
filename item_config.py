@@ -622,17 +622,76 @@ class ItemConfigSession(skc.SkillSessionMixin):
         self._live_companion_bins_provider: Any = None
         self._load_persons()
 
-        self._item_dirty = False
-        self._msg_dirty = False
-        self._legion_dirty = False
-        self._skill_dirty = False
-        self._skill_msg_dirty = False
+        self._file_revs: dict[str, int] = {}
+        self._item_dirty_flag = False
+        self._msg_dirty_flag = False
+        self._legion_dirty_flag = False
+        self._skill_dirty_flag = False
+        self._skill_msg_dirty_flag = False
         self._deleted_skill_ids: set[str] = set()
         self._base_disk_sha: dict[str, str | None] = self._snapshot_base_disk_shas()
         self._session_rev = 1
         self._exported_romfs_files: dict[tuple[int, int], dict[str, str | None]] = {}
         self._exported_project_files: dict[tuple[int, int], dict[str, str | None]] = {}
         self._own_deleted_project_keys: dict[tuple[int, int], dict[str, str]] = {}
+
+    def _bump_file_rev(self, rel: str) -> None:
+        self._file_revs[rel] = self._file_revs.get(rel, 0) + 1
+
+    @property
+    def _item_dirty(self) -> bool:
+        return self._item_dirty_flag
+
+    @_item_dirty.setter
+    def _item_dirty(self, value: bool) -> None:
+        nv = bool(value)
+        if nv or nv != self._item_dirty_flag:
+            self._bump_file_rev("Item.bin")
+        self._item_dirty_flag = nv
+
+    @property
+    def _legion_dirty(self) -> bool:
+        return self._legion_dirty_flag
+
+    @_legion_dirty.setter
+    def _legion_dirty(self, value: bool) -> None:
+        nv = bool(value)
+        if nv or nv != self._legion_dirty_flag:
+            self._bump_file_rev("Legion.bin")
+        self._legion_dirty_flag = nv
+
+    @property
+    def _skill_dirty(self) -> bool:
+        return self._skill_dirty_flag
+
+    @_skill_dirty.setter
+    def _skill_dirty(self, value: bool) -> None:
+        nv = bool(value)
+        if nv or nv != self._skill_dirty_flag:
+            self._bump_file_rev("Skill.bin")
+        self._skill_dirty_flag = nv
+
+    @property
+    def _msg_dirty(self) -> bool:
+        return self._msg_dirty_flag
+
+    @_msg_dirty.setter
+    def _msg_dirty(self, value: bool) -> None:
+        nv = bool(value)
+        if nv or nv != self._msg_dirty_flag:
+            self._bump_file_rev("Item.msbt.zst")
+        self._msg_dirty_flag = nv
+
+    @property
+    def _skill_msg_dirty(self) -> bool:
+        return self._skill_msg_dirty_flag
+
+    @_skill_msg_dirty.setter
+    def _skill_msg_dirty(self, value: bool) -> None:
+        nv = bool(value)
+        if nv or nv != self._skill_msg_dirty_flag:
+            self._bump_file_rev("Skill.msbt.zst")
+        self._skill_msg_dirty_flag = nv
 
     @staticmethod
     def _load_json(path: Path) -> dict[str, Any]:
