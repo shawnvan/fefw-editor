@@ -243,6 +243,9 @@ class GlobalRefBrowserFrame(ttk.Frame):
 
         summary_card = ttk.Frame(mid, style="Card.TFrame", padding=(6, 6))
         summary_card.pack(fill="x", pady=(0, 8))
+        self.shared_banner = SharedTemplateBanner(summary_card)
+        self.shared_banner.on_jump = self._on_jump_target
+        self.shared_banner.pack(side="bottom", fill="x")
 
         self._icon_canvas = tk.Canvas(
             summary_card,
@@ -437,6 +440,7 @@ class GlobalRefBrowserFrame(ttk.Frame):
         self._cancel_after("_search_after_id")
         self._cancel_after("_tree_filter_after_id")
         self._snapshot = None
+        self.shared_banner.refresh(None, "")
         self._cur_result = None
         self._hit_by_iid.clear()
         try:
@@ -682,9 +686,20 @@ class GlobalRefBrowserFrame(ttk.Frame):
         self.detail_text.delete("1.0", "end")
         self.detail_text.configure(state="disabled")
 
+    def show_guard_hits(self, target, hits):
+        """Show template results without treating a range or learnset as a Phase 1 entity."""
+        self._cur_result = mri.EntityQueryResult(None, target, (), (), hits, hits)
+        self._sum_title_lbl.configure(text=target)
+        self._sum_stats_lbl.configure(text=f"本次影响 · {len(hits)} 处")
+        self._sum_layer_lbl.configure(text="")
+        self._sum_id_lbl.configure(text="修改或删除前快照")
+        self._open_editor_btn.configure(state="disabled")
+        self._render_ref_tree()
+
     def _show_entity_or_msbt(self, key: str) -> None:
         if self._snapshot is None:
             return
+        self.shared_banner.refresh(self._snapshot, key)
         prev_key = self._cur_entity_id or self._cur_msbt_key
         prev_hit_sig = (
             self._hit_identity_key(self._cur_hit)
@@ -1199,3 +1214,388 @@ def build_ref_tree_and_raw_tab(
     raw_tree.column("current", width=240, minwidth=140)
     raw_tree.tag_configure("changed", foreground=palette["modified"])
     return ref_panel, raw_tree
+
+
+# Guard dialogs only return decisions. Navigation and writes happen after grab release.
+from dataclasses import dataclass
+from tkinter import messagebox
+import mod_ref_guard as guard
+
+
+@dataclass(frozen=True)
+class GuardDecision:
+    action: str = "cancel"
+    target: mri.RefJumpTarget | None = None
+    mute: bool = False
+
+
+class _GuardDialog(tk.Toplevel):
+    def __init__(self, parent, title, headline, hits):
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        try:
+            _bg = ttk.Style(self).lookup("TFrame", "background")
+            if _bg:
+                self.configure(bg=_bg)
+        except Exception:
+            pass
+        self.result = GuardDecision()
+        self.hits = hits
+        self.offset = 0
+        self.groups = {}
+        self.mute = tk.BooleanVar(self)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.header = ttk.Label(self, text=headline, padding=12, wraplength=760)
+        self.header.pack(fill="x")
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=12)
+        self.tree = ttk.Treeview(body, columns=("field", "layer", "mode"), height=14)
+        scroll = ttk.Scrollbar(body, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        for col, name, width in (("#0", "文件 / 分组 / 对象", 396), ("field", "字段", 140),
+                                 ("layer", "来源", 112), ("mode", "类型", 86)):
+            self.tree.heading(col, text=name)
+            self.tree.column(col, width=width)
+        self.tree.bind("<Double-1>", self.jump)
+        self.tree.bind("<Return>", self.jump)
+        self.more = ttk.Button(self, command=self.load_more)
+        self.more.pack()
+        self.load_more()
+        self.bar = ttk.Frame(self, padding=10)
+        self.bar.pack(fill="x")
+        self.button("取消", "cancel")
+        self.global_btn = self.button("在全局引用中展开", "open_global")
+
+    def button(self, label, action):
+        btn = ttk.Button(self.bar, text=label, command=lambda: self.finish(action))
+        btn.pack(side="right", padx=4)
+        return btn
+
+    def load_more(self):
+        stop = min(len(self.hits), self.offset + 100)
+        for i in range(self.offset, stop):
+            h = self.hits[i]
+            group = (h.direction, h.category)
+            if group not in self.groups:
+                self.groups[group] = self.tree.insert("", "end", open=True,
+                    text=("共享 · " if h.direction == "shared" else "引用 · ") + h.category)
+            self.tree.insert(self.groups[group], "end", iid=str(i),
+                text=f"{h.file_rel} / {h.group} / {h.row_key} #{h.row_idx}",
+                values=(h.field, _LAYER_BADGE_TEXT.get(h.source_layer, h.source_layer),
+                        "只读" if h.is_readonly_or_dlc else "托管"))
+        self.offset = stop
+        if stop == len(self.hits):
+            self.more.pack_forget()
+        else:
+            self.more.configure(text=f"加载更多（{stop}/{len(self.hits)}）")
+
+    def finish(self, action, target=None):
+        self.result = GuardDecision(action, target, action == "apply" and self.mute.get())
+        self.destroy()
+
+    def jump(self, event):
+        iid = self.tree.identify_row(event.y) if event.keysym != "Return" else self.tree.focus()
+        if iid.isdecimal():
+            self.finish("jump", self.hits[int(iid)].jump_target)
+
+    def show(self):
+        previous = self.grab_current()
+        self.deiconify()
+        self.wait_visibility()
+        self.grab_set()
+        self.wait_window()
+        if previous and previous.winfo_exists():
+            previous.grab_set()
+        return self.result
+
+
+class ImpactPreviewDialog(_GuardDialog):
+    def __init__(self, parent, report):
+        self.report = report
+        counts = report.summary_counts
+        title = f"{report.target} · {counts['fields']} 处字段，影响 {counts['objects']} 个对象"
+        super().__init__(parent, "修改影响预览", title, report.impacted_hits)
+        self.confirm = self.button("确认应用", "apply")
+        if report.is_shared_mutation:
+            self.header.configure(foreground="#c04832", text=title + "\n" + "  ".join(
+                a.title + ("（" + a.fork_blocked_reason + "）" if a.fork_blocked_reason else "")
+                for a in report.shared_alerts))
+            self.fork_button = self.button("创建独立副本并应用", "fork_and_apply")
+            if not all(a.fork_supported for a in report.shared_alerts):
+                self.fork_button.configure(state="disabled")
+        elif report.can_mute:
+            ttk.Checkbutton(self.bar, text="本次会话不再提示普通引用预览", variable=self.mute).pack(side="left")
+
+
+class DeleteDependencyDialog(_GuardDialog):
+    def __init__(self, parent, report):
+        blocked = bool(report.managed_blockers or report.scan_failed)
+        title = "必须先解除托管引用" if blocked else "高危：强制删除可能导致只读文件断链"
+        super().__init__(parent, "删除依赖检查", f"{report.target} · {title}",
+                         report.managed_blockers + report.readonly_warnings)
+        self.header.configure(foreground="#c04832", text=self.header.cget("text") + "\n" + "\n".join(report.unknown))
+        self.accept = tk.BooleanVar(self)
+        self.delete = self.button("禁止删除" if blocked else "强制删除", "delete")
+        self.delete.configure(state="disabled")
+        if not blocked:
+            ttk.Checkbutton(self.bar, text="我已了解只读文件可能断链，仍强制删除",
+                variable=self.accept, command=lambda: self.delete.configure(
+                    state="normal" if self.accept.get() else "disabled")).pack(side="left")
+
+
+class SharedTemplateBanner(ttk.Frame):
+    def __init__(self, parent, editor=None):
+        super().__init__(parent, padding=(8, 2))
+        self.on_jump = None
+        self.editor = editor
+        self.owner = ""
+        self.alerts = ()
+        self.label = ttk.Label(self, style="Muted.TLabel")
+        self.label.pack(side="left", fill="x", expand=True)
+        self.actions = ttk.Frame(self)
+        self.actions.pack(side="right")
+
+    def refresh(self, snapshot, owner):
+        self.owner = owner
+        for btn in self.actions.winfo_children():
+            btn.destroy()
+        self.alerts = guard.analyze_shared_templates(snapshot, owner) if snapshot and owner else ()
+        self.label.configure(text=("⚠ " + "   ·   ".join(a.title for a in self.alerts)) if self.alerts else "")
+        if not self.alerts:
+            return
+        ttk.Button(self.actions, text="查看共享对象", command=self.details).pack(side="right")
+        if self.editor and owner.startswith(("IID_", "SID_", "PID_")) and hasattr(self.editor, "_notify_data_changed"):
+            for a in self.alerts:
+                if a.template_key.kind == "msbt_label" and a.fork_supported and not hasattr(self.editor, "_cur_stage"):
+                    ttk.Button(self.actions, text="独立名称" if a.field == "名前" else "独立说明",
+                               command=lambda alert=a: self.fork(alert)).pack(side="right")
+
+    def details(self):
+        host = getattr(self.editor, "impact_guard_host", None)
+        win = tk.Toplevel(self)
+        win.title(self.owner + " · 共享对象")
+        _style = ttk.Style(self)
+        _bg = _style.lookup("TFrame", "background") or ""
+        _fg = _style.lookup("TLabel", "foreground") or ""
+        _sel = _style.lookup("Treeview", "selectbackground") or ""
+        if _bg:
+            try:
+                win.configure(bg=_bg)
+            except Exception:
+                pass
+        tabs = ttk.Notebook(win)
+        tabs.pack(fill="both", expand=True)
+        for a in self.alerts:
+            lb_kw = {"width": 84, "height": 18}
+            if _bg:
+                lb_kw["bg"] = _bg
+            if _fg:
+                lb_kw["fg"] = _fg
+            if _sel:
+                lb_kw["selectbackground"] = _sel
+            box = tk.Listbox(tabs, **lb_kw)
+            tabs.add(box, text=a.field)
+            box.insert("end", *(h.label for h in a.other_users))
+            def jump(_, box=box, hits=a.other_users):
+                if box.curselection():
+                    hit = hits[box.curselection()[0]]
+                    win.destroy()
+                    if host:
+                        host.open_reference_target(hit.jump_target)
+                    elif self.on_jump:
+                        self.on_jump(hit.jump_target)
+            box.bind("<Double-1>", jump)
+
+    def fork(self, alert):
+        ed = self.editor
+        if ed.has_unapplied_draft():
+            messagebox.showinfo("提示", "请通过应用修改中的独立副本操作保留草稿，或先处理当前草稿。", parent=ed)
+            return
+        try:
+            host = ed.impact_guard_host
+            snap = host.ensure_fresh_guard_snapshot()
+            current = guard.analyze_shared_templates(snap, self.owner)
+            if alert not in current:
+                raise ValueError("绑定已变化，请重新选择")
+            kind = {"IID": "item", "SID": "skill", "PID": "person"}[self.owner[:3]]
+            guard.fork_and_apply(ed.session, lambda s: getattr(s, f"fork_{kind}_text_label")(self.owner, alert.field),
+                                 verify=lambda: host.ensure_fresh_guard_snapshot(expected=snap))
+            if kind == "item":
+                ed._populate_item_form(ed._cur_item_idx)
+            elif kind == "skill":
+                ed._populate_skill_form(ed._cur_skill_idx)
+            else:
+                ed._populate_person_form(self.owner)
+            ed._update_dirty_lbl()
+            ed._notify_data_changed()
+        except Exception as exc:
+            messagebox.showerror("创建独立副本失败", str(exc), parent=ed)
+
+
+def show_shared(editor, owner):
+    host = getattr(editor, "impact_guard_host", None)
+    if host:
+        mgr = host.get_ref_index_manager()
+        editor.shared_banner.refresh(mgr.snapshot, owner)
+        if mgr.snapshot is None and not host._ref_building:
+            host.request_ref_index_build()
+
+
+def _decision(editor, snap, report, *, deleting=False):
+    host = editor.impact_guard_host
+    if deleting:
+        decision = DeleteDependencyDialog(editor, report).show()
+    elif report.impacted_hits and not (report.can_mute and host._mute_normal_impact_preview):
+        decision = ImpactPreviewDialog(editor, report).show()
+    else:
+        decision = GuardDecision("apply")
+    if decision.action == "jump":
+        host.open_reference_target(decision.target)
+    elif decision.action == "open_global":
+        host.open_global_ref_query(report.target)
+        browser = getattr(host, "_ref_query_frame", None)
+        if browser and (report.target not in snap.entities or (not deleting and report.shared_alerts)):
+            hits = (report.managed_blockers + report.readonly_warnings if deleting else report.impacted_hits)
+            browser.show_guard_hits(report.target, hits)
+    elif decision.action in ("apply", "fork_and_apply", "delete"):
+        host.ensure_fresh_guard_snapshot(expected=snap)
+        if decision.mute and not deleting and report.can_mute:
+            host.set_impact_mute(True)
+        return decision.action
+    return "cancel"
+
+
+def guarded_delete(editor, target, method, arg):
+    host = getattr(editor, "impact_guard_host", None)
+    if not host:
+        getattr(editor.session, method)(arg)
+        return True
+    try:
+        snap = host.ensure_fresh_guard_snapshot()
+    except Exception as exc:
+        problem = guard.DeleteReport(target, (), (), (str(exc),), scan_failed=True)
+        DeleteDependencyDialog(editor, problem).show()
+        return False
+    support = method == "delete_added_support_group"
+    report = guard.check_delete_dependencies(snap, target, support=support)
+    allow = False
+    if report.managed_blockers or report.readonly_warnings or report.unknown:
+        if _decision(editor, snap, report, deleting=True) != "delete":
+            return False
+        allow = True
+    report.require_allowed(allow)
+    host.ensure_fresh_guard_snapshot(expected=snap)
+    guard.delete_with_guard(editor.session, snap, target, method, arg, allow_readonly_refs=allow)
+    return True
+
+
+@dataclass
+class EditOutcome:
+    value: Any
+    binding: str | None = None
+
+
+def guarded_edit(editor, owner, operation, *, template=None):
+    """Validate on a detached session. Cancellation never writes or refreshes the form."""
+    host = getattr(editor, "impact_guard_host", None)
+    session = editor.session
+    if not host:
+        if template and template.kind == "person_growth_list":
+            return EditOutcome(guard.fork_and_apply(session, operation))
+        return EditOutcome(operation(session))
+    try:
+        snap = host.ensure_fresh_guard_snapshot()
+        trial = guard.working_copy(session)
+        value = operation(trial)
+        if isinstance(owner, (tuple, list)):
+            reports = [guard.edit_report(snap, session, trial, jid) for jid in owner]
+            report = guard.ModifyImpactReport(owner[0], (), tuple(
+                h for part in reports for h in part.impacted_hits), False)
+        else:
+            report = guard.edit_report(snap, session, trial, owner or "", template)
+        action = _decision(editor, snap, report)
+        if action == "cancel":
+            return None
+        binding = None
+        if action == "fork_and_apply":
+            binding = guard.isolate_edits(session, trial, report)
+        host.ensure_fresh_guard_snapshot(expected=snap)
+        if session is not editor.session:
+            raise ValueError("编辑会话已切换")
+        if action == "apply" and not template and isinstance(owner, str) and owner.startswith(("IID_", "SID_", "LID_")):
+            # Linked editors retain references to individual item/skill rows.
+            # Replay only this already validated, single-row change in place,
+            # with full snapshot rollback on any unexpected error.
+            backup = guard.working_copy(session)
+            try:
+                value = operation(session)
+            except BaseException:
+                vars(session).update(vars(backup))
+                raise
+        else:
+            vars(session).update(vars(trial))
+        if binding and template.kind == "person_growth_list":
+            editor._pvar("成長リスト").set(binding)
+            editor._refresh_glid_combobox()
+            if hasattr(editor, "sync_person_field_snapshot"):
+                editor.sync_person_field_snapshot("成長リスト", binding)
+        elif binding and template.kind == "job_support":
+            editor._refresh_static_comboboxes()
+            editor._sync_fields_to_widgets(["支援効果"])
+            if hasattr(editor, "_sup_bind_var"):
+                editor._sup_bind_var.set(binding)
+            if hasattr(editor, "_update_support_bind_hint"):
+                editor._update_support_bind_hint(binding)
+        host.notify_editor_data_changed()
+        return EditOutcome(value, binding)
+    except Exception as exc:
+        messagebox.showerror("修改未应用", str(exc), parent=editor)
+        return None
+
+
+def guard_map_person(editor, row, changes):
+    if not any(row.values.get(k) != v for k, v in changes.items()):
+        return True
+    host = getattr(editor, "impact_guard_host", None)
+    if not host:
+        return True
+    try:
+        snap = host.ensure_fresh_guard_snapshot()
+        report = guard.build_modify_impact_report(snap, row.key, changes)
+        return _decision(editor, snap, report) == "apply" and editor._cur_person is row
+    except Exception as exc:
+        messagebox.showerror("地图模板修改未应用", str(exc), parent=editor)
+        return False
+
+
+def guard_map_batch(editor, stage_ids, stat_add, stat_scale):
+    """Preview the preset's Person.bin changes without touching live units or dirty flags."""
+    host = getattr(editor, "impact_guard_host", None)
+    if not host or (not stat_add and abs(stat_scale - 1.0) <= 1e-6):
+        return True
+    import copy
+    try:
+        session = editor.session
+        snap = host.ensure_fresh_guard_snapshot()
+        trial = copy.copy(session)
+        for name in ("_cur_bins", "_base_bins", "_van_bins", "_dirty_bins", "_bin_revs"):
+            setattr(trial, name, getattr(session, name).copy())
+        # No level or drop changes in this trial. Only the Person rows can be written.
+        before = trial._load_bin("Person.bin")
+        after = trial._cur_bins["Person.bin"] = copy.deepcopy(before)
+        trial.apply_preset(stage_ids, stat_add=stat_add, stat_scale=stat_scale)
+        reports = [guard.build_modify_impact_report(snap, old.key, ("stats",))
+                   for old, new in zip(before.table("個人").rows, after.table("個人").rows)
+                   if old.values != new.values]
+        if not reports:
+            return True
+        report = guard.ModifyImpactReport(f"地图批量修改 · {len(reports)} 个角色", (),
+            tuple(hit for part in reports for hit in part.impacted_hits), False)
+        return _decision(editor, snap, report) == "apply" and editor.session is session
+    except Exception as exc:
+        messagebox.showerror("地图批量修改未应用", str(exc), parent=editor)
+        return False

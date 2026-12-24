@@ -1055,32 +1055,30 @@ class _LayeredDataView:
         return None
 
 
-def _find_deleted_skill_refs_in_final_bins(
-    sid: str,
-    final_bins: dict[str, gb.BinFile],
-) -> list[str]:
-    refs: list[str] = []
-    seen: set[str] = set()
-    for fname, bf in sorted(final_bins.items()):
-        for tbl in bf.tables:
-            if tbl.kind == 1:
-                for r_idx, r in enumerate(tbl.rows):
-                    for field_name, val in r.values.items():
-                        if skc.SkillSessionMixin._val_contains_token(val, sid):
-                            desc = f"[{fname}/{tbl.name}] {r.key or f'#{r_idx}'}.{field_name}"
-                            if desc not in seen:
-                                seen.add(desc)
-                                refs.append(desc)
-            else:
-                for grp in tbl.groups:
-                    for r_idx, r in enumerate(grp.rows):
-                        for field_name, val in r.values.items():
-                            if skc.SkillSessionMixin._val_contains_token(val, sid):
-                                desc = f"[{fname}/{tbl.name}/{grp.name}] #{r_idx}.{field_name}"
-                                if desc not in seen:
-                                    seen.add(desc)
-                                    refs.append(desc)
-    return refs
+def _validate_deletions(bundle, view, merged_map, final_sids, final_iids, final_pids):
+    from mod_ref_guard import deleted_dependencies
+    iss, ps = bundle.item_skill_session, bundle.person_session
+    deleted = set()
+    for file, table, base, tracked, final in (
+        ("Skill.bin", "スキル", iss.base_skill_bf if iss else None, iss._deleted_skill_ids if iss else (), final_sids),
+        ("Item.bin", "アイテム", iss.base_bf if iss else None, iss._deleted_item_ids if iss else (), final_iids),
+        ("Person.bin", "個人", ps.base_bins.get("person") if ps else None,
+         ps._deleted_person_ids if ps else (), final_pids),
+    ):
+        before = set(tracked)
+        sources = [base]
+        if file == "Person.bin" and bundle.map_session:
+            sources.append(bundle.map_session._base_bins.get(file))
+        if view.mod_gd and (view.mod_gd / file).is_file():
+            sources.append(gb.read_bin(view.mod_gd / file))
+        for bf in sources:
+            if bf and bf.table(table):
+                before.update(r.key for r in bf.table(table).rows if r.key)
+        deleted.update(before.difference(final or ()))
+    blockers, warnings = deleted_dependencies(view, merged_map, deleted)
+    if blockers:
+        raise GlobalValidationError("删除后仍有托管引用，操作已中止：\n" + "\n".join(blockers[:12]))
+    return warnings
 
 
 def _validate_merged_outputs(
@@ -1156,41 +1154,14 @@ def _validate_merged_outputs(
         warnings.extend(val.get("warnings", []))
         warnings.extend(val.get("historical_warnings", []))
 
-    # 5. Deleted-skill blocker check against ALL layered final bins
-    final_bins_map: dict[str, gb.BinFile] = {}
-    for fname in ("Item.bin", "Legion.bin", "Skill.bin", "Person.bin", "Growth.bin", "Job.bin", "Costume.bin"):
-        bf = view.resolve_bin(fname)
-        if bf is not None:
-            final_bins_map[fname] = bf
-    for rel_path, ent in merged_map.items():
-        if rel_path.startswith("GameData/Dispos/") and ent.bin_file is not None:
-            final_bins_map[rel_path[len("GameData/"):]] = ent.bin_file
-
-    deleted_sids: set[str] = set()
+    # 5. Same effective references and ownership as the pre-delete guard.
     iss = bundle.item_skill_session
-    if iss is not None:
-        deleted_sids.update(iss._deleted_skill_ids)
-        if iss.base_skill_bf is not None:
-            deleted_sids.update(msb.read_skill_keys(iss.base_skill_bf) - final_skill_bin_keys)
-    if mod_data_root is not None:
-        mod_gd = mp.resolve_mod_gamedata_dir(mod_data_root)
-        disk_sk_p = mod_gd / "Skill.bin"
-        if disk_sk_p.is_file():
-            try:
-                disk_sk_keys = msb.read_skill_keys(gb.read_bin(disk_sk_p))
-                deleted_sids.update(disk_sk_keys - final_skill_bin_keys)
-            except Exception:
-                pass
-    deleted_sids -= final_skill_bin_keys
-
-    for sid in sorted(deleted_sids):
-        refs = _find_deleted_skill_refs_in_final_bins(sid, final_bins_map)
-        if refs:
-            preview = "\n".join(f"• {r}" for r in refs[:8])
-            tail = f"\n…等共 {len(refs)} 处引用" if len(refs) > 8 else ""
-            raise GlobalValidationError(
-                f"特技 {sid} 仍被以下 {len(refs)} 处引用，已中止{action_label}：\n{preview}{tail}"
-            )
+    try:
+        warnings.extend(_validate_deletions(bundle, view, merged_map, final_sids, final_iids, final_pids))
+    except GlobalValidationError:
+        raise
+    except Exception as exc:
+        raise GlobalValidationError(f"删除依赖校验失败：{exc}") from exc
 
     # 6. Existing session skill-reference validators against final_skill_bf
     if iss is not None:
@@ -1391,9 +1362,19 @@ def _sync_sessions_after_save(
             iss._rows = {r.key: r for r in itbl.rows if r.key} if itbl else {}
             iss.base_bf = copy.deepcopy(iss.cur_bf)
             iss._item_dirty = False
+            iss._deleted_item_ids.clear()
+            iss._removed_item_rows.clear()
             if same_root:
                 iss.mod_item_path = target_gd / "Item.bin"
                 iss._base_disk_sha["Item.bin"] = hashlib.sha256(item_ent.data).hexdigest()
+        elif same_root and not iss._item_dirty:
+            iss._deleted_item_ids.clear()
+            iss._removed_item_rows.clear()
+        elif same_root:
+            base_itbl = iss.base_bf.table("アイテム") if iss.base_bf else None
+            base_iids = {r.key for r in base_itbl.rows if r.key} if base_itbl else set()
+            iss._deleted_item_ids &= base_iids
+            iss._removed_item_rows = {k: v for k, v in iss._removed_item_rows.items() if k in base_iids}
 
         leg_ent = merged_map.get("GameData/Legion.bin")
         if leg_ent is not None and leg_ent.bin_file is not None:
@@ -1476,6 +1457,16 @@ def _sync_sessions_after_save(
             ps.cur_bins["person"] = copy.deepcopy(final_person_bf)
             ps.base_bins["person"] = copy.deepcopy(final_person_bf)
             ps.dirty_bins["person"] = False
+            ps._deleted_person_ids.clear()
+            ps._removed_person_rows.clear()
+        elif same_root and not ps.dirty_bins.get("person"):
+            ps._deleted_person_ids.clear()
+            ps._removed_person_rows.clear()
+        elif same_root:
+            base_ptbl = ps.base_bins.get("person").table("個人") if ps.base_bins.get("person") else None
+            base_pids = {r.key for r in base_ptbl.rows if r.key} if base_ptbl else set()
+            ps._deleted_person_ids &= base_pids
+            ps._removed_person_rows = {k: v for k, v in ps._removed_person_rows.items() if k in base_pids}
         if same_root:
             ps._commit_in_memory_baseline()
             ps.forked_fid_sources.clear()

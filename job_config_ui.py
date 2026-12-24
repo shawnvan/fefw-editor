@@ -12,6 +12,8 @@ Phase 1 scope:
 """
 from __future__ import annotations
 
+import mod_ref_ui as guard_ui
+
 import json
 from pathlib import Path
 import tkinter as tk
@@ -1013,7 +1015,13 @@ class _BatchEditJobsDialog(tk.Toplevel):
                     parent=self,
                 ):
                     return
-            rep = self.session.batch_edit_jobs(targets, op, params, clamp=self._clamp_var.get(), dry_run=False)
+            outcome = guard_ui.guarded_edit(self.master, tuple(targets), lambda trial: trial.batch_edit_jobs(
+                targets, op, params, clamp=self._clamp_var.get(), dry_run=False)) if hasattr(
+                    self.master, "impact_guard_host") else guard_ui.EditOutcome(self.session.batch_edit_jobs(
+                        targets, op, params, clamp=self._clamp_var.get(), dry_run=False))
+            if outcome is None:
+                return
+            rep = outcome.value
         except Exception as exc:
             messagebox.showerror("批量修改失败", str(exc), parent=self)
             return
@@ -3178,6 +3186,7 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         row = self.session.find_job_row(jid)
         if row is None:
             return
+        guard_ui.show_shared(self, jid)
         self._populating = True
         try:
             self._cur_jid = jid
@@ -3490,7 +3499,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self._guard_overlapping_draft(["支援効果"], "修改当前兵种支援效果组"):
             return
         try:
-            self.session.update_job_fields(self._cur_jid, {"支援効果": new_grp})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'支援効果': new_grp}))
+            if outcome is None:
+                return False
             self._sync_fields_to_widgets(["支援効果"])
             self._sup_bind_var.set(new_grp)
             self._update_support_bind_hint(new_grp)
@@ -3545,10 +3556,15 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             self._support_dirty = False
             self._update_dirty_lbl()
             return True
-        if not self._confirm_shared_support_edit(gname, f"保存分组「{gname}」数值修改"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_support_edit(gname, f"保存分组「{gname}」数值修改"):
             return False
         try:
-            changed = self.session.update_support_group_rows(gname, new_rows)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_support_group_rows(gname, new_rows),
+                template=guard_ui.guard.template_key("job_support", gname))
+            if outcome is None:
+                return False
+            gname = outcome.binding or gname
+            changed = outcome.value
             self._support_dirty = False
             self._populate_support_group(gname)
             self._update_support_hint()
@@ -3574,10 +3590,15 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         )
         if delta is None or delta == 0:
             return
-        if not self._confirm_shared_support_edit(gname, f"Lv1~4 全项 {delta:+d}"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_support_edit(gname, f"Lv1~4 全项 {delta:+d}"):
             return
         try:
-            changed = self.session.apply_support_group_delta(gname, delta, include_lv0=False)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.apply_support_group_delta(gname, delta, include_lv0=False),
+                template=guard_ui.guard.template_key("job_support", gname))
+            if outcome is None:
+                return False
+            gname = outcome.binding or gname
+            changed = outcome.value
             self._populate_support_group(gname)
             self._update_support_hint()
             self._notify_changed()
@@ -3604,10 +3625,15 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         self.wait_window(dlg)
         if not dlg.result:
             return
-        if not self._confirm_shared_support_edit(gname, f"从「{dlg.result}」复制全部数值"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_support_edit(gname, f"从「{dlg.result}」复制全部数值"):
             return
         try:
-            changed = self.session.copy_support_group_values(gname, dlg.result)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.copy_support_group_values(gname, dlg.result),
+                template=guard_ui.guard.template_key("job_support", gname))
+            if outcome is None:
+                return False
+            gname = outcome.binding or gname
+            changed = outcome.value
             self._populate_support_group(gname)
             self._update_support_hint()
             self._notify_changed()
@@ -3662,11 +3688,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not new_name:
             return
         try:
-            created = self.session.clone_support_group(
-                src,
-                new_name,
-                assign_to_jid=self._cur_jid if assign_current_job else None,
-            )
+            outcome = guard_ui.guarded_edit(self, self._cur_jid if assign_current_job else "", lambda trial: trial.clone_support_group(src, new_name, assign_to_jid=self._cur_jid if assign_current_job else None))
+            if outcome is None:
+                return False
+            created = outcome.value
             self._refresh_static_comboboxes()
             if assign_current_job and self._cur_jid:
                 self._sync_fields_to_widgets(["支援効果"])
@@ -3684,8 +3709,16 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             return
         gname = self._cur_support_group
         had_draft = self._support_dirty
+        if (getattr(self, "impact_guard_host", None)
+                and self.session._find_support_group(self.session.base_job, gname) is None):
+            return self._delete_current_support_group()
         try:
-            undone = self.session.undo_support_group(gname)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.undo_support_group(gname),
+                template=guard_ui.guard.template_key("job_support", gname))
+            if outcome is None:
+                return False
+            gname = outcome.binding or gname
+            undone = outcome.value
         except Exception as exc:
             messagebox.showerror("撤销支援组失败", str(exc), parent=self)
             return
@@ -3707,10 +3740,15 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self.session.support_group_is_vanilla(gname):
             messagebox.showinfo("提示", f"「{gname}」为新增分组，无原版数据；如需移除请使用「删除新增组」。", parent=self)
             return
-        if not self._confirm_shared_support_edit(gname, f"恢复分组「{gname}」为原版数值"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_support_edit(gname, f"恢复分组「{gname}」为原版数值"):
             return
         try:
-            restored = self.session.restore_support_group_vanilla(gname)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.restore_support_group_vanilla(gname),
+                template=guard_ui.guard.template_key("job_support", gname))
+            if outcome is None:
+                return False
+            gname = outcome.binding or gname
+            restored = outcome.value
             if restored or self._support_dirty:
                 self._support_dirty = False
                 self._populate_support_group(gname)
@@ -3730,7 +3768,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not messagebox.askyesno("确认删除新增支援组", f"确定删除自定义支援效果分组「{gname}」？", parent=self):
             return
         try:
-            self.session.delete_added_support_group(gname)
+            if not guard_ui.guarded_delete(self, gname, "delete_added_support_group", gname):
+                return
             self._support_dirty = False
             self._refresh_static_comboboxes()
             names = self.session.support_group_names()
@@ -3810,12 +3849,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
 
             new_name = self._basic_vars["名前_text"].get()
             new_help = self.help_text.get("1.0", "end-1c")
-            applied = self.session.apply_job_form_edits(
-                jid,
-                changes,
-                name_text=new_name,
-                help_text=new_help,
-            )
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.apply_job_form_edits(jid, changes, name_text=new_name, help_text=new_help))
+            if outcome is None:
+                return False
+            applied = outcome.value
 
             self._form_dirty = False
             if refresh_ui:
@@ -3840,7 +3877,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             else self.help_text.get("1.0", "end-1c")
         )
         try:
-            new_lbl = self.session.fork_job_text_label(jid, field, initial_text=typed_text)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.fork_job_text_label(jid, field, initial_text=typed_text))
+            if outcome is None:
+                return False
+            new_lbl = outcome.value
             prev_pop = self._populating
             self._populating = True
             try:
@@ -3867,7 +3907,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             return
         had_draft = self.has_unapplied_draft()
         try:
-            undone = self.session.undo_job(self._cur_jid)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.undo_job(self._cur_jid))
+            if outcome is None:
+                return False
+            undone = outcome.value
         except Exception as exc:
             messagebox.showerror("撤销失败", str(exc), parent=self)
             return
@@ -3886,7 +3929,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             return
         had_draft = self.has_unapplied_draft()
         try:
-            restored = self.session.restore_job_vanilla(self._cur_jid)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.restore_job_vanilla(self._cur_jid))
+            if outcome is None:
+                return False
+            restored = outcome.value
         except Exception as exc:
             messagebox.showerror("恢复原版失败", str(exc), parent=self)
             return
@@ -3946,17 +3992,26 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 val = simpledialog.askinteger("全属性加减", f"对「{lbl}」的 9 项战斗属性增减多少？（可填负数）", parent=self)
                 if val is None:
                     return
-                applied = self.session.apply_stat_group_op(self._cur_jid, suf, delta=val)
+                outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.apply_stat_group_op(self._cur_jid, suf, delta=val))
+                if outcome is None:
+                    return False
+                applied = outcome.value
             elif kind == "scale":
                 val = simpledialog.askfloat("全属性倍率", f"对「{lbl}」的 9 项战斗属性乘以倍率（如 1.2）：", parent=self)
                 if val is None:
                     return
-                applied = self.session.apply_stat_group_op(self._cur_jid, suf, scale=val)
+                outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.apply_stat_group_op(self._cur_jid, suf, scale=val))
+                if outcome is None:
+                    return False
+                applied = outcome.value
             elif kind == "set":
                 val = simpledialog.askinteger("统一设值", f"将「{lbl}」的 9 项战斗属性统一设为：", parent=self)
                 if val is None:
                     return
-                applied = self.session.apply_stat_group_op(self._cur_jid, suf, set_value=val)
+                outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.apply_stat_group_op(self._cur_jid, suf, set_value=val))
+                if outcome is None:
+                    return False
+                applied = outcome.value
             self._sync_fields_to_widgets(applied or target_fields)
         except Exception as exc:
             messagebox.showerror("快捷属性操作失败", str(exc), parent=self)
@@ -3990,7 +4045,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not dlg.result:
             return
         try:
-            applied = self.session.copy_from_job(self._cur_jid, dlg.result, sections=sections)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.copy_from_job(self._cur_jid, dlg.result, sections=sections))
+            if outcome is None:
+                return False
+            applied = outcome.value
             self._sync_fields_to_widgets(applied or affected)
             if applied:
                 self._refresh_raw_tab_if_active(force=True)
@@ -4005,7 +4063,12 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self._guard_unapplied_draft("同步至对应下马/骑乘形态"):
             return
         try:
-            partner, applied = self.session.sync_with_dismount_partner(self._cur_jid, sections=sections)
+            partner = self.session.dismount_of(self._cur_jid)[0] or self.session.mounted_of(self._cur_jid)
+            outcome = guard_ui.guarded_edit(self, partner, lambda trial: trial.sync_with_dismount_partner(
+                self._cur_jid, sections=sections))
+            if outcome is None:
+                return
+            partner, applied = outcome.value
             self._refresh_job_list(keep_jid=self._cur_jid)
             self._refresh_dismount_diff()
             self._notify_changed()
@@ -4040,7 +4103,10 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             for sf in jc.SHARED_CHOICE_FIELDS:
                 changes[sf] = jc.SHARED_CHOICE_NONE
         if changes:
-            applied = self.session.update_job_fields(self._cur_jid, changes)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, changes))
+            if outcome is None:
+                return False
+            applied = outcome.value
             self._sync_fields_to_widgets(applied or list(changes.keys()))
 
     def _refresh_dedicated_equip_tree(self) -> None:
@@ -4069,7 +4135,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = list(row.values.get("専用装備", []) or [])
         if dlg.result not in cur:
             cur.append(dlg.result)
-            self.session.update_job_fields(self._cur_jid, {"専用装備": cur})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'専用装備': cur}))
+            if outcome is None:
+                return False
             self._refresh_dedicated_equip_tree()
             self._refresh_raw_tab_if_active(force=True)
             self._notify_changed()
@@ -4086,7 +4154,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = list(row.values.get("専用装備", []) or [])
         if 0 <= idx < len(cur):
             cur.pop(idx)
-            self.session.update_job_fields(self._cur_jid, {"専用装備": cur})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'専用装備': cur}))
+            if outcome is None:
+                return False
             self._refresh_dedicated_equip_tree()
             self._refresh_raw_tab_if_active(force=True)
             self._notify_changed()
@@ -4149,7 +4219,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         assert row is not None
         cur = list(row.values.get(sf, []) or [])
         cur.append(dlg.result)
-        self.session.update_job_fields(self._cur_jid, {sf: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {sf: cur}))
+        if outcome is None:
+            return False
         self._refresh_skill_cat_buttons()
         self._refresh_skill_tree()
         self._refresh_raw_tab_if_active(force=True)
@@ -4171,7 +4243,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not dlg.result:
             return
         cur[idx] = dlg.result
-        self.session.update_job_fields(self._cur_jid, {sf: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {sf: cur}))
+        if outcome is None:
+            return False
         self._refresh_skill_tree()
         self._refresh_raw_tab_if_active(force=True)
         self._notify_changed()
@@ -4189,7 +4263,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = list(row.values.get(sf, []) or [])
         if 0 <= idx < len(cur):
             cur.pop(idx)
-            self.session.update_job_fields(self._cur_jid, {sf: cur})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {sf: cur}))
+            if outcome is None:
+                return False
             self._refresh_skill_cat_buttons()
             self._refresh_skill_tree()
             self._refresh_raw_tab_if_active(force=True)
@@ -4210,7 +4286,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not (0 <= ni < len(cur)):
             return
         cur[idx], cur[ni] = cur[ni], cur[idx]
-        self.session.update_job_fields(self._cur_jid, {sf: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {sf: cur}))
+        if outcome is None:
+            return False
         self._refresh_skill_tree()
         self.skill_tree.selection_set(f"SK:{ni}")
         self._notify_changed()
@@ -4219,7 +4297,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_jid:
             return
         sf = self._active_skill_cat.get()
-        self.session.update_job_fields(self._cur_jid, {sf: []})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {sf: []}))
+        if outcome is None:
+            return False
         self._refresh_skill_cat_buttons()
         self._refresh_skill_tree()
         self._refresh_raw_tab_if_active(force=True)
@@ -4240,7 +4320,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
                 "味方スキル": list(row.values.get("敵軍スキル", []) or []),
                 "味方猛撃スキル": list(row.values.get("敵軍猛撃スキル", []) or []),
             }
-        self.session.update_job_fields(self._cur_jid, changes)
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, changes))
+        if outcome is None:
+            return False
         self._refresh_skill_cat_buttons()
         self._refresh_skill_tree()
         self._refresh_raw_tab_if_active(force=True)
@@ -4509,11 +4591,17 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not self._guard_overlapping_draft([target_field], f"快捷清空 {target_field}"):
             return
         if what == "sex":
-            self.session.update_job_fields(self._cur_jid, {"性別": 0})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'性別': 0}))
+            if outcome is None:
+                return False
         elif what == "banned":
-            self.session.update_job_fields(self._cur_jid, {"CC禁止キャラ": []})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'CC禁止キャラ': []}))
+            if outcome is None:
+                return False
         elif what in ("CC必要条件", "CC秘匿条件"):
-            self.session.update_job_fields(self._cur_jid, {what: []})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {what: []}))
+            if outcome is None:
+                return False
         self._sync_fields_to_widgets([target_field])
 
     def _refresh_cond_trees(self) -> None:
@@ -4546,7 +4634,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         assert row is not None
         cur = [list(g) for g in (row.values.get(cfld, []) or [])]
         cur.append(dlg.result)
-        self.session.update_job_fields(self._cur_jid, {cfld: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {cfld: cur}))
+        if outcome is None:
+            return False
         self._refresh_cond_trees()
         self._refresh_raw_tab_if_active(force=True)
         self._notify_changed()
@@ -4578,7 +4668,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             cur[gi] = dlg.result
         else:
             cur.pop(gi)
-        self.session.update_job_fields(self._cur_jid, {cfld: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {cfld: cur}))
+        if outcome is None:
+            return False
         self._refresh_cond_trees()
         self._refresh_raw_tab_if_active(force=True)
         self._notify_changed()
@@ -4596,7 +4688,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = [list(g) for g in (row.values.get(cfld, []) or [])]
         if 0 <= gi < len(cur):
             cur.pop(gi)
-            self.session.update_job_fields(self._cur_jid, {cfld: cur})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {cfld: cur}))
+            if outcome is None:
+                return False
             self._refresh_cond_trees()
             self._refresh_raw_tab_if_active(force=True)
             self._notify_changed()
@@ -4606,7 +4700,8 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             return
         if not self._guard_overlapping_draft([field], f"恢复字段 {field}"):
             return
-        if self.session.restore_field_vanilla(self._cur_jid, field):
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.restore_field_vanilla(self._cur_jid, field))
+        if outcome and outcome.value:
             self._sync_fields_to_widgets([field])
 
     def _refresh_banned_tree(self) -> None:
@@ -4631,7 +4726,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = list(row.values.get("CC禁止キャラ", []) or [])
         if dlg.result not in cur:
             cur.append(dlg.result)
-            self.session.update_job_fields(self._cur_jid, {"CC禁止キャラ": cur})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'CC禁止キャラ': cur}))
+            if outcome is None:
+                return False
             self._refresh_banned_tree()
             self._refresh_char_link_tree()
             self._refresh_raw_tab_if_active(force=True)
@@ -4649,7 +4746,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = list(row.values.get("CC禁止キャラ", []) or [])
         if 0 <= idx < len(cur):
             cur.pop(idx)
-            self.session.update_job_fields(self._cur_jid, {"CC禁止キャラ": cur})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {'CC禁止キャラ': cur}))
+            if outcome is None:
+                return False
             self._refresh_banned_tree()
             self._refresh_char_link_tree()
             self._refresh_raw_tab_if_active(force=True)
@@ -4957,10 +5056,14 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             self._ride_dirty = False
             self._update_dirty_lbl()
             return True
-        if not self._confirm_shared_ride_edit(rid, f"保存坐骑「{self.session.ride_name(rid)}」修改"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_ride_edit(rid, f"保存坐骑「{self.session.ride_name(rid)}」修改"):
             return False
         try:
-            changed = self.session.update_ride_fields(rid, updates)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_ride_fields(rid, updates),
+                template=guard_ui.guard.template_key("job_ride", rid))
+            if outcome is None:
+                return False
+            changed = outcome.value
             self._ride_dirty = False
             self._populate_ride_editor(rid, tier=self._ride_cur_tier)
             self._refresh_mount_detail()
@@ -4984,10 +5087,14 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         )
         if val is None or val == 0:
             return
-        if not self._confirm_shared_ride_edit(rid, f"Lv1~10 战斗属性 {val:+d}"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_ride_edit(rid, f"Lv1~10 战斗属性 {val:+d}"):
             return
         try:
-            changed = self.session.apply_ride_all_tiers_delta(rid, val)
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.apply_ride_all_tiers_delta(rid, val),
+                template=guard_ui.guard.template_key("job_ride", rid))
+            if outcome is None:
+                return False
+            changed = outcome.value
             self._populate_ride_editor(rid, tier=self._ride_cur_tier)
             self._refresh_mount_detail()
             self._notify_changed()
@@ -5010,10 +5117,13 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         cur = list(row.values.get(field, []) or [])
         if dlg.result in cur:
             return
-        if not self._confirm_shared_ride_edit(rid, f"添加骑乘技能 {dlg.result}"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_ride_edit(rid, f"添加骑乘技能 {dlg.result}"):
             return
         cur.append(dlg.result)
-        self.session.update_ride_fields(rid, {field: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_ride_fields(rid, {field: cur}),
+            template=guard_ui.guard.template_key("job_ride", rid))
+        if outcome is None:
+            return False
         self._populate_ride_editor(rid, tier=self._ride_cur_tier)
         self._refresh_mount_detail()
         self._notify_changed()
@@ -5036,10 +5146,13 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not (0 <= idx < len(cur)):
             return
         removed = cur[idx]
-        if not self._confirm_shared_ride_edit(rid, f"删除骑乘技能 {removed}"):
+        if not getattr(self, "impact_guard_host", None) and not self._confirm_shared_ride_edit(rid, f"删除骑乘技能 {removed}"):
             return
         cur.pop(idx)
-        self.session.update_ride_fields(rid, {field: cur})
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_ride_fields(rid, {field: cur}),
+            template=guard_ui.guard.template_key("job_ride", rid))
+        if outcome is None:
+            return False
         self._populate_ride_editor(rid, tier=self._ride_cur_tier)
         self._refresh_mount_detail()
         self._notify_changed()
@@ -5061,7 +5174,11 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             return
         rid = self._cur_ride_id
         had_draft = self._ride_dirty
-        undone = self.session.undo_ride(rid)
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.undo_ride(rid),
+            template=guard_ui.guard.template_key("job_ride", rid))
+        if outcome is None:
+            return False
+        undone = outcome.value
         if undone or had_draft:
             self._ride_dirty = False
             self._populate_ride_editor(rid, tier=self._ride_cur_tier)
@@ -5076,7 +5193,11 @@ class JobConfigEditorFrame(BaseModEditorFrame):
         if not messagebox.askyesno("确认恢复坐骑原版", f"将坐骑「{self.session.ride_name(rid)} ({rid})」恢复为原版参数，确认继续？", parent=self):
             return
         had_draft = self._ride_dirty
-        restored = self.session.restore_ride_vanilla(rid)
+        outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.restore_ride_vanilla(rid),
+            template=guard_ui.guard.template_key("job_ride", rid))
+        if outcome is None:
+            return False
+        restored = outcome.value
         if restored or had_draft:
             self._ride_dirty = False
             self._populate_ride_editor(rid, tier=self._ride_cur_tier)
@@ -5185,7 +5306,9 @@ class JobConfigEditorFrame(BaseModEditorFrame):
             parsed: Any = raw
             if fdef.ftype.endswith("[]") or fdef.ftype.endswith("[,]"):
                 parsed = json.loads(raw) if raw.strip() else []
-            self.session.update_job_fields(self._cur_jid, {uname: parsed})
+            outcome = guard_ui.guarded_edit(self, self._cur_jid, lambda trial: trial.update_job_fields(self._cur_jid, {uname: parsed}))
+            if outcome is None:
+                return False
             self._sync_fields_to_widgets([uname])
         except Exception as exc:
             messagebox.showerror("字段编辑失败", str(exc), parent=self)

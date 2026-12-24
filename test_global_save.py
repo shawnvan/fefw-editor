@@ -1212,6 +1212,8 @@ class GlobalSaveGuiTests(unittest.TestCase):
             except tk.TclError as exc:
                 self.skipTest(f"Tk display unavailable: {exc}")
             try:
+                from test_mod_ref_guard import expect_edit_previews
+                expect_edit_previews(self, 'IID_')
                 app.withdraw()
                 app.update_idletasks()
                 for mode in ("item_edit", "skill_edit", "job_edit", "person_edit"):
@@ -1317,6 +1319,8 @@ class GlobalSaveGuiTests(unittest.TestCase):
             except tk.TclError as exc:
                 self.skipTest(f"Tk display unavailable: {exc}")
             try:
+                from test_mod_ref_guard import expect_edit_previews
+                expect_edit_previews(self, 'IID_', 'SID_', 'PID_')
                 app.withdraw()
                 app.update_idletasks()
                 for mode in ("item_edit", "skill_edit", "person_edit"):
@@ -1492,6 +1496,8 @@ class GlobalSaveGuiTests(unittest.TestCase):
             except tk.TclError as exc:
                 self.skipTest(f"Tk display unavailable: {exc}")
             try:
+                from test_mod_ref_guard import expect_edit_previews
+                expect_edit_previews(self, 'IID_', 'SID_')
                 app.withdraw()
                 app.update_idletasks()
                 item_ed = app._item_editor

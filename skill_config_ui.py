@@ -1,6 +1,8 @@
 """skill_config_ui.py - Interactive Tkinter Skill.bin & Skill.msbt.zst browser/editor."""
 from __future__ import annotations
 
+import mod_ref_ui as guard_ui
+
 from pathlib import Path
 import re
 import tkinter as tk
@@ -1387,6 +1389,7 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         if tbl is None:
             return
         row = tbl.rows[idx]
+        guard_ui.show_shared(self, row.key)
         st = self.session.skill_row_status(idx)
         self.s_title.configure(text=f"#{idx} · {st.zh_name or row.key} ({row.key})")
 
@@ -1635,7 +1638,14 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
             h_lbl = str(updates.get("ヘルプ", "")).strip()
             name_zh = self._s_name_zh_var.get().strip() if n_lbl else None
             help_zh = self._s_help_zh_text.get("1.0", "end-1c").strip() if h_lbl else None
-            self.session.update_skill_row(row.key, updates, name_zh=name_zh, help_zh=help_zh)
+            # Rebinding a label must not copy the old display text over the new label.
+            if n_lbl != row.values.get("名前"):
+                name_zh = None
+            if h_lbl != row.values.get("ヘルプ"):
+                help_zh = None
+            outcome = guard_ui.guarded_edit(self, row.key, lambda trial: trial.update_skill_row(row.key, updates, name_zh=name_zh, help_zh=help_zh))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("保存特技字段失败", str(exc), parent=self)
             return False
@@ -1674,9 +1684,9 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
                 self._cur_skill_idx,
                 new_key,
                 new_name_label=name_lbl,
-                new_name_zh=new_zh or "",
+                new_name_zh=new_zh if name_lbl else None,
                 new_help_label=help_lbl,
-                new_help_zh=help_zh,
+                new_help_zh=help_zh if help_lbl else None,
             )
         except Exception as exc:
             messagebox.showerror("复制失败", str(exc), parent=self)
@@ -1692,7 +1702,10 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
     def _revert_skill(self, to_vanilla: bool) -> None:
         if not self.session or self._cur_skill_idx is None:
             return
-        ok = self.session.revert_skill_row(self._cur_skill_idx, to_vanilla=to_vanilla)
+        outcome = guard_ui.guarded_edit(self, self.session.skill_table().rows[self._cur_skill_idx].key, lambda trial: trial.revert_skill_row(self._cur_skill_idx, to_vanilla=to_vanilla))
+        if outcome is None:
+            return False
+        ok = outcome.value
         if not ok:
             messagebox.showinfo("提示", "该条目在目标基线中不存在，无法恢复。", parent=self)
             return
@@ -1713,7 +1726,8 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         if not messagebox.askyesno("确认删除", f"确认从当前 Skill.bin 删除新增特技 {row.key}？", parent=self):
             return
         try:
-            self.session.delete_added_skill_row(self._cur_skill_idx)
+            if not guard_ui.guarded_delete(self, row.key, "delete_added_skill_row", self._cur_skill_idx):
+                return
         except Exception as exc:
             messagebox.showerror("无法删除", str(exc), parent=self)
             return
@@ -1726,6 +1740,23 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         self._notify_data_changed()
 
     # ------------------------------------------------------------------ Ranges Actions
+    def select_range_group(self, group):
+        if self._cur_range_name != group and self._range_grid_snapshot is not None:
+            if self._snapshot_range_grid() != self._range_grid_snapshot:
+                messagebox.showinfo("未应用草稿", "请先处理当前范围草稿。", parent=self)
+                return False
+        self._subview.set("ranges")
+        self._on_subview_change()
+        if self._cur_range_name == group:
+            return True
+        self._refresh_range_list()
+        if not self.range_tree.exists(group):
+            return False
+        self.range_tree.selection_set(group)
+        self.range_tree.see(group)
+        self._on_range_select()
+        return True
+
     def _refresh_range_list(self) -> None:
         self.range_tree.delete(*self.range_tree.get_children())
         if not self.session:
@@ -1821,7 +1852,10 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_range_name or not self._cur_range_grid:
             return False
         try:
-            self.session.update_range_group(self._cur_range_name, self._cur_range_grid)
+            outcome = guard_ui.guarded_edit(self, "", lambda trial: trial.update_range_group(self._cur_range_name, self._cur_range_grid),
+                template=guard_ui.guard.template_key("skill_range", self._cur_range_name))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("保存范围失败", str(exc), parent=self)
             return False
@@ -1970,10 +2004,9 @@ class SkillConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_blessing_key:
             return False
         try:
-            self.session.update_blessing_row(
-                self._cur_blessing_key,
-                {k: v.get() for k, v in self.b_vars.items()},
-            )
+            outcome = guard_ui.guarded_edit(self, self._cur_blessing_key, lambda trial: trial.update_blessing_row(self._cur_blessing_key, {k: v.get() for k, v in self.b_vars.items()}))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("保存加护失败", str(exc), parent=self)
             return False

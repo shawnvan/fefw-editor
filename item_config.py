@@ -628,6 +628,8 @@ class ItemConfigSession(skc.SkillSessionMixin):
         self._legion_dirty_flag = False
         self._skill_dirty_flag = False
         self._skill_msg_dirty_flag = False
+        self._deleted_item_ids: set[str] = set()
+        self._removed_item_rows: dict[str, gb.Row] = {}
         self._deleted_skill_ids: set[str] = set()
         self._base_disk_sha: dict[str, str | None] = self._snapshot_base_disk_shas()
         self._session_rev = 1
@@ -983,6 +985,16 @@ class ItemConfigSession(skc.SkillSessionMixin):
         return ent[1] if ent else None
 
     # ------------------------------------------------------------------ Item mutations
+    def find_shared_item_text_users(self, label, field="名前"):
+        return tuple(r.key for r in self.items_table().rows if label and r.values.get(field) == label)
+
+    def fork_item_text_label(self, row_idx_or_iid, field="名前", *, initial_text=None):
+        from mod_ref_guard import fork_text
+        label = fork_text(self.items_table().rows, self.item_msg_doc, row_idx_or_iid, field, initial_text, "MIID_")
+        self._item_dirty = self._msg_dirty = True
+        self._session_rev += 1
+        return label
+
     def update_item_row(
         self,
         row_idx: int,
@@ -1022,10 +1034,11 @@ class ItemConfigSession(skc.SkillSessionMixin):
         new_key: str,
         *,
         new_name_label: str = "",
-        new_name_zh: str = "",
+        new_name_zh: str | None = None,
         new_help_label: str = "",
-        new_help_zh: str = "",
+        new_help_zh: str | None = None,
     ) -> int:
+        from mod_ref_guard import allocate_unique_msbt_label, _clone_msbt_doc
         new_key = new_key.strip()
         if not new_key:
             raise ValueError("新道具内部编号 (IID_*) 不能为空")
@@ -1045,16 +1058,78 @@ class ItemConfigSession(skc.SkillSessionMixin):
             values=copy.deepcopy(src.values),
             in_sheet_tbl=True,
         )
-        if new_name_label:
-            cloned.values["名前"] = new_name_label.strip()
-            if new_name_zh:
-                self.set_msg_text(new_name_label.strip(), new_name_zh)
-        if new_help_label:
-            cloned.values["ヘルプ"] = new_help_label.strip()
-            if new_help_zh:
-                self.set_msg_text(new_help_label.strip(), new_help_zh)
+        trial_doc = None
+        doc_changed = False
+        allocated_labels: list[str] = []
+        must_exist_labels: list[str] = []
+        for field_name, raw_label, req_zh, prefix in (
+            ("名前", new_name_label, new_name_zh, "MIID_"),
+            ("ヘルプ", new_help_label, new_help_zh, "MIID_H_"),
+        ):
+            req_label = (raw_label or "").strip()
+            if not req_label:
+                continue
+            if self.item_msg_doc is None:
+                raise ValueError("缺少 Item.msbt.zst 文本包，无法绑定或创建独立文本键")
+            src_lbl = str(src.values.get(field_name, "") or "")
+            if req_zh is None:
+                if req_label in self.item_msg_doc.labels:
+                    cloned.values[field_name] = req_label
+                    must_exist_labels.append(req_label)
+                    continue
+                if src_lbl and src_lbl in self.item_msg_doc.labels:
+                    resolved = allocate_unique_msbt_label(
+                        req_label,
+                        tbl.rows,
+                        self.item_msg_doc,
+                        prefix=prefix,
+                        extra_occupied=allocated_labels,
+                    )
+                    cloned.values[field_name] = resolved
+                    allocated_labels.append(resolved)
+                    must_exist_labels.append(resolved)
+                    if trial_doc is None:
+                        trial_doc = _clone_msbt_doc(self.item_msg_doc)
+                    trial_doc._set_blob(resolved, self.item_msg_doc.txt_entries[self.item_msg_doc.labels[src_lbl]])
+                    doc_changed = True
+                    continue
+                raise ValueError(f"无法创建文本键 {req_label}：未提供文本且源文本键不存在")
+
+            resolved = allocate_unique_msbt_label(
+                req_label,
+                tbl.rows,
+                self.item_msg_doc,
+                prefix=prefix,
+                extra_occupied=allocated_labels,
+            )
+            cloned.values[field_name] = resolved
+            allocated_labels.append(resolved)
+            must_exist_labels.append(resolved)
+            if trial_doc is None:
+                trial_doc = _clone_msbt_doc(self.item_msg_doc)
+            if (src_lbl and src_lbl in self.item_msg_doc.labels
+                    and req_zh == self.msg_text(src_lbl)):
+                trial_doc._set_blob(resolved, self.item_msg_doc.txt_entries[self.item_msg_doc.labels[src_lbl]])
+                doc_changed = True
+            elif self._update_doc_msg_text(trial_doc, self._van_item_arg_labels, resolved, req_zh):
+                doc_changed = True
+
+        target_doc = trial_doc if trial_doc is not None else self.item_msg_doc
+        for lbl in must_exist_labels:
+            if target_doc is None or lbl not in target_doc.labels:
+                raise ValueError(f"新绑定的 MSBT 文本键不存在：{lbl}")
+        if doc_changed and trial_doc is not None:
+            trial_doc.to_bytes()
+
+        if doc_changed and trial_doc is not None and self.item_msg_doc is not None:
+            vars(self.item_msg_doc).update(vars(trial_doc))
+            self._msg_dirty = True
 
         tbl.rows.append(cloned)
+        if hasattr(self, "_rows") and isinstance(self._rows, dict):
+            self._rows[new_key] = cloned
+        self._deleted_item_ids.discard(new_key)
+        self._removed_item_rows.pop(new_key, None)
         self._item_dirty = True
         self._session_rev += 1
         return len(tbl.rows) - 1
@@ -1067,11 +1142,24 @@ class ItemConfigSession(skc.SkillSessionMixin):
         if ent is None:
             return False
         row.values = copy.deepcopy(ent[1].values)
+        self._deleted_item_ids.discard(row.key)
         self._item_dirty = True
         self._session_rev += 1
         return True
 
-    def delete_added_item_row(self, row_idx: int) -> bool:
+    def restore_deleted_item(self, iid: str) -> None:
+        if self.find_item_row(iid) or iid not in self._removed_item_rows:
+            raise ValueError("没有可恢复的已删除道具")
+        rows = self.items_table().rows
+        row = self._removed_item_rows.pop(iid)
+        rows.insert(row.idx, row)
+        for i, current in enumerate(rows):
+            current.idx = i
+        self._deleted_item_ids.discard(iid)
+        self._item_dirty = True
+        self._session_rev += 1
+
+    def delete_added_item_row(self, row_idx: int, *, ref_snapshot=None, allow_readonly_refs=False) -> bool:
         tbl = self.items_table()
         row = tbl.rows[row_idx]
         if row.key in self._van_item_map:
@@ -1080,6 +1168,11 @@ class ItemConfigSession(skc.SkillSessionMixin):
         van_tbl = self.van_bf.table("アイテム")
         if van_tbl and row_idx < len(van_tbl.rows):
             raise ValueError("不能删除原版行位置内的条目")
+        if ref_snapshot is not None:
+            from mod_ref_guard import check_delete_dependencies
+            check_delete_dependencies(ref_snapshot, row.key).require_allowed(allow_readonly_refs)
+        self._removed_item_rows[row.key] = row
+        self._deleted_item_ids.add(row.key)
         tbl.rows.pop(row_idx)
         for i in range(row_idx, len(tbl.rows)):
             tbl.rows[i].idx = i
@@ -2485,6 +2578,8 @@ class ItemConfigSession(skc.SkillSessionMixin):
                     self._rows = {r.key: r for r in itbl.rows if r.key} if itbl else {}
                 self.base_bf = copy.deepcopy(self.cur_bf)
                 self._item_dirty = False
+                self._deleted_item_ids.clear()
+                self._removed_item_rows.clear()
                 if same_mod_root:
                     self._base_disk_sha["Item.bin"] = _sha256_bytes(item_bytes).hex()
             if legion_bytes is not None:

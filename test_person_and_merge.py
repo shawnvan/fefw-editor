@@ -272,6 +272,8 @@ class PersonAndMergeTests(unittest.TestCase):
             app = ModViewerApp(vanilla_dir=ROOT, mod_dir=MYMOD if MYMOD.is_dir() else None, initial_mode="person_edit")
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable: {exc}")
+        from test_mod_ref_guard import expect_edit_previews
+        expect_edit_previews(self, 'PID_')
         app.withdraw()
         try:
             app.update_idletasks()

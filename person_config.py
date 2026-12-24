@@ -275,6 +275,8 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         self.forked_fid_sources: dict[str, str] = {}
 
         self._session_rev = 0
+        self._deleted_person_ids: set[str] = set()
+        self._removed_person_rows: dict[str, gb.Row] = {}
         self._edit_seq = 0
         self._exported_project_files: dict[str, dict[str, str | None]] = {}
         self._own_deleted_project_keys: dict[str, dict[str, str]] = {}
@@ -1343,9 +1345,17 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         if cached is not None and cached[0] == cache_key:
             return cached[1]
 
+        fid_map = self.resolve_fids(self.person_table().rows, self.asset_rules_table().rows,
+                                    self.asset_appearance_table().rows)
+        self._fid_map_cache = (cache_key, fid_map)
+        return fid_map
+
+    @classmethod
+    def resolve_fids(cls, persons, rules, appearances) -> dict[str, str]:
+        """Resolve effective appearance bindings without creating a session."""
         # 1. Index AssetTable rules by every condition token once: O(R)
         tok_to_rules: dict[str, list[tuple[int, gb.Row]]] = {}
-        for idx, r in enumerate(self.asset_rules_table().rows):
+        for idx, r in enumerate(rules):
             seen_toks: set[str] = set()
             for cl in (r.values.get("条件") or []):
                 for tok in cl:
@@ -1355,14 +1365,14 @@ class PersonConfigSession(PersonPortraitAssetMixin):
 
         # 2. Index appearance table keys once: O(A)
         app_keys: dict[str, str] = {}
-        for ar in self.asset_appearance_table().rows:
+        for ar in appearances:
             if ar.key:
                 app_keys[ar.key] = ar.key
                 if ar.key.startswith("FID_"):
                     app_keys[ar.key.removeprefix("FID_")] = ar.key
 
         # 3. Pre-index Person.bin rows by PID for O(1) アセット流用 traversal
-        person_by_pid = {r.key: r for r in self.person_table().rows if r.key}
+        person_by_pid = {r.key: r for r in persons if r.key}
 
         fid_map: dict[str, str] = {}
         eff_tok_fid_cache: dict[tuple[frozenset[str], frozenset[str], str], str] = {}
@@ -1405,7 +1415,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
                 for tok in eff_all:
                     for idx, r in tok_to_rules[tok]:
                         cand_by_idx[idx] = r
-                rule = self._pick_primary_asset_rule(
+                rule = cls._pick_primary_asset_rule(
                     set(eff_all),
                     sorted(cand_by_idx.items()),
                     direct_tokens=set(eff_direct),
@@ -1421,7 +1431,6 @@ class PersonConfigSession(PersonPortraitAssetMixin):
             if cached_fid:
                 fid_map[pid] = cached_fid
 
-        self._fid_map_cache = (cache_key, fid_map)
         return fid_map
 
     def find_default_body_rule(
@@ -1662,7 +1671,9 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         new_mpid = f"MPID_{suffix}"
         if any(str(r.values.get("名前", "")) == new_mpid for r in self.person_table().rows):
             errs.append(f"生成的名称键已存在: {new_mpid}")
-        elif self.msg_docs.get("person") is not None and new_mpid in self.msg_docs["person"].get_texts():
+        elif (self.msg_docs.get("person") is not None and new_mpid in self.msg_docs["person"].labels
+              and (new_pid not in self._removed_person_rows
+                   or self._removed_person_rows[new_pid].values.get("名前") != new_mpid)):
             errs.append(f"生成的 Person.msbt 标签已存在: {new_mpid}")
 
         if allocate_serial:
@@ -1952,6 +1963,8 @@ class PersonConfigSession(PersonPortraitAssetMixin):
             self._fid_map_cache = None
             raise
 
+        self._deleted_person_ids.discard(new_pid)
+        self._removed_person_rows.pop(new_pid, None)
         return {
             "pid": new_pid,
             "mpid": new_mpid,
@@ -2017,6 +2030,17 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         while f"{base}_{n}" in used:
             n += 1
         return f"{base}_{n}"
+
+    def find_shared_person_text_users(self, label, field="名前"):
+        return tuple(r.key for r in self.person_table().rows if label and r.values.get(field) == label)
+
+    def fork_person_text_label(self, pid, field="名前", *, initial_text=None):
+        from mod_ref_guard import fork_text
+        label = fork_text(self.person_table().rows, self.msg_docs.get("person"), pid, field, initial_text, "MPID_")
+        self.dirty_bins["person"] = self.dirty_msgs["person"] = True
+        self._edit_seq += 1
+        self._session_rev += 1
+        return label
 
     def update_person_row(
         self,
@@ -2713,17 +2737,36 @@ class PersonConfigSession(PersonPortraitAssetMixin):
         if row is None or pid not in self._base_person_map:
             raise ValueError("仅可还原基线中已存在的角色")
         row.values = copy.deepcopy(self._base_person_map[pid])
+        self._deleted_person_ids.discard(pid)
+        self.dirty_bins["person"] = True
         self._edit_seq += 1
         mpid = str(row.values.get("名前", ""))
         if mpid and mpid in self._base_msgs["person"]:
             self.set_msg_text("person", mpid, self._base_msgs["person"][mpid])
 
-    def delete_added_person(self, pid: str) -> None:
+    def restore_deleted_person(self, pid: str) -> None:
+        if self.find_person_row(pid) or pid not in self._removed_person_rows:
+            raise ValueError("没有可恢复的已删除角色")
+        rows = self.person_table().rows
+        row = self._removed_person_rows.pop(pid)
+        rows.insert(row.idx, row)
+        for i, current in enumerate(rows):
+            current.idx = i
+        self._deleted_person_ids.discard(pid)
+        self.dirty_bins["person"] = True
+        self._edit_seq += 1
+
+    def delete_added_person(self, pid: str, *, ref_snapshot=None, allow_readonly_refs=False) -> None:
         if pid in self._van_person_map:
             raise ValueError("原版自带角色不可删除，请使用还原功能")
         ptbl = self.person_table()
         for i, r in enumerate(ptbl.rows):
             if r.key == pid:
+                if ref_snapshot is not None:
+                    from mod_ref_guard import check_delete_dependencies
+                    check_delete_dependencies(ref_snapshot, pid).require_allowed(allow_readonly_refs)
+                self._removed_person_rows[pid] = r
+                self._deleted_person_ids.add(pid)
                 ptbl.rows.pop(i)
                 for j, rr in enumerate(ptbl.rows):
                     rr.idx = j
@@ -3294,5 +3337,7 @@ class PersonConfigSession(PersonPortraitAssetMixin):
                 self.existing_mod_portraits[face_id] = self.mod_data_root / "UI" / "Face" / face_id
             self._refresh_existing_mod_face_arcs()
         self.staged_portraits.clear()
+        self._deleted_person_ids.clear()
+        self._removed_person_rows.clear()
         self._rebuild_baseline_caches()
         self._session_rev += 1

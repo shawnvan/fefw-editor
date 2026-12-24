@@ -1,6 +1,8 @@
 """map_config_ui.py - Interactive Tkinter Map Configuration Editor frame for mod_viewer.py."""
 from __future__ import annotations
 
+import mod_ref_ui as guard_ui
+
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -863,6 +865,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
 
         # Populate linked Person.bin template
         prow = self.session.person_row(pid)
+        guard_ui.show_shared(self, pid)
         self._cur_person = prow
         self._unit_form_snapshot = self._snapshot_unit_form()
         if prow is None:
@@ -1102,13 +1105,13 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         except ValueError as exc:
             messagebox.showerror("输入错误", f"角色模板数值输入无效：{exc}", parent=self)
             return False
-        prow.values["相対成長"] = rel_g
-        prow.values["固定成長"] = fix_g
-        for k, v in parsed_stats.items():
-            prow.values[k] = v
-        prow.values["兵種"] = self.p_job_var.get().strip()
-        prow.values["落下アイテム"] = [x.strip() for x in self.p_drops_var.get().split(",") if x.strip()]
-        prow.values["強制スキル"] = [x.strip() for x in self.p_skills_var.get().split(",") if x.strip()]
+        changes = {**parsed_stats, "相対成長": rel_g, "固定成長": fix_g,
+                   "兵種": self.p_job_var.get().strip(),
+                   "落下アイテム": [x.strip() for x in self.p_drops_var.get().split(",") if x.strip()],
+                   "強制スキル": [x.strip() for x in self.p_skills_var.get().split(",") if x.strip()]}
+        if not guard_ui.guard_map_person(self, prow, changes):
+            return False
+        prow.values.update(changes)
         self.session.mark_bin_dirty("Person.bin")
         self._person_form_snapshot = self._snapshot_person_form()
         self._update_dirty_lbl()
@@ -1180,6 +1183,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                 return
             stage_ids = [self._cur_stage.stage_id]
         if not self._guard_map_switch_draft("执行批量预设"):
+            return
+        if not guard_ui.guard_map_batch(self, stage_ids, st_add, st_scale):
             return
         rep = self.session.apply_preset(
             stage_ids,

@@ -26,7 +26,8 @@ import mod_global_save as mgs
 from mod_merge_ui import ModMergeFrame
 import mod_project as mp
 import mod_ref_index as mri
-from mod_ref_ui import GlobalRefBrowserFrame, GlobalRefWindow
+from mod_ref_ui import GlobalRefBrowserFrame, GlobalRefWindow, SharedTemplateBanner
+import mod_ref_guard
 from mod_ui_theme import (
     FONT_PRESETS,
     THEMES,
@@ -400,6 +401,9 @@ class ModViewerApp(tk.Tk):
         # Status bar (packed bottom before workspace so switching views keeps it visible)
         status_bar = ttk.Frame(self, style="Header.TFrame", padding=(12, 5))
         status_bar.pack(side="bottom", fill="x")
+        self._mute_normal_impact_preview = False
+        self.restore_impact_btn = ttk.Button(status_bar, text="普通预览已静音 · 点击恢复",
+                                             command=lambda: self.set_impact_mute(False))
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(status_bar, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
 
@@ -1153,6 +1157,7 @@ class ModViewerApp(tk.Tk):
         new_van_gd = mp._find_vanilla_gamedata(raw_van)
         staged = self._stage_editor_sessions(new_van_gd, self.mod_dir)
         self._commit_editor_sessions(staged)
+        self.set_impact_mute(False)
         self._vanilla_raw_dir = raw_van
         self.vanilla_dir = new_van_gd
         self.van_lbl.configure(text=f"基线: {_short_path(self.vanilla_dir, 26)}")
@@ -1193,6 +1198,7 @@ class ModViewerApp(tk.Tk):
         new_mod_dir = mp.resolve_mod_gamedata_dir(path)
         staged = self._stage_editor_sessions(self.vanilla_dir, new_mod_dir)
         self._commit_editor_sessions(staged)
+        self.set_impact_mute(False)
         self.mod_dir = new_mod_dir
         self.mod_lbl.configure(text=f"Mod: {_short_path(self.mod_dir, 26)}")
         self._bin_cache.clear()
@@ -1343,6 +1349,9 @@ class ModViewerApp(tk.Tk):
                     on_open_global_ref=self.open_global_ref_query,
                     on_data_changed=self.notify_editor_data_changed,
                 )
+                self._map_editor.impact_guard_host = self
+                self._map_editor.shared_banner = SharedTemplateBanner(self._map_editor, self._map_editor)
+                self._map_editor.shared_banner.pack(fill="x", before=self._map_editor.pack_slaves()[0])
                 self._map_editor.pack(fill="both", expand=True)
                 self._load_map_editor()
             else:
@@ -1365,6 +1374,9 @@ class ModViewerApp(tk.Tk):
                     ref_index_provider=self._ensure_ref_snapshot_for_inline,
                     on_data_changed=self.notify_editor_data_changed,
                 )
+                self._item_editor.impact_guard_host = self
+                self._item_editor.shared_banner = SharedTemplateBanner(self._item_editor, self._item_editor)
+                self._item_editor.shared_banner.pack(fill="x", before=self._item_editor.pack_slaves()[0])
                 self._item_editor.pack(fill="both", expand=True)
                 self._load_item_editor()
             else:
@@ -1387,6 +1399,9 @@ class ModViewerApp(tk.Tk):
                     ref_index_provider=self._ensure_ref_snapshot_for_inline,
                     on_data_changed=self.notify_editor_data_changed,
                 )
+                self._skill_editor.impact_guard_host = self
+                self._skill_editor.shared_banner = SharedTemplateBanner(self._skill_editor, self._skill_editor)
+                self._skill_editor.shared_banner.pack(fill="x", before=self._skill_editor.pack_slaves()[0])
                 self._skill_editor.pack(fill="both", expand=True)
                 self._load_skill_editor()
             else:
@@ -1410,6 +1425,9 @@ class ModViewerApp(tk.Tk):
                     on_open_global_ref=self.open_global_ref_query,
                     on_jump_ref=self.open_reference_target,
                 )
+                self._job_editor.impact_guard_host = self
+                self._job_editor.shared_banner = SharedTemplateBanner(self._job_editor, self._job_editor)
+                self._job_editor.shared_banner.pack(fill="x", before=self._job_editor.pack_slaves()[0])
                 self._job_editor.pack(fill="both", expand=True)
                 self._load_job_editor()
             else:
@@ -1429,6 +1447,9 @@ class ModViewerApp(tk.Tk):
                     on_open_global_ref=self.open_global_ref_query,
                     on_data_changed=self.notify_editor_data_changed,
                 )
+                self._person_editor.impact_guard_host = self
+                self._person_editor.shared_banner = SharedTemplateBanner(self._person_editor, self._person_editor)
+                self._person_editor.shared_banner.pack(fill="x", before=self._person_editor.pack_slaves()[0])
                 self._person_editor.pack(fill="both", expand=True)
                 self._load_person_editor()
             else:
@@ -1494,6 +1515,28 @@ class ModViewerApp(tk.Tk):
         self._notify_ref_index_changed(full=False)
 
     # ------------------------------------------------------------------ global ref query & jump routing
+    def set_impact_mute(self, muted):
+        self._mute_normal_impact_preview = muted
+        if muted:
+            self.restore_impact_btn.pack(side="right")
+        else:
+            self.restore_impact_btn.pack_forget()
+
+    def ensure_fresh_guard_snapshot(self, *, expected=None):
+        mgr = self.get_ref_index_manager()
+        mgr.set_roots(self._vanilla_raw_dir, self.mod_dir)
+        if expected is None and (self._ref_building or self._ref_dirty_pending or self._ref_debounce_after_id):
+            mgr.cancel_active_build()
+            self._reset_ref_runtime_state(clear_views=False)
+            self._set_ref_building_ui(False, "")
+            if mgr.snapshot:
+                mgr.snapshot.guard_version = None
+        previous = mgr.snapshot
+        snap = mod_ref_guard.ensure_fresh_guard_snapshot(mgr, expected=expected)
+        if snap is not previous:
+            self._broadcast_ref_snapshot(snap)
+        return snap
+
     def _current_sessions_snapshot(self) -> mri.LoadedSessionsSnapshot:
         return mri.LoadedSessionsSnapshot(
             item_skill_session=self._shared_item_skill_session,
@@ -1569,7 +1612,7 @@ class ModViewerApp(tk.Tk):
                 self._mode.get() == "ref_query"
                 or (self._ref_window is not None and self._ref_window.winfo_exists())
                 or (self._item_editor is not None and self._item_editor.session is not None)
-                or (self._skill_editor is not None and self._skill_editor.session is not None)
+                or any(ed is not None for ed in (self._skill_editor, self._job_editor, self._person_editor, self._map_editor))
             )
             if need_rebuild:
                 self.request_ref_index_build(force_full=True)
@@ -1654,6 +1697,9 @@ class ModViewerApp(tk.Tk):
                     ed.on_global_ref_snapshot(snap)
                 except tk.TclError:
                     pass
+        for editor in (self._map_editor, self._item_editor, self._skill_editor, self._job_editor, self._person_editor):
+            if editor and hasattr(editor, "shared_banner"):
+                editor.shared_banner.refresh(snap, editor.shared_banner.owner)
         for cb in list(self._ref_listeners):
             try:
                 cb(snap)
@@ -1822,6 +1868,10 @@ class ModViewerApp(tk.Tk):
             ed = self._skill_editor
             if ed is None:
                 return False
+            if sub == "range":
+                if not ed.select_range_group(target.group):
+                    return False
+                return True
             if sub == "blessing":
                 return ed.select_blessing_by_id(target.entity_id or target.row_key)
             return ed.select_skill_by_id(target.entity_id or target.row_key)
@@ -1848,6 +1898,14 @@ class ModViewerApp(tk.Tk):
             ed = self._person_editor
             if ed is None:
                 return False
+            if sub == "learnset":
+                if not snap:
+                    return self._fallback_browse_from_target(target)
+                key = mod_ref_guard.template_key("person_learnset", target.group)
+                owners = snap.template_users.get(key, ())
+                if not owners:
+                    return self._fallback_browse_from_target(target)
+                return ed.select_learnset(owners[0].row_key, target.group, target.row_idx)
             if sub == "growth" or target.table == "成長リスト":
                 glid = target.group or target.entity_id or target.row_key
                 if ed.find_person_for_growth_group(glid) is None:

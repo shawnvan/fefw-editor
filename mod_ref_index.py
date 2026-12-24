@@ -16,7 +16,9 @@ Strictly read-only Phase 1 query engine for FEFW Mod Workbench:
 from __future__ import annotations
 
 from collections import defaultdict
+from types import MappingProxyType, SimpleNamespace
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -219,12 +221,27 @@ class EntityRecord:
 
 
 @dataclass(frozen=True)
+class TemplateKey:
+    kind: str
+    source_file: str
+    table: str
+    template_id: str
+
+
+KNOWN_NON_TABLE_BINS = frozenset({"Gmap/Data.bin"})
+
+
+@dataclass(frozen=True)
 class SkippedFileRecord:
     """Diagnostic record for a binary/MSBT skipped during index scanning."""
 
     file_rel: str
     source_layer: str
     reason: str
+
+    @property
+    def known_non_table(self):
+        return self.file_rel in KNOWN_NON_TABLE_BINS
 
 
 @dataclass(frozen=True)
@@ -324,6 +341,8 @@ class _FileFragment:
     glid_pairs: tuple[tuple[str, str], ...] = ()  # (glid, pid)
     diagnostics: tuple[str, ...] = ()
     error: str = ""
+    templates: tuple = ()
+    appearance_rows: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -400,24 +419,9 @@ def _format_value_preview(val: Any, *, max_len: int = 120) -> str:
     return txt
 
 
-def _is_dlc_or_readonly_file(file_rel: str, table: str) -> bool:
-    if file_rel.startswith(("Dispos/", "HubDispos/")):
-        return file_rel.startswith("HubDispos/")
-    stem = Path(file_rel).stem
-    if re.search(r"_P\d+$", stem):
-        return True
-    managed: dict[str, frozenset[str]] = {
-        "Item.bin": frozenset({"アイテム", "店", "抽選"}),
-        "Legion.bin": frozenset({"軍団兵"}),
-        "Skill.bin": frozenset({"スキル", "加護"}),
-        "Job.bin": frozenset({"兵種", "乗り物", "支援効果"}),
-        "Person.bin": frozenset({"個人"}),
-        "Growth.bin": frozenset({"成長リスト"}),
-    }
-    allowed = managed.get(file_rel)
-    if allowed is None:
-        return True
-    return table not in allowed
+def _is_dlc_or_readonly_file(file_rel: str, table: str, stems=None) -> bool:
+    from mod_ref_guard import is_managed_ref_location
+    return not is_managed_ref_location(file_rel, table, editable_dispos_stems=stems)
 
 
 def _is_aid_two_hop_file(file_rel: str) -> bool:
@@ -444,14 +448,15 @@ def _is_ignored_bin_path(path: Path) -> bool:
     return False
 
 
-def _file_stat_sig(path: Path | None) -> tuple[str, int, int] | None:
+def _file_stat_sig(path: Path | None) -> tuple[str, int, int, int, int, int, bytes] | None:
     if path is None:
         return None
     try:
         if not path.is_file():
             return None
         st = path.stat()
-        return (str(path), st.st_mtime_ns, st.st_size)
+        digest = hashlib.blake2b(path.read_bytes(), digest_size=16).digest()
+        return (str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, digest)
     except OSError:
         return None
 
@@ -476,6 +481,8 @@ def _make_jump_target(
     elif file_rel == "Skill.bin":
         if table == "スキル":
             return RefJumpTarget("skill_edit", "skill", row_key, file_rel, table, group, row_key, row_idx, field)
+        if table == "範囲":
+            return RefJumpTarget("skill_edit", "range", group, file_rel, table, group, row_key, row_idx, field)
         if table == "加護":
             return RefJumpTarget("skill_edit", "blessing", row_key, file_rel, table, group, row_key, row_idx, field)
     elif file_rel == "Job.bin":
@@ -487,6 +494,8 @@ def _make_jump_target(
             return RefJumpTarget("job_edit", "support", group or row_key, file_rel, table, group, row_key, row_idx, field)
     elif file_rel == "Person.bin" and table == "個人":
         return RefJumpTarget("person_edit", "person", row_key, file_rel, table, group, row_key, row_idx, field)
+    elif file_rel == "Growth.bin" and table == "技能習得":
+        return RefJumpTarget("person_edit", "learnset", group, file_rel, table, group, row_key, row_idx, field)
     elif file_rel == "Growth.bin" and table == "成長リスト":
         return RefJumpTarget("person_edit", "growth", group or row_key, file_rel, table, group, row_key, row_idx, field)
     elif file_rel.startswith("Dispos/") and table == "配置":
@@ -595,6 +604,77 @@ def _msbt_doc_fingerprint(doc: Any) -> int:
         return id(doc)
 
 
+_TEMPLATE_FIELDS = {
+    ("スキル", "効果範囲"): ("skill_range", "Skill.bin", "範囲"),
+    ("スキル", "表示範囲"): ("skill_range", "Skill.bin", "範囲"),
+    ("兵種", "乗り物"): ("job_ride", "Job.bin", "乗り物"),
+    ("個人", "成長リスト"): ("person_growth_list", "Growth.bin", "成長リスト"),
+    ("個人", "技能習得"): ("person_learnset", "Growth.bin", "技能習得"),
+    ("個人", "アセット流用"): ("person_asset_inherit", "Person.bin", "個人"),
+    ("アイテム", "抽選グループ"): ("item_lottery", "Item.bin", "抽選"),
+}
+_OWNER_TABLES = {"アイテム": "Item", "スキル": "Skill", "兵種": "Job", "個人": "Person"}
+
+
+def _template_fields(file, table, values):
+    owner = _OWNER_TABLES.get(table)
+    if owner and file in (owner+".bin", owner+"_P0.bin", owner+"_P1.bin"):
+        for field in ("名前", "ヘルプ"):
+            val = str(values.get(field) or "").strip()
+            if val and not _is_sentinel(val):
+                yield field, TemplateKey("msbt_label", f"Msg/CNzh/{owner}.msbt.zst", table, val)
+        for (source, field), spec in _TEMPLATE_FIELDS.items():
+            if source != table:
+                continue
+            raw = values.get(field)
+            for token in dict.fromkeys(raw if isinstance(raw, (list, tuple)) else (raw,)):
+                if token and not _is_sentinel(token):
+                    yield field, TemplateKey(*spec, token)
+        for token in (str(values.get("アセットフラグ") or "").strip(),):
+            if token.startswith("AID_"):
+                yield "アセットフラグ", TemplateKey("asset_flag", "AssetTable.bin", "アセット情報", token)
+    support = values.get("支援効果")
+    if isinstance(support, str) and support:
+        yield "支援効果", TemplateKey("job_support", "Job.bin", "支援効果", support)
+
+
+def _aggregate_templates(fragments, *, appearance_cache=None):
+    from person_config import PersonConfigSession
+    uses = defaultdict(list)
+    app_sig = tuple((rel, frag.sig, len(frag.appearance_rows))
+                    for rel, frag in sorted(fragments.items()) if frag.appearance_rows)
+    cached_app = None
+    if appearance_cache is not None and appearance_cache[0] == app_sig:
+        cached_app = appearance_cache[1]
+    rows = defaultdict(list) if cached_app is None else None
+    for frag in fragments.values():
+        for key, edge in frag.templates:
+            uses[key].append(edge)
+        if rows is not None:
+            for table, row in frag.appearance_rows:
+                rows[table].append(row)
+    if cached_app is not None:
+        for key, edges in cached_app.items():
+            uses[key].extend(edges)
+    else:
+        app_uses = defaultdict(list)
+        apps = rows["容姿情報"]
+        faces = {r.key: str(r.values.get("フェイス") or "").partition("_")[0] for r in apps}
+        owners = {r.key: r for r in rows["個人"]}
+        for pid, fid in PersonConfigSession.resolve_fids(owners.values(), rows["アセットテーブル"], apps).items():
+            for kind, field, tok in (("appearance_fid", "容姿", fid), ("spine_prefix", "フェイス", faces.get(fid))):
+                if tok:
+                    key = TemplateKey(kind, "AssetTable.bin", "容姿情報", tok)
+                    edge = _RawRefEdge(tok, owners[pid].layer, "Person.bin", "個人", "",
+                                       pid, owners[pid].idx, field, tok)
+                    uses[key].append(edge)
+                    app_uses[key].append(edge)
+        if appearance_cache is not None:
+            appearance_cache[0] = app_sig
+            appearance_cache[1] = {k: tuple(dict.fromkeys(v)) for k, v in app_uses.items()}
+    return {k: tuple(dict.fromkeys(v)) for k, v in uses.items()}
+
+
 def _extract_row_into(
     *,
     file_rel: str,
@@ -617,8 +697,20 @@ def _extract_row_into(
     msbt_uses: list[_RawMsbtUse],
     bf_rows: list[tuple[str, str, str, str]],
     glid_pairs: list[tuple[str, str]],
+    templates: list, appearance_rows: list,
     extra_field_vals: dict[str, Any] | None = None,
 ) -> None:
+    if (is_person_file and tname == "個人") or (file_rel == "AssetTable.bin" and tname in ("容姿情報", "アセットテーブル")):
+        fields = ("アセット流用", "アセットフラグ", "条件", "容姿", "頭モデル", "髪モデル", "体モデル", "フェイス")
+        projected = {k: vals[k] for k in fields if k in vals}
+        if "条件" in projected:
+            projected["条件"] = tuple(tuple(c) for c in projected["条件"] or ())
+        appearance_rows.append((tname, SimpleNamespace(key=rkey, values=projected, idx=ridx, layer=source_layer)))
+    for data in (vals, extra_field_vals):
+        if data:
+            for field, key in _template_fields(file_rel, tname, data):
+                templates.append((key, _RawRefEdge(key.template_id, source_layer, file_rel, tname,
+                                                   gname, rkey, ridx, field, key.template_id)))
     if is_battlefield and tname == "戦場" and rkey:
         bf_rows.append((
             rkey,
@@ -705,6 +797,8 @@ def _extract_row_into(
                     if def_type:
                         msbt_links.append((fn, sv))
 
+        if is_person_file and tname == "個人" and fn == "技能習得":
+            return
         toks = _walk_entity_tokens(v)
         if not toks:
             return
@@ -718,8 +812,6 @@ def _extract_row_into(
                 if fkey not in seen_fwd_keys:
                     seen_fwd_keys.add(fkey)
                     fwd_tokens.append((fn, tok, preview))
-            if tok == rkey and not (is_item_file and tname == "アイテム"):
-                continue
             if def_type and tok == rkey:
                 continue
             if tok in seen_field_toks:
@@ -826,6 +918,7 @@ def _extract_merged_person_fragment(
     refs: list[_RawRefEdge] = []
     msbt_uses: list[_RawMsbtUse] = []
     bf_rows: list[tuple[str, str, str, str]] = []
+    templates, appearance_rows = [], []
     glid_pairs: list[tuple[str, str]] = []
     diagnostics: list[str] = []
 
@@ -882,7 +975,7 @@ def _extract_merged_person_fragment(
                     is_item_file=False, is_skill_file=False, is_person_file=True,
                     is_job_file=False, is_legion_file=False, is_asset_file=False,
                     is_growth_file=False, is_battlefield=False,
-                    defs=defs, refs=refs, msbt_uses=msbt_uses, bf_rows=bf_rows, glid_pairs=glid_pairs,
+                    defs=defs, refs=refs, msbt_uses=msbt_uses, bf_rows=bf_rows, glid_pairs=glid_pairs, templates=templates, appearance_rows=appearance_rows,
                 )
                 continue
 
@@ -903,7 +996,7 @@ def _extract_merged_person_fragment(
                     is_item_file=False, is_skill_file=False, is_person_file=True,
                     is_job_file=False, is_legion_file=False, is_asset_file=False,
                     is_growth_file=False, is_battlefield=False,
-                    defs=defs, refs=refs, msbt_uses=msbt_uses, bf_rows=bf_rows, glid_pairs=glid_pairs,
+                    defs=defs, refs=refs, msbt_uses=msbt_uses, bf_rows=bf_rows, glid_pairs=glid_pairs, templates=templates, appearance_rows=appearance_rows,
                 )
                 continue
 
@@ -946,7 +1039,7 @@ def _extract_merged_person_fragment(
                 is_item_file=False, is_skill_file=False, is_person_file=True,
                 is_job_file=False, is_legion_file=False, is_asset_file=False,
                 is_growth_file=False, is_battlefield=False,
-                defs=defs, refs=refs, msbt_uses=msbt_uses, bf_rows=bf_rows, glid_pairs=glid_pairs,
+                defs=defs, refs=refs, msbt_uses=msbt_uses, bf_rows=bf_rows, glid_pairs=glid_pairs, templates=templates, appearance_rows=appearance_rows,
                 extra_field_vals=extra_vals or None,
             )
 
@@ -970,7 +1063,7 @@ def _extract_merged_person_fragment(
         msbt_uses=dedup_uses,
         battlefield_rows=tuple(bf_rows),
         lottery_group_counts=(),
-        glid_pairs=tuple(glid_pairs),
+        glid_pairs=tuple(glid_pairs), templates=tuple(templates), appearance_rows=tuple(appearance_rows),
         diagnostics=tuple(diagnostics),
     )
 
@@ -986,6 +1079,7 @@ def _extract_bin_fragment(
     msbt_uses: list[_RawMsbtUse] = []
     bf_rows: list[tuple[str, str, str, str]] = []
     lottery_counts: list[tuple[str, int]] = []
+    templates, appearance_rows = [], []
     glid_pairs: list[tuple[str, str]] = []
 
     is_item_file = file_rel in ("Item.bin", "Item_P0.bin", "Item_P1.bin")
@@ -1033,7 +1127,7 @@ def _extract_bin_fragment(
                 refs=refs,
                 msbt_uses=msbt_uses,
                 bf_rows=bf_rows,
-                glid_pairs=glid_pairs,
+                glid_pairs=glid_pairs, templates=templates, appearance_rows=appearance_rows,
             )
 
     return _FileFragment(
@@ -1045,7 +1139,7 @@ def _extract_bin_fragment(
         msbt_uses=tuple(msbt_uses),
         battlefield_rows=tuple(bf_rows),
         lottery_group_counts=tuple(lottery_counts),
-        glid_pairs=tuple(glid_pairs),
+        glid_pairs=tuple(glid_pairs), templates=tuple(templates), appearance_rows=tuple(appearance_rows),
     )
 
 
@@ -1076,6 +1170,7 @@ class GlobalRefSnapshot:
         vanilla_root: Path | None,
         mod_data_root: Path | None,
         diagnostics: tuple[str, ...] = (),
+        template_users=None,
     ) -> None:
         self.entities = entities
         self.msbt_texts = msbt_texts
@@ -1086,6 +1181,16 @@ class GlobalRefSnapshot:
         self.dispos_stage_map = dispos_stage_map
         self.playable_dispos = playable_dispos
         self.glid_to_pid = glid_to_pid
+        self.template_users = MappingProxyType(template_users or {})
+        owners = defaultdict(set)
+        growth = {}
+        for key, edges in self.template_users.items():
+            for edge in edges:
+                owners[edge.row_key].add(key)
+            if key.kind == "person_growth_list":
+                growth[key.template_id] = tuple(dict.fromkeys(e.row_key for e in edges))
+        self.glid_to_pids = MappingProxyType(growth)
+        self.owner_templates = MappingProxyType({k: frozenset(v) for k, v in owners.items()})
         self._lottery_group_counts = lottery_group_counts
         self._cn_names = cn_names
         self.skipped_files = skipped_files
@@ -1193,7 +1298,7 @@ class GlobalRefSnapshot:
                 label=f"{lbl_name} ({u.row_key}) · {u.field}" if u.row_key else f"{u.file_rel}:{u.table}.{u.field}",
                 stage_id=self.stage_label_for(u.file_rel),
                 jump_target=jt,
-                is_readonly_or_dlc=_is_dlc_or_readonly_file(u.file_rel, u.table),
+                is_readonly_or_dlc=_is_dlc_or_readonly_file(u.file_rel, u.table, self.playable_dispos),
                 msbt_key=msbt_key,
                 msbt_text=txt,
             ))
@@ -1337,7 +1442,7 @@ class GlobalRefSnapshot:
                             label=f"共享 {mkey} ← {u_name} ({u.row_key}) · {u.field}",
                             stage_id=self.stage_label_for(u.file_rel),
                             jump_target=u_jt,
-                            is_readonly_or_dlc=_is_dlc_or_readonly_file(u.file_rel, u.table),
+                            is_readonly_or_dlc=_is_dlc_or_readonly_file(u.file_rel, u.table, self.playable_dispos),
                             msbt_key=mkey,
                             msbt_text=mtxt,
                         ))
@@ -1366,7 +1471,7 @@ class GlobalRefSnapshot:
                         label=f"经 {aid} → {edge.file_rel}:{edge.table} {row_disp} · {edge.field}",
                         stage_id=self.stage_label_for(edge.file_rel),
                         jump_target=jt,
-                        is_readonly_or_dlc=_is_dlc_or_readonly_file(edge.file_rel, edge.table),
+                        is_readonly_or_dlc=_is_dlc_or_readonly_file(edge.file_rel, edge.table, self.playable_dispos),
                         via_aid=aid,
                     ))
 
@@ -1437,7 +1542,7 @@ class GlobalRefSnapshot:
                 label=lbl,
                 stage_id=stage_id,
                 jump_target=jt,
-                is_readonly_or_dlc=_is_dlc_or_readonly_file(edge.file_rel, edge.table),
+                is_readonly_or_dlc=_is_dlc_or_readonly_file(edge.file_rel, edge.table, self.playable_dispos),
             ))
 
         all_hits = tuple(forward + reverse + shared)
@@ -1479,6 +1584,7 @@ class GlobalRefIndexManager:
         self._fragments: dict[str, _FileFragment] = {}
         self._msbt_cache: dict[str, tuple[Any, dict[str, str], str, str]] = {}
         self._live_fp_cache: dict[tuple[str, int], tuple[Any, Any]] = {}
+        self._appearance_tpl_cache: list[Any] = [None, {}]
         self._cn_names: dict[str, dict[str, str]] | None = None
         self._snapshot: GlobalRefSnapshot | None = None
         self._build_gen: int = 0
@@ -1533,6 +1639,7 @@ class GlobalRefIndexManager:
             self._fragments.clear()
             self._msbt_cache.clear()
             self._live_fp_cache.clear()
+            self._appearance_tpl_cache = [None, {}]
             self._snapshot = None
 
     def cancel_active_build(self) -> None:
@@ -1816,7 +1923,11 @@ class GlobalRefIndexManager:
                 continue
 
             path, layer = disk_bins[rel]
-            sig = (layer, *_file_stat_sig(path)) if _file_stat_sig(path) else (layer, str(path), 0, 0)
+            if rel in KNOWN_NON_TABLE_BINS:
+                skipped.append(SkippedFileRecord(rel, layer, "已知非表文件"))
+                continue
+            fsig = _file_stat_sig(path)
+            sig = (layer, *fsig) if fsig is not None else (layer, str(path), 0, 0, 0, 0, 0, b"")
             prev = prior_frags.get(rel)
             if prev is not None and prev.sig == sig:
                 new_frags[rel] = prev
@@ -2017,6 +2128,7 @@ class GlobalRefIndexManager:
             vanilla_root=van_root,
             mod_data_root=mod_data_root,
             diagnostics=tuple(all_diagnostics),
+            template_users=_aggregate_templates(new_frags, appearance_cache=self._appearance_tpl_cache),
         )
 
         with self._lock:
@@ -2045,6 +2157,8 @@ class GlobalRefIndexManager:
         pre_frags: dict[str, _FileFragment] = {}
         for rel, (bf, layer, sig) in live_bins.items():
             prev = prior_frags.get(rel)
+            if layer != "memory" and getattr(self, "_guard_disk_overlay", False):
+                continue
             if prev is not None and prev.sig == sig and prev.source_layer == layer:
                 pre_frags[rel] = prev
             else:

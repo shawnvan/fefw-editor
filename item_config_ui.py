@@ -1,6 +1,8 @@
 """item_config_ui.py - Interactive Tkinter Item.bin browser & editor frame."""
 from __future__ import annotations
 
+import mod_ref_ui as guard_ui
+
 from pathlib import Path
 import re
 import tkinter as tk
@@ -1577,6 +1579,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return
         tbl = self.session.items_table()
         row = tbl.rows[idx]
+        guard_ui.show_shared(self, row.key)
         st = self.session.row_status(idx)
         self.i_title.configure(text=f"#{idx} · {st.zh_name or row.key} ({row.key})")
 
@@ -1835,7 +1838,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return False
         try:
             updates = {k: var.get() for k, var in self._legion_vars.items()}
-            self.session.update_legion_row(self._cur_legion_lid, updates)
+            outcome = guard_ui.guarded_edit(self, self._cur_legion_lid, lambda trial: trial.update_legion_row(self._cur_legion_lid, updates))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("保存军团修改失败", str(exc))
             return False
@@ -1867,7 +1872,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                 "比較": 1 if a1 > 0 else 0,
                 "必要スキル": self._art_vars["必要スキル"].get(),
             }
-            self.session.update_skill_row(self._cur_art_sid, updates)
+            outcome = guard_ui.guarded_edit(self, self._cur_art_sid, lambda trial: trial.update_skill_row(self._cur_art_sid, updates))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("保存战技修改失败", str(exc))
             return False
@@ -1892,7 +1899,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def _unlock_art_crest(self) -> None:
         if not self.session or not self._cur_art_sid:
             return
-        self.session.update_skill_row(self._cur_art_sid, {"引数１": 0, "比較": 0})
+        outcome = guard_ui.guarded_edit(self, self._cur_art_sid, lambda trial: trial.update_skill_row(self._cur_art_sid, {'引数１': 0, '比較': 0}))
+        if outcome is None:
+            return False
         if "引数１" in self._art_vars:
             new_a1 = "0 - 无纹章限制"
             self._art_vars["引数１"].set(new_a1)
@@ -1911,7 +1920,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if cr is None:
             return
         currently_locked = int(cr.values.get("引数１", 0) or 0) != 0
-        self.session.set_creator_range_unlocked(currently_locked)
+        outcome = guard_ui.guarded_edit(self, cr.key, lambda trial: trial.set_creator_range_unlocked(currently_locked))
+        if outcome is None:
+            return False
         if self._cur_item_idx is not None:
             row = self.session.items_table().rows[self._cur_item_idx]
             self._refresh_item_skill_and_ref_labels()
@@ -1927,7 +1938,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         pre_eq = [str(x) for x in (row.values.get("装備スキル", []) or [])]
         has_recoil = recoil_sid in pre_eq
         enable_recoil = not has_recoil
-        self.session.set_item_recoil_enabled(self._cur_item_idx, enable_recoil)
+        outcome = guard_ui.guarded_edit(self, row.key, lambda trial: trial.set_item_recoil_enabled(self._cur_item_idx, enable_recoil))
+        if outcome is None:
+            return False
         row = self.session.items_table().rows[self._cur_item_idx]
 
         def _toggle_skill_token(tokens: list[str], sid: str, enable: bool) -> list[str]:
@@ -2095,7 +2108,14 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                     return False
 
         try:
-            self.session.update_item_row(idx, updates, name_zh=name_zh, help_zh=help_zh)
+            # Rebinding a label must not copy the old display text over the new label.
+            if n_lbl != cur_row.values.get("名前"):
+                name_zh = None
+            if h_lbl != cur_row.values.get("ヘルプ"):
+                help_zh = None
+            outcome = guard_ui.guarded_edit(self, cur_row.key, lambda trial: trial.update_item_row(idx, updates, name_zh=name_zh, help_zh=help_zh))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("保存道具字段失败", str(exc))
             return False
@@ -2127,7 +2147,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         try:
             new_idx = self.session.clone_item_row(
                 self._cur_item_idx, new_key,
-                new_name_label=name_lbl, new_name_zh=new_zh or "",
+                new_name_label=name_lbl, new_name_zh=new_zh if name_lbl else None,
             )
         except Exception as exc:
             messagebox.showerror("复制失败", str(exc))
@@ -2142,7 +2162,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def _revert_item(self, to_vanilla: bool) -> None:
         if not self.session or self._cur_item_idx is None:
             return
-        ok = self.session.revert_item_row(self._cur_item_idx, to_vanilla=to_vanilla)
+        outcome = guard_ui.guarded_edit(self, self.session.items_table().rows[self._cur_item_idx].key, lambda trial: trial.revert_item_row(self._cur_item_idx, to_vanilla=to_vanilla))
+        if outcome is None:
+            return False
+        ok = outcome.value
         if not ok:
             messagebox.showinfo("提示", "该条目在目标基线中不存在，无法恢复。")
             return
@@ -2159,7 +2182,8 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not messagebox.askyesno("确认删除", f"确认从当前 Item.bin 删除新增道具 {row.key}？"):
             return
         try:
-            self.session.delete_added_item_row(self._cur_item_idx)
+            if not guard_ui.guarded_delete(self, row.key, "delete_added_item_row", self._cur_item_idx):
+                return
         except Exception as exc:
             messagebox.showerror("无法删除", str(exc))
             return
@@ -2387,7 +2411,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
             return False
         try:
             vals = {k: var.get() for k, var in self.l_vars.items()}
-            self.session.update_lottery_row(self._cur_lot_group, self._cur_lot_idx, vals)
+            outcome = guard_ui.guarded_edit(self, "", lambda trial: trial.update_lottery_row(self._cur_lot_group, self._cur_lot_idx, vals),
+                template=guard_ui.guard.template_key("item_lottery", self._cur_lot_group))
+            if outcome is None:
+                return False
         except Exception as exc:
             messagebox.showerror("抽奖池编辑失败", str(exc), parent=self)
             return False
@@ -2408,7 +2435,11 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self.wait_window(dlg)
         if not dlg.result:
             return
-        idx = self.session.add_lottery_row(self._cur_lot_group, dlg.result)
+        outcome = guard_ui.guarded_edit(self, "", lambda trial: trial.add_lottery_row(self._cur_lot_group, dlg.result),
+            template=guard_ui.guard.template_key("item_lottery", self._cur_lot_group))
+        if outcome is None:
+            return False
+        idx = outcome.value
         self._refresh_lottery_items()
         self._refresh_lottery_groups()
         self.lot_item_tree.selection_set(f"L:{idx}")
@@ -2419,7 +2450,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def _remove_lottery_item(self) -> None:
         if not self.session or not self._cur_lot_group or self._cur_lot_idx is None:
             return
-        self.session.remove_lottery_row(self._cur_lot_group, self._cur_lot_idx)
+        outcome = guard_ui.guarded_edit(self, "", lambda trial: trial.remove_lottery_row(self._cur_lot_group, self._cur_lot_idx),
+            template=guard_ui.guard.template_key("item_lottery", self._cur_lot_group))
+        if outcome is None:
+            return False
         self._cur_lot_idx = None
         self._lottery_form_snapshot = None
         self._refresh_lottery_items()

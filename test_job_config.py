@@ -335,6 +335,8 @@ class TestJobConfigPhase1(unittest.TestCase):
                 mod_dir=MYMOD_ROOT if MYMOD_ROOT.is_dir() else None,
                 initial_mode="job_edit",
             )
+            from test_mod_ref_guard import expect_edit_previews
+            expect_edit_previews(self, 'JID_軽騎兵')
             app.withdraw()
             try:
                 app.update_idletasks()

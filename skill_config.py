@@ -1277,6 +1277,70 @@ class SkillSessionMixin:
             if d:
                 self.all_skills.append((sid, d["name"], d["summary"]))
 
+    def _skill_dependents_map(self) -> dict[str, set[str]]:
+        sig = (getattr(self, "_session_rev", 0), len(self._skill_rows))
+        cached = getattr(self, "_skill_dep_rev_cache", None)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        rev: dict[str, set[str]] = {}
+        for sid, row in self._skill_rows.items():
+            if not sid or sid.startswith("SID_>"):
+                continue
+            vals = row.values
+            for fn in ("付与効果スキル", "同時習得スキル"):
+                for dep in (vals.get(fn) or ()):
+                    if isinstance(dep, str) and dep:
+                        rev.setdefault(dep, set()).add(sid)
+            for grp in (vals.get("必要スキル") or ()):
+                if isinstance(grp, (list, tuple)):
+                    for dep in grp:
+                        if isinstance(dep, str) and dep:
+                            rev.setdefault(dep, set()).add(sid)
+                elif isinstance(grp, str) and grp:
+                    rev.setdefault(grp, set()).add(sid)
+        self._skill_dep_rev_cache = (sig, rev)
+        return rev
+
+    def _refresh_skill_cache_entries(self, sids) -> None:
+        seeds = [sid for sid in dict.fromkeys(sids) if sid and sid in self._skill_rows and not sid.startswith("SID_>")]
+        if not seeds:
+            return
+        deps_map = self._skill_dependents_map()
+        visited: set[str] = set()
+        queue = list(seeds)
+        targets: list[str] = []
+        while queue:
+            cur = queue.pop(0)
+            if cur in visited or cur not in self._skill_rows or cur.startswith("SID_>"):
+                continue
+            visited.add(cur)
+            targets.append(cur)
+            for parent in deps_map.get(cur, ()):
+                if parent not in visited:
+                    queue.append(parent)
+        idx_by_sid = {esid: i for i, (esid, _n, _s) in enumerate(self.all_skills)}
+        for sid in targets:
+            d = self.describe_skill(sid)
+            if d is None:
+                continue
+            entry = (sid, d["name"], d["summary"])
+            pos = idx_by_sid.get(sid)
+            if pos is not None:
+                self.all_skills[pos] = entry
+            else:
+                idx_by_sid[sid] = len(self.all_skills)
+                self.all_skills.append(entry)
+
+    def _refresh_skill_cache_for_msbt_label(self, label: str) -> None:
+        if not label:
+            return
+        affected = [
+            sid for sid, row in self._skill_rows.items()
+            if row.values.get("名前") == label or row.values.get("ヘルプ") == label
+        ]
+        if affected:
+            self._refresh_skill_cache_entries(affected)
+
     def skill_msg_text(self, label: str) -> str:
         if not label:
             return ""
@@ -1285,10 +1349,23 @@ class SkillSessionMixin:
         return self._van_skill_msgs.get(label) or self._skill_msgs.get(label, "")
 
     def set_skill_msg_text(self, label: str, text: str) -> None:
-        if self._update_doc_msg_text(self.skill_msg_doc, self._van_skill_arg_labels, label, text):
+        from mod_ref_guard import _clone_msbt_doc
+        orig_doc = _clone_msbt_doc(self.skill_msg_doc) if self.skill_msg_doc is not None else None
+        orig_msgs = dict(self._skill_msgs)
+        orig_all = list(self.all_skills)
+        try:
+            if not self._update_doc_msg_text(self.skill_msg_doc, self._van_skill_arg_labels, label, text):
+                return
             self._skill_msgs[label] = text
-            self._skill_msg_dirty = True
-            self._session_rev += 1
+            self._refresh_skill_cache_for_msbt_label(label)
+        except BaseException:
+            if orig_doc is not None and self.skill_msg_doc is not None:
+                vars(self.skill_msg_doc).update(vars(orig_doc))
+            self._skill_msgs = orig_msgs
+            self.all_skills = orig_all
+            raise
+        self._skill_msg_dirty = True
+        self._session_rev += 1
 
     def skill_name(self, sid: str, name_key: str = "") -> str:
         if not sid:
@@ -1542,6 +1619,20 @@ class SkillSessionMixin:
             return None
         return next((r for r in tbl.rows if r.key == sid), None)
 
+    def find_shared_skill_text_users(self, label, field="名前"):
+        return tuple(r.key for r in self.skill_table().rows if label and r.values.get(field) == label)
+
+    def fork_skill_text_label(self, row_idx_or_sid, field="名前", *, initial_text=None):
+        from mod_ref_guard import fork_text
+        rows = self.skill_table().rows
+        label = fork_text(rows, self.skill_msg_doc, row_idx_or_sid, field, initial_text, "MSID_")
+        sid = rows[row_idx_or_sid].key if isinstance(row_idx_or_sid, int) else row_idx_or_sid
+        self._skill_dirty = self._skill_msg_dirty = True
+        self._skill_msgs[label] = self.skill_msg_text(label)
+        self._refresh_skill_cache_entries((sid,))
+        self._session_rev += 1
+        return label
+
     def update_skill_row(
         self,
         sid: str,
@@ -1577,15 +1668,7 @@ class SkillSessionMixin:
                 self.set_skill_msg_text(h_lbl, help_zh)
         self._skill_rows[sid] = row
         self._session_rev += 1
-        d = self.describe_skill(sid)
-        if d is not None:
-            entry = (sid, d["name"], d["summary"])
-            for i, (esid, _n, _s) in enumerate(self.all_skills):
-                if esid == sid:
-                    self.all_skills[i] = entry
-                    break
-            else:
-                self.all_skills.append(entry)
+        self._refresh_skill_cache_entries((sid,))
 
     def clone_skill_row(
         self,
@@ -1593,10 +1676,11 @@ class SkillSessionMixin:
         new_key: str,
         *,
         new_name_label: str = "",
-        new_name_zh: str = "",
+        new_name_zh: str | None = None,
         new_help_label: str = "",
-        new_help_zh: str = "",
+        new_help_zh: str | None = None,
     ) -> int:
+        from mod_ref_guard import allocate_unique_msbt_label, _clone_msbt_doc
         new_key = new_key.strip()
         if not new_key:
             raise ValueError("新特技内部编号 (SID_*) 不能为空")
@@ -1605,6 +1689,9 @@ class SkillSessionMixin:
             raise ValueError("未加载可编辑的 Skill.bin")
         if any(r.key == new_key for r in tbl.rows):
             raise ValueError(f"内部编号已存在: {new_key}")
+        dlc_conflict = next((fn for fn, r in self._skill_dlc_rows if r.key == new_key), None)
+        if dlc_conflict is not None:
+            raise ValueError(f"内部编号与只读 DLC 文件 {dlc_conflict} 中的特技冲突: {new_key}")
 
         src = tbl.rows[src_idx]
         max_er = max((r.excel_row for r in tbl.rows), default=5)
@@ -1618,23 +1705,107 @@ class SkillSessionMixin:
             values=copy.deepcopy(src.values),
             in_sheet_tbl=True,
         )
-        if new_name_label:
-            cloned.values["名前"] = new_name_label.strip()
-            if new_name_zh:
-                self.set_skill_msg_text(new_name_label.strip(), new_name_zh)
-        if new_help_label:
-            cloned.values["ヘルプ"] = new_help_label.strip()
-            if new_help_zh:
-                self.set_skill_msg_text(new_help_label.strip(), new_help_zh)
+        trial_doc = None
+        doc_changed = False
+        pending_msgs: dict[str, str] = {}
+        allocated_labels: list[str] = []
+        must_exist_labels: list[str] = []
+        for field_name, raw_label, req_zh, prefix in (
+            ("名前", new_name_label, new_name_zh, "MSID_"),
+            ("ヘルプ", new_help_label, new_help_zh, "MSID_H_"),
+        ):
+            req_label = (raw_label or "").strip()
+            if not req_label:
+                continue
+            if self.skill_msg_doc is None:
+                raise ValueError("缺少 Skill.msbt.zst 文本包，无法绑定或创建独立文本键")
+            src_lbl = str(src.values.get(field_name, "") or "")
+            if req_zh is None:
+                if req_label in self.skill_msg_doc.labels:
+                    cloned.values[field_name] = req_label
+                    must_exist_labels.append(req_label)
+                    continue
+                if src_lbl and src_lbl in self.skill_msg_doc.labels:
+                    resolved = allocate_unique_msbt_label(
+                        req_label,
+                        tbl.rows,
+                        self.skill_msg_doc,
+                        prefix=prefix,
+                        extra_occupied=allocated_labels,
+                    )
+                    cloned.values[field_name] = resolved
+                    allocated_labels.append(resolved)
+                    must_exist_labels.append(resolved)
+                    if trial_doc is None:
+                        trial_doc = _clone_msbt_doc(self.skill_msg_doc)
+                    trial_doc._set_blob(resolved, self.skill_msg_doc.txt_entries[self.skill_msg_doc.labels[src_lbl]])
+                    pending_msgs[resolved] = self.skill_msg_text(src_lbl)
+                    doc_changed = True
+                    continue
+                raise ValueError(f"无法创建文本键 {req_label}：未提供文本且源文本键不存在")
 
+            resolved = allocate_unique_msbt_label(
+                req_label,
+                tbl.rows,
+                self.skill_msg_doc,
+                prefix=prefix,
+                extra_occupied=allocated_labels,
+            )
+            cloned.values[field_name] = resolved
+            allocated_labels.append(resolved)
+            must_exist_labels.append(resolved)
+            if trial_doc is None:
+                trial_doc = _clone_msbt_doc(self.skill_msg_doc)
+            if (src_lbl and src_lbl in self.skill_msg_doc.labels
+                    and req_zh == self.skill_msg_text(src_lbl)):
+                trial_doc._set_blob(resolved, self.skill_msg_doc.txt_entries[self.skill_msg_doc.labels[src_lbl]])
+                pending_msgs[resolved] = req_zh
+                doc_changed = True
+            elif self._update_doc_msg_text(trial_doc, self._van_skill_arg_labels, resolved, req_zh):
+                pending_msgs[resolved] = req_zh
+                doc_changed = True
+
+        target_doc = trial_doc if trial_doc is not None else self.skill_msg_doc
+        for lbl in must_exist_labels:
+            if target_doc is None or lbl not in target_doc.labels:
+                raise ValueError(f"新绑定的 MSBT 文本键不存在：{lbl}")
+        if doc_changed and trial_doc is not None:
+            trial_doc.to_bytes()
+
+        # Snapshot pre-mutation state so any error (including describe_skill) rolls back cleanly.
+        orig_doc_snap = _clone_msbt_doc(self.skill_msg_doc) if doc_changed and self.skill_msg_doc is not None else None
+        orig_skill_msgs = dict(self._skill_msgs)
+        orig_rows_len = len(tbl.rows)
+        had_prev_row = new_key in self._skill_rows
+        prev_row_val = self._skill_rows.get(new_key)
+        orig_all_skills_len = len(self.all_skills)
+        try:
+            if doc_changed and trial_doc is not None and self.skill_msg_doc is not None:
+                vars(self.skill_msg_doc).update(vars(trial_doc))
+                self._skill_msgs.update(pending_msgs)
+            tbl.rows.append(cloned)
+            if not new_key.startswith("SID_>"):
+                self._skill_rows[new_key] = cloned
+            d = self.describe_skill(new_key)
+            if d is not None:
+                self.all_skills.append((new_key, d["name"], d["summary"]))
+        except BaseException:
+            if orig_doc_snap is not None and self.skill_msg_doc is not None:
+                vars(self.skill_msg_doc).update(vars(orig_doc_snap))
+            self._skill_msgs = orig_skill_msgs
+            del tbl.rows[orig_rows_len:]
+            if had_prev_row:
+                self._skill_rows[new_key] = prev_row_val
+            else:
+                self._skill_rows.pop(new_key, None)
+            del self.all_skills[orig_all_skills_len:]
+            raise
+
+        if doc_changed and trial_doc is not None and self.skill_msg_doc is not None:
+            self._skill_msg_dirty = True
         self._deleted_skill_ids.discard(new_key)
-        tbl.rows.append(cloned)
-        self._skill_rows[new_key] = cloned
         self._skill_dirty = True
         self._session_rev += 1
-        d = self.describe_skill(new_key)
-        if d is not None:
-            self.all_skills.append((new_key, d["name"], d["summary"]))
         return len(tbl.rows) - 1
 
     def revert_skill_row(self, row_idx: int, *, to_vanilla: bool = False) -> bool:
@@ -1801,7 +1972,7 @@ class SkillSessionMixin:
                     f"无法保存 {fname}：引用的特技 {', '.join(missing_now[:5])} 在目标 Skill.bin 中不存在（可能已被其他会话删除）"
                 )
 
-    def delete_added_skill_row(self, row_idx: int) -> bool:
+    def delete_added_skill_row(self, row_idx: int, *, ref_snapshot=None, allow_readonly_refs=False) -> bool:
         tbl = self.skill_table()
         if tbl is None:
             return False
@@ -1811,7 +1982,12 @@ class SkillSessionMixin:
         van_tbl = self.van_skill_bf.table("スキル") if self.van_skill_bf else None
         if van_tbl and row_idx < len(van_tbl.rows):
             raise ValueError("不能删除原版行位置内的条目")
-        refs = self._find_skill_delete_blockers(row.key)
+        if ref_snapshot is not None:
+            from mod_ref_guard import check_delete_dependencies
+            check_delete_dependencies(ref_snapshot, row.key).require_allowed(allow_readonly_refs)
+            refs = []
+        else:
+            refs = self._find_skill_delete_blockers(row.key)
         if refs:
             preview = "\n".join(f"• {r}" for r in refs[:8])
             tail = f"\n…等共 {len(refs)} 处引用" if len(refs) > 8 else ""

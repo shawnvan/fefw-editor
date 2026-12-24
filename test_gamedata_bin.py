@@ -2481,6 +2481,8 @@ class GameDataBinTests(unittest.TestCase):
             app = ModViewerApp(vanilla_dir=ROOT, mod_dir=mymod_dir, initial_mode="item_edit")
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable: {exc}")
+        from test_mod_ref_guard import expect_edit_previews
+        expect_edit_previews(self, 'SID_G0_TH_Art_Ruptured_Heaven')
         app.withdraw()
         try:
             app.update_idletasks()

@@ -1092,10 +1092,22 @@ class TestGroups3456RealTkIntegration(unittest.TestCase):
             self.assertTrue(ied.select_shop_row(shop_grp, 0))
         self.assertEqual(ied.s_vars["値段"].get(), "abc")
         # Different target + Yes on invalid price -> blocks jump, preserves draft
+        import mod_ref_ui as _guard_ui
+        _seen_previews: list[str] = []
+        def _confirm_item_preview(dlg):
+            self.assertIsInstance(dlg, _guard_ui.ImpactPreviewDialog)
+            self.assertEqual(dlg.report.target, "IID_木製の剣")
+            self.assertTrue(dlg.report.is_shared_mutation)
+            self.assertFalse(dlg.report.can_mute)
+            dlg.confirm.invoke()
+            _seen_previews.append(dlg.report.target)
+            return dlg.result
         with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=True), \
-             mock.patch("item_config_ui.messagebox.showerror") as m_err:
+             mock.patch("item_config_ui.messagebox.showerror") as m_err, \
+             mock.patch.object(_guard_ui._GuardDialog, "show", _confirm_item_preview):
             self.assertFalse(ied.select_shop_row(shop_grp, 1))
             m_err.assert_called_once()
+        self.assertEqual(_seen_previews, ["IID_木製の剣"])
         self.assertEqual(ied.s_vars["値段"].get(), "abc")
         # Discard draft cleanly
         with mock.patch("item_config_ui.messagebox.askyesnocancel", return_value=False):

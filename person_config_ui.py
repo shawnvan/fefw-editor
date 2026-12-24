@@ -1,6 +1,8 @@
 """person_config_ui.py - Route B Character Mod Editor UI embedded in ModViewerApp."""
 from __future__ import annotations
 
+import mod_ref_ui as guard_ui
+
 from pathlib import Path
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
@@ -483,6 +485,21 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             tuple(sorted((k, v.get()) for k, v in self.prf_vars.items())),
             tuple(sorted((k, v.get()) for k, v in self._roster_vars.items())),
         )
+
+    def sync_person_field_snapshot(self, field: str, value: str) -> None:
+        if self._person_form_snapshot is None:
+            return
+        name_zh, p_items, a_items, prf_items, r_items = self._person_form_snapshot
+        p_dict = dict(p_items)
+        if field in p_dict:
+            p_dict[field] = value
+            self._person_form_snapshot = (
+                name_zh,
+                tuple(sorted(p_dict.items())),
+                a_items,
+                prf_items,
+                r_items,
+            )
 
     def has_unapplied_draft(self) -> bool:
         if not self.session or not self._cur_pid or self._person_form_snapshot is None:
@@ -1166,6 +1183,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
 
     def _build_skills_learn_tab(self) -> None:
         sp = ScrollablePanel(self.nb)
+        self._learnset_tab = sp
         self.nb.add(sp, text="技能、物品与学习表")
         f = sp.body
 
@@ -1448,6 +1466,7 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         row = self.session.find_person_row(pid)
         if row is None:
             return
+        guard_ui.show_shared(self, pid)
         cname = self.session.person_name(pid)
         st = self.session.person_status(pid)
         self.title_lbl.configure(text=f"{cname} — {pid} [{'原版' if st.origin_status == 'vanilla' else st.origin_status}]")
@@ -1927,6 +1946,17 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
                 s_disp, eff_disp = "-", ""
             self.costume_tree.insert("", "end", iid=str(r_idx), values=(j_disp, s_disp, eff_disp))
 
+    def select_learnset(self, pid, lid, index):
+        if not self.select_person_by_id(pid):
+            return False
+        self.nb.select(self._learnset_tab)
+        self._cur_lid_var.set(lid)
+        self._refresh_learnset_tree()
+        if index is not None and self.learn_tree.exists(str(index)):
+            self.learn_tree.selection_set(str(index))
+            self.learn_tree.see(str(index))
+        return True
+
     def _refresh_learnset_tree(self) -> None:
         self.learn_tree.delete(*self.learn_tree.get_children())
         if not self.session:
@@ -2065,7 +2095,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         lvl = simpledialog.askinteger("习得等级", "请输入习得等级 (1~99):", initialvalue=1, minvalue=1, maxvalue=99, parent=self)
         if lvl is None:
             return
-        self.session.add_learnset_entry(lid, level=lvl, prof_type=0, prof_level=0, skill_id=dlg.result)
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.add_learnset_entry(lid, level=lvl, prof_type=0, prof_level=0, skill_id=dlg.result),
+            template=guard_ui.guard.template_key("person_learnset", lid))
+        if outcome is None:
+            return False
         self._refresh_learnset_tree()
         self._update_dirty_lbl()
 
@@ -2076,7 +2109,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         lid = self._cur_lid_var.get().strip()
         if not sel or not lid:
             return
-        self.session.remove_learnset_entry(lid, int(sel[0]))
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.remove_learnset_entry(lid, int(sel[0])),
+            template=guard_ui.guard.template_key("person_learnset", lid))
+        if outcome is None:
+            return False
         self._refresh_learnset_tree()
         self._update_dirty_lbl()
 
@@ -2114,7 +2150,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_pid:
             return
         kw = {"pre_jobs": jobs} if slot == "pre" else {"post_jobs": jobs}
-        res = self.session.update_person_default_jobs(self._cur_pid, **kw)
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.update_person_default_jobs(self._cur_pid, **kw))
+        if outcome is None:
+            return False
+        res = outcome.value
         fld = "前期デフォルト兵種" if slot == "pre" else "後期デフォルト兵種"
         updated = res["pre"] if slot == "pre" else res["post"]
         self._suppress_auto_sync = True
@@ -2219,14 +2258,13 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         # Ensure current GLID & start job from form are synced to Person row first
         cur_glid = self._pvar("成長リスト").get().strip()
         cur_job = self._pvar("兵種").get().split(" — ", 1)[0].strip()
-        self.session.update_person_row(self._cur_pid, {"成長リスト": cur_glid, "兵種": cur_job})
-        res = self.session.sync_default_jobs_from_growth(
-            self._cur_pid,
-            pre_max_level=pre_lvl,
-            post_max_level=post_lvl,
-            include_dismount=bool(self._sync_inc_dismount_var.get()),
-            include_start_job=bool(self._sync_inc_start_var.get()),
-        )
+        def sync_jobs(trial):
+            trial.update_person_row(self._cur_pid, {"成長リスト": cur_glid, "兵種": cur_job})
+            return trial.sync_default_jobs_from_growth(self._cur_pid, pre_max_level=pre_lvl, post_max_level=post_lvl, include_dismount=bool(self._sync_inc_dismount_var.get()), include_start_job=bool(self._sync_inc_start_var.get()))
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: sync_jobs(trial))
+        if outcome is None:
+            return False
+        res = outcome.value
         self._suppress_auto_sync = True
         try:
             self._pvar("前期デフォルト兵種").set(", ".join(res["pre"]))
@@ -2342,7 +2380,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if not new_glid:
             return
         try:
-            grp = self.session.clone_growth_list_group(cur_glid, new_glid, assign_to_pid=self._cur_pid)
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.clone_growth_list_group(cur_glid, new_glid, assign_to_pid=self._cur_pid))
+            if outcome is None:
+                return False
+            grp = outcome.value
             self._refresh_glid_combobox()
             self._suppress_auto_sync = True
             try:
@@ -2366,7 +2407,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if not glid:
             return
         try:
-            self.session.revert_growth_list_group(glid)
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.revert_growth_list_group(glid),
+                template=guard_ui.guard.template_key("person_growth_list", glid))
+            if outcome is None:
+                return False
             self._refresh_glid_combobox()
             self._refresh_identity_hints()
             self._refresh_growth_list_tree()
@@ -2386,8 +2430,6 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if self.session.find_growth_list_group(glid) is None:
             if not messagebox.askyesno("创建成长表", f"成长表 {glid} 尚不存在，是否先创建空白成长表？", parent=self):
                 return
-            self.session.ensure_growth_list_group(glid)
-            self._refresh_glid_combobox()
         init_cat = self._selected_growth_category()
         if init_cat is None:
             init_cat = 0
@@ -2397,7 +2439,15 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             return
         cat, lvl_col, tok = dlg.result
         try:
-            self.session.set_growth_list_step(glid, cat, lvl_col, tok)
+            def add_step(trial):
+                if trial.find_growth_list_group(glid) is None:
+                    trial.ensure_growth_list_group(glid)
+                trial.set_growth_list_step(glid, cat, lvl_col, tok)
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, add_step,
+                template=guard_ui.guard.template_key("person_growth_list", glid))
+            if outcome is None:
+                return False
+            self._refresh_glid_combobox()
             self._refresh_identity_hints()
             self._refresh_growth_list_tree()
             self._update_dirty_lbl()
@@ -2431,9 +2481,15 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
             return
         new_cat, new_lvl, new_tok = dlg.result
         try:
-            if new_lvl != old_lvl or new_cat != old_cat:
-                self.session.remove_growth_list_step(glid, old_cat, old_lvl)
-            self.session.set_growth_list_step(glid, new_cat, new_lvl, new_tok)
+            def move_step(trial):
+                if new_lvl != old_lvl or new_cat != old_cat:
+                    trial.remove_growth_list_step(glid, old_cat, old_lvl)
+                trial.set_growth_list_step(glid, new_cat, new_lvl, new_tok)
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: move_step(trial),
+                template=guard_ui.guard.template_key("person_growth_list", glid))
+            if outcome is None:
+                return False
+            self._refresh_glid_combobox()
             self._refresh_identity_hints()
             self._refresh_growth_list_tree()
             self._update_dirty_lbl()
@@ -2449,7 +2505,10 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if not sel or not glid:
             return
         cat_s, lvl_col = sel[0].split(":", 1)
-        self.session.remove_growth_list_step(glid, int(cat_s), lvl_col)
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.remove_growth_list_step(glid, int(cat_s), lvl_col),
+            template=guard_ui.guard.template_key("person_growth_list", glid))
+        if outcome is None:
+            return False
         self._refresh_identity_hints()
         self._refresh_growth_list_tree()
         self._update_dirty_lbl()
@@ -2528,11 +2587,9 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
 
         if not res_box:
             return
-        self.session.add_costume_restriction(
-            self._cur_pid,
-            job_id=res_box.get("job", ""),
-            skill_id=res_box.get("skill", ""),
-        )
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.add_costume_restriction(self._cur_pid, job_id=res_box.get('job', ''), skill_id=res_box.get('skill', '')))
+        if outcome is None:
+            return False
         self._populate_person_form(self._cur_pid)
         self._update_dirty_lbl()
         self._notify_data_changed()
@@ -2543,7 +2600,9 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         sel = self.costume_tree.selection()
         if not sel:
             return
-        self.session.remove_costume_restriction(int(sel[0]))
+        outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.remove_costume_restriction(int(sel[0])))
+        if outcome is None:
+            return False
         self._populate_person_form(self._cur_pid)
         self._update_dirty_lbl()
         self._notify_data_changed()
@@ -2564,7 +2623,9 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if new_val is None:
             return
         try:
-            self.session.update_person_row(self._cur_pid, {fname: new_val})
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.update_person_row(self._cur_pid, {fname: new_val}))
+            if outcome is None:
+                return False
             self._populate_person_form(self._cur_pid)
             self._refresh_person_list(keep_pid=self._cur_pid)
             self._update_dirty_lbl()
@@ -2614,16 +2675,11 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
                 if careers:
                     roster_texts[str(careers[0])] = self._roster_vars["経歴1"].get()
 
-            self.session.apply_person_bundle_edits(
-                pid,
-                person_updates=p_updates,
-                name_zh=self._name_zh_var.get().strip(),
-                append_reliance_rid=append_rid,
-                rule_updates=rule_updates,
-                app_updates=app_updates,
-                profile_updates=prf_updates,
-                roster_texts=roster_texts,
-            )
+            old_label = self.session.find_person_row(pid).values.get("名前")
+            name_edit = self._name_zh_var.get().strip() if p_updates.get("名前", old_label) == old_label else None
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.apply_person_bundle_edits(pid, person_updates=p_updates, name_zh=name_edit, append_reliance_rid=append_rid, rule_updates=rule_updates, app_updates=app_updates, profile_updates=prf_updates, roster_texts=roster_texts))
+            if outcome is None:
+                return False
 
             self._refresh_person_list(keep_pid=pid)
             self._populate_person_form(pid)
@@ -2663,7 +2719,9 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_pid:
             return
         try:
-            self.session.revert_person(self._cur_pid)
+            outcome = guard_ui.guarded_edit(self, self._cur_pid, lambda trial: trial.revert_person(self._cur_pid))
+            if outcome is None:
+                return False
             self.asset_resolver.update_staged_portraits(self.session.staged_portraits)
             self._refresh_person_list(keep_pid=self._cur_pid)
             self._populate_person_form(self._cur_pid)
@@ -2679,7 +2737,8 @@ class PersonConfigEditorFrame(BaseModEditorFrame):
         if not messagebox.askyesno("确认删除", f"确定删除新增角色 {pid} 吗？", parent=self):
             return
         try:
-            self.session.delete_added_person(pid)
+            if not guard_ui.guarded_delete(self, pid, "delete_added_person", pid):
+                return
             self._cur_pid = None
             self._person_form_snapshot = None
             self._refresh_person_list()
