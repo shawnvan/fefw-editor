@@ -1661,6 +1661,13 @@ class FaceMergeEngineTests(unittest.TestCase):
                 def configure(self, **kwargs):
                     pass
 
+            class _FakeButton:
+                def pack(self, **kwargs):
+                    pass
+
+                def pack_forget(self):
+                    pass
+
             class _FakeVar:
                 def __init__(self, val: str):
                     self._v = val
@@ -1691,9 +1698,17 @@ class FaceMergeEngineTests(unittest.TestCase):
             fake_app._skill_editor = None
             fake_app._job_editor = None
             fake_app._person_editor = None
+            fake_app._lazy_map_session = None
+            fake_app._lazy_job_session = None
+            fake_app._lazy_person_session = None
+            fake_app._shared_item_skill_session = None
             fake_app._bin_cache = {}
+            fake_app._bin_cache_sig = {}
             fake_app._diff_cache = {}
             fake_app.van_lbl = _FakeLabel()
+            fake_app.restore_impact_btn = _FakeButton()
+            fake_app._ref_asset_resolver = None
+            fake_app._ref_index_mgr = None
             fake_app._mode = _FakeVar("merge")
             fake_app._stage_editor_sessions = lambda vg, md: []  # type: ignore[assignment]
             fake_app._commit_editor_sessions = lambda st: None  # type: ignore[assignment]
