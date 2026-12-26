@@ -2355,10 +2355,10 @@ def verify_dispos_against_three_way_inputs(
         raise DisposReadbackError(
             f"独立三方回读失败：{rel_path} 按原始三方与选择应写出有效文件，但暂存磁盘缺失"
         )
-    import mod_tool as mt
+    import gamedata_verify as gv
     disk_bytes = staged_path.read_bytes()
     try:
-        mt.verify_raw_bin_bytes(disk_bytes)
+        gv.verify_raw_bin_bytes(disk_bytes)
         rb_bf = gb.read_bin(disk_bytes)
     except Exception as exc:
         raise DisposReadbackError(f"独立三方回读失败：{rel_path} 磁盘回读解析异常：{exc}") from exc

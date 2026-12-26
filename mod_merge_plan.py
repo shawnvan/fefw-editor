@@ -2751,10 +2751,6 @@ class _ObsoleteDiagIndex:
         return "原冲突已失效（当前不再构成冲突）"
 
 
-def _diagnose_obsolete_reason(saved_entry: SavedConflictEntry, current_plan: mm.MergePlan) -> str:
-    return _ObsoleteDiagIndex(current_plan).diagnose(saved_entry)
-
-
 def match_merge_plan(
     saved_plan: LoadedMergePlan,
     current_plan: mm.MergePlan,

@@ -409,20 +409,6 @@ format_help_preview = skc.format_help_preview
 coerce_field_value = skc.coerce_field_value
 
 
-def _encode_arg_text(text: str) -> bytes:
-    """Encode UTF-8 MSBT text, restoring `{n}` placeholders to FEFW control tags."""
-    out = bytearray()
-    last = 0
-    for m in _ARG_TAG_RE.finditer(text):
-        out.extend(text[last:m.start()].encode("utf-8"))
-        idx = int(m.group(1)) & 0xFF
-        out.extend(b"\x0e\x01\x00" + bytes([idx]) + b"\x00\x00\x00")
-        last = m.end()
-    out.extend(text[last:].encode("utf-8"))
-    out.append(0)
-    return bytes(out)
-
-
 def _update_segments_for_edited_text(
     orig_segs: list[str | int],
     new_text: str,

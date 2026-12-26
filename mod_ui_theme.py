@@ -142,6 +142,20 @@ def save_ui_settings(theme: str, font_size: str, romfs_dir: str | None = None) -
         pass
 
 
+def short_path(path: Path | None, max_len: int = 38) -> str:
+    if path is None:
+        return "未选择"
+    txt = str(path)
+    if len(txt) <= max_len:
+        return txt
+    parts = path.parts
+    if len(parts) >= 3:
+        tail = "/".join(parts[-3:])
+        if len(tail) + 2 <= max_len:
+            return f"…/{tail}"
+    return "…" + txt[-(max_len - 1):]
+
+
 def pick_font_family(candidates: list[str], fallback: str) -> str:
     try:
         have = {f.lower(): f for f in tkfont.families()}

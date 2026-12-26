@@ -32,7 +32,7 @@ jobs:
               py_compile.compile(str(path), doraise=True)
           for path in Path('.').glob('*.json'):
               json.loads(path.read_text(encoding='utf-8'))
-          for name in ('mod_viewer', 'mod_tool', 'gamedata_bin', 'msbt', 'fefw_core', 'mod_project',
+          for name in ('mod_viewer', 'mod_tool', 'gamedata_bin', 'gamedata_verify', 'msbt', 'fefw_core', 'mod_project',
                        'mod_session_base', 'merge_adapters', 'mod_global_save', 'mod_ref_index',
                        'mod_ref_guard', 'mod_ref_replace', 'mod_ref_ui', 'mod_merge',
                        'mod_merge_bin_structure', 'mod_merge_dispos', 'mod_merge_face',

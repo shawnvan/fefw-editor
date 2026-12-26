@@ -39,6 +39,7 @@ from mod_ui_theme import (
     load_ui_settings,
     refresh_widget_theme,
     save_ui_settings,
+    short_path,
     style_text_widget,
 )
 import msbt
@@ -153,17 +154,7 @@ MODE_TITLES: dict[str, str] = {
 
 
 def _short_path(path: Path | None, max_len: int = 38) -> str:
-    if path is None:
-        return "未选择"
-    txt = str(path)
-    if len(txt) <= max_len:
-        return txt
-    parts = path.parts
-    if len(parts) >= 3:
-        tail = "/".join(parts[-3:])
-        if len(tail) + 2 <= max_len:
-            return f"…/{tail}"
-    return "…" + txt[-(max_len - 1):]
+    return short_path(path, max_len=max_len)
 
 
 def _fmt_val(val: Any) -> str:
@@ -180,31 +171,6 @@ def _norm(val: Any) -> Any:
     if isinstance(val, list):
         return [_norm(x) for x in val]
     return val
-
-
-def _summarize_tdiff(td: dict[str, Any]) -> str:
-    if td.get("status") == "added_table":
-        return "+表"
-    if "groups" in td:
-        ag = sum(1 for g in td["groups"].values() if g.get("status") == "added_group")
-        rg = sum(1 for g in td["groups"].values() if g.get("status") == "removed_group")
-        mg = len(td["groups"]) - ag - rg
-        parts = []
-        if ag:
-            parts.append(f"+{ag}组")
-        if mg:
-            parts.append(f"~{mg}组")
-        if rg:
-            parts.append(f"-{rg}组")
-        return " ".join(parts)
-    parts = []
-    if td.get("added"):
-        parts.append(f"+{len(td['added'])}")
-    if td.get("modified"):
-        parts.append(f"~{len(td['modified'])}")
-    if td.get("removed"):
-        parts.append(f"-{len(td['removed'])}")
-    return " ".join(parts)
 
 
 class ModViewerApp(tk.Tk):

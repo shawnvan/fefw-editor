@@ -27,12 +27,13 @@ import tempfile
 import threading
 from typing import Any
 
+import fefw_core as core
 import g0_plan
 import gamedata_bin as gb
+import gamedata_verify as gv
 import merge_adapters as ma
 import mod_project as mp
 import mod_session_base as msb
-import mod_tool as mt
 import msbt
 
 HERE = Path(__file__).resolve().parent
@@ -466,10 +467,7 @@ def _file_sha256_hex(path: Path) -> str:
 
 
 def _fnv1_64_low32(text: str) -> int:
-    h = 0xCBF29CE484222325
-    for b in text.encode("utf-8"):
-        h = ((h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF) ^ b
-    return h & 0xFFFFFFFF
+    return core.id_hash(text)
 
 
 def _coerce_job_field(fdef: gb.FieldDef, raw_val: Any) -> Any:
@@ -3838,7 +3836,7 @@ class JobConfigSession:
         if not errors:
             try:
                 blob = gb.write_bin(cand_bf)
-                mt.verify_raw_bin_bytes(blob)
+                gv.verify_raw_bin_bytes(blob)
                 if target_is_g0:
                     van_bytes = (self.van_gd / "Job.bin").read_bytes()
                     g0_blockers = g0_plan.check_g0_native_compatibility(
@@ -3982,7 +3980,7 @@ class JobConfigSession:
 
             if self.dirty_bin:
                 blob = gb.write_bin(self.cur_job)
-                mt.verify_raw_bin_bytes(blob)
+                gv.verify_raw_bin_bytes(blob)
                 dest = gd_dir / "Job.bin"
                 staged.append((dest, blob))
                 updated_files.append(str(dest))
@@ -4342,7 +4340,7 @@ class JobConfigSession:
                 merged_bytes, m_info = ma.merge_bin_three_way(prev_job_bf, eff_disk_job_bf, self.cur_job)
                 if m_info.get("conflicts"):
                     raise ValueError(f"导出补丁冲突 (Job.bin): {m_info['conflicts'][:3]}")
-                mt.verify_raw_bin_bytes(merged_bytes)
+                gv.verify_raw_bin_bytes(merged_bytes)
                 final_job_bf = gb.read_bin(merged_bytes)
                 owned_job_fields = self._update_owned_bin_fields(
                     owned_job_fields, prev_job_bf, self.cur_job, final_job_bf, initial_disk_job_bf
@@ -4646,7 +4644,7 @@ class JobConfigSession:
                     merged_bytes, m_info = ma.merge_bin_three_way(prev_bf, disk_bin_bf, self.cur_job)
                     if m_info.get("conflicts"):
                         raise ValueError(f"导出 RomFS 合并冲突 (Job.bin): {m_info['conflicts'][:3]}")
-                    mt.verify_raw_bin_bytes(merged_bytes)
+                    gv.verify_raw_bin_bytes(merged_bytes)
                     final_job_bf = gb.read_bin(merged_bytes)
                 else:
                     final_job_bf = self.cur_job
@@ -4661,7 +4659,7 @@ class JobConfigSession:
             if has_bin_change:
                 if job_has_diff:
                     blob = gb.write_bin(final_job_bf)
-                    mt.verify_raw_bin_bytes(blob)
+                    gv.verify_raw_bin_bytes(blob)
                     expected_originals[dest_bin] = disk_bin_raw
                     writes.append((dest_bin, blob))
                     new_job_sha = hashlib.sha256(blob).hexdigest()

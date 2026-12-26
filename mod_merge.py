@@ -20,6 +20,7 @@ from typing import Any, Callable
 import unicodedata
 
 import gamedata_bin as gb
+import gamedata_verify as gv
 import job_config as jc
 import map_config as mc
 import merge_adapters as ma
@@ -34,7 +35,6 @@ from mod_merge_preflight import PreflightIssue, PreflightReport, preflight_merge
 import mod_merge_terrain as mmt
 import mod_project as mp
 import mod_session_base as msb
-import mod_tool as mt
 import msbt
 import skill_config as skc
 
@@ -2107,7 +2107,7 @@ def _check_person_reliance_post_integrity(
     r_blockers: list[tuple[str, str]] = []
 
     try:
-        mt.verify_raw_bin_bytes(merged_p_bytes)
+        gv.verify_raw_bin_bytes(merged_p_bytes)
         mp_bf = gb.read_bin(merged_p_bytes)
     except Exception as exc:
         p_blockers.append(("Person.bin", f"合并后 Person.bin 回读校验失败：{exc}"))
@@ -2163,7 +2163,7 @@ def _check_person_reliance_post_integrity(
     mr_bf: gb.BinFile | None = None
     if merged_r_bytes is not None:
         try:
-            mt.verify_raw_bin_bytes(merged_r_bytes)
+            gv.verify_raw_bin_bytes(merged_r_bytes)
             mr_bf = gb.read_bin(merged_r_bytes)
         except Exception as exc:
             r_blockers.append(("Reliance.bin", f"合并后 Reliance.bin 回读校验失败：{exc}"))
@@ -2459,7 +2459,7 @@ def _analyze_person_and_reliance(
         if raw is None:
             continue
         try:
-            mt.verify_raw_bin_bytes(raw)
+            gv.verify_raw_bin_bytes(raw)
             gb.read_bin(raw)
         except Exception as exc:
             parse_blockers[rel].append(
@@ -2853,7 +2853,7 @@ def _analyze_regular_bin(
         chosen_bytes = a_bytes if a_bytes is not None else b_bytes
         assert chosen_bytes is not None
         try:
-            mt.verify_raw_bin_bytes(chosen_bytes)
+            gv.verify_raw_bin_bytes(chosen_bytes)
             new_bf = gb.read_bin(chosen_bytes)
         except Exception as exc:
             blk = _make_blocker_item(
@@ -2963,13 +2963,13 @@ def _analyze_regular_bin(
         blockers.append(_make_blocker_item(rel_posix, f"原版 {rel_posix} 无法解析：{exc}", seq=_next_seq()))
     if a_bytes is not None:
         try:
-            mt.verify_raw_bin_bytes(a_bytes)
+            gv.verify_raw_bin_bytes(a_bytes)
             a_bf = gb.read_bin(a_bytes)
         except Exception as exc:
             blockers.append(_make_blocker_item(rel_posix, f"Mod A 的 {rel_posix} 无法安全解析或校验：{exc}", seq=_next_seq()))
     if b_bytes is not None:
         try:
-            mt.verify_raw_bin_bytes(b_bytes)
+            gv.verify_raw_bin_bytes(b_bytes)
             b_bf = gb.read_bin(b_bytes)
         except Exception as exc:
             blockers.append(_make_blocker_item(rel_posix, f"Mod B 的 {rel_posix} 无法安全解析或校验：{exc}", seq=_next_seq()))
@@ -3046,7 +3046,7 @@ def _analyze_regular_bin(
     # Verify candidate container sanity when no structural blockers already exist
     if not any(it.kind == "blocker" for it in items) and merged_bytes and not info.get("preview_write_skipped"):
         try:
-            mt.verify_raw_bin_bytes(merged_bytes)
+            gv.verify_raw_bin_bytes(merged_bytes)
         except Exception as exc:
             items.append(_make_blocker_item(rel_posix, f"合并候选二进制校验失败：{exc}", seq=_next_seq()))
 
@@ -5261,92 +5261,6 @@ class _MergedLayeredView:
         return ids if found else None
 
 
-def _iter_skill_ref_tuples(bf: gb.BinFile, fname: str) -> list[tuple[str, str, str]]:
-    """Return `[(object_label, field_name, sid), ...]` for every non-sentinel skill reference in `bf`."""
-    out: list[tuple[str, str, str]] = []
-    sentinels = mgs._SKILL_SENTINELS
-
-    def _add(obj: str, fld: str, val: Any, *, self_key: str = "") -> None:
-        if isinstance(val, str):
-            if val and val not in sentinels and val != self_key:
-                out.append((obj, fld, val))
-        elif isinstance(val, (list, tuple)):
-            for elem in val:
-                _add(obj, fld, elem, self_key=self_key)
-
-    fname_low = fname.lower()
-    if fname_low in ("item.bin", "item_p0.bin", "item_p1.bin"):
-        tbl = bf.table("アイテム")
-        if tbl is not None:
-            for idx, r in enumerate(tbl.rows):
-                obj = f"アイテム/{r.key or f'#{idx}'}"
-                _add(obj, "使用スキル", r.values.get("使用スキル"))
-                for fld in ("装備スキル", "所持スキル", "付与スキル", "解除スキル", "必要スキル", "禁止スキル"):
-                    _add(obj, fld, r.values.get(fld))
-    elif fname_low == "legion.bin":
-        tbl = bf.table("軍団兵")
-        if tbl is not None:
-            for idx, r in enumerate(tbl.rows):
-                obj = f"軍団兵/{r.key or f'#{idx}'}"
-                _add(obj, "計略", r.values.get("計略"))
-                _add(obj, "追加スキル", r.values.get("追加スキル"))
-    elif fname_low == "person.bin":
-        tbl = bf.table("個人")
-        if tbl is not None:
-            for idx, r in enumerate(tbl.rows):
-                obj = f"個人/{r.key or f'#{idx}'}"
-                for fld in ("強制スキル", "除外スキル", "強制戦技", "除外戦技"):
-                    _add(obj, fld, r.values.get(fld))
-        dtbl = bf.table("難易度差分")
-        if dtbl is not None:
-            for idx, r in enumerate(dtbl.rows):
-                obj = f"難易度差分/{r.key or f'#{idx}'}"
-                for fld in ("初期スキル", "潜在スキル", "初期スキル#2", "潜在スキル#2", "初期スキル#3", "潜在スキル#3"):
-                    _add(obj, fld, r.values.get(fld))
-    elif fname_low == "growth.bin":
-        ltbl = bf.table("技能習得")
-        if ltbl is not None:
-            if ltbl.kind == 2:
-                for grp in ltbl.groups:
-                    for idx, r in enumerate(grp.rows):
-                        _add(f"技能習得/{grp.name}[#{idx}]", "スキル", r.values.get("スキル"))
-            else:
-                for idx, r in enumerate(ltbl.rows):
-                    _add(f"技能習得/{r.key or f'#{idx}'}", "スキル", r.values.get("スキル"))
-    elif fname_low == "costume.bin":
-        ctbl = bf.table("衣装制限")
-        if ctbl is not None:
-            for idx, r in enumerate(ctbl.rows):
-                _add(f"衣装制限/{r.key or f'#{idx}'}", "禁止スキル", r.values.get("禁止スキル"))
-    elif fname_low in ("skill.bin", "skill_p0.bin", "skill_p1.bin"):
-        stbl = bf.table("スキル")
-        if stbl is not None:
-            for idx, r in enumerate(stbl.rows):
-                obj = f"スキル/{r.key or f'#{idx}'}"
-                for fld in (
-                    "同時習得スキル",
-                    "付与効果スキル",
-                    "必要スキル",
-                    "無効スキル",
-                    "必要スキル#2",
-                    "無効スキル#2",
-                    "強化スキル",
-                    "バーストスキル",
-                    "耐性スキル",
-                    "増強無効化",
-                    "継続行動条件",
-                    "配置条件",
-                ):
-                    _add(obj, fld, r.values.get(fld), self_key=r.key)
-        btbl = bf.table("加護")
-        if btbl is not None:
-            for idx, r in enumerate(btbl.rows):
-                obj = f"加護/{r.key or f'#{idx}'}"
-                for fld in ("レベル１", "レベル２", "レベル３"):
-                    _add(obj, fld, r.values.get(fld))
-    return out
-
-
 def _validate_job_bin_standalone(
     cand_bf: gb.BinFile,
     van_bf: gb.BinFile | None,
@@ -6178,7 +6092,7 @@ def validate_merged_outputs_standalone(
     parsed_map: dict[str, gb.BinFile] = {}
     for rel_path, (blob, bf) in sorted(final_bins.items()):
         try:
-            mt.verify_raw_bin_bytes(blob)
+            gv.verify_raw_bin_bytes(blob)
             reparsed = gb.read_bin(blob)
         except Exception as exc:
             line = f"{rel_path} 二进制格式校验失败：{exc}"
@@ -7773,7 +7687,7 @@ def _build_merged_bin_for_export(
             structural_tables={mmd.DISPOS_TABLE_NAME},
         )
         if write_err is None and blob_opt is not None:
-            mt.verify_raw_bin_bytes(blob_opt)
+            gv.verify_raw_bin_bytes(blob_opt)
             bf = gb.read_bin(blob_opt)
             return blob_opt, bf, manifest, None
         return b"", out_bf, manifest, (write_err or "Dispos 二进制序列化失败")
@@ -7807,7 +7721,7 @@ def _build_merged_bin_for_export(
         structural_tables=set(struct_s.get("structural_tables") or ()),
     )
     if write_err is None:
-        mt.verify_raw_bin_bytes(blob)
+        gv.verify_raw_bin_bytes(blob)
         bf = gb.read_bin(blob)
     else:
         bf = out_bf
@@ -8647,7 +8561,7 @@ def _prepare_merge_outputs(
         actual_person_slot_remaps = dict(pr_info.get("slot_remaps") or {})
 
         if p_rel in plan.files:
-            mt.verify_raw_bin_bytes(merged_p_bytes)
+            gv.verify_raw_bin_bytes(merged_p_bytes)
             mp_bf = gb.read_bin(merged_p_bytes)
             if for_export:
                 staged_bin_manifests[p_rel] = (p_manifest, vp_path)
@@ -8660,7 +8574,7 @@ def _prepare_merge_outputs(
             handled.add(p_rel)
 
         if involve_r and merged_r_bytes is not None and van_r_bf is not None and r_manifest is not None:
-            mt.verify_raw_bin_bytes(merged_r_bytes)
+            gv.verify_raw_bin_bytes(merged_r_bytes)
             mr_bf = gb.read_bin(merged_r_bytes)
             if for_export:
                 staged_bin_manifests[r_rel] = (r_manifest, vr_path)
@@ -8843,7 +8757,7 @@ def _prepare_merge_outputs(
                 blob = b_disk_p.read_bytes()
             else:
                 raise MergeBlockedError(f"无原版数据表 {rel_posix} 无法导出（策略：{fp.strategy}）")
-            mt.verify_raw_bin_bytes(blob)
+            gv.verify_raw_bin_bytes(blob)
             bf = gb.read_bin(blob)
             if mmd.is_dispos_rel_path(rel_posix):
                 d_tbl, d_blks = mmd.validate_dispos_bin_structure(bf, "新增文件", rel_posix)
@@ -8874,7 +8788,7 @@ def _prepare_merge_outputs(
         if fp.strategy in ("copy_a", "copy_b", "copy_same") and fp.conflict_count == 0:
             src_p = b_disk_p if fp.strategy == "copy_b" else a_disk_p
             fast_blob = src_p.read_bytes()
-            mt.verify_raw_bin_bytes(fast_blob)
+            gv.verify_raw_bin_bytes(fast_blob)
             fast_bf = gb.read_bin(fast_blob)
             if mmd.is_dispos_rel_path(rel_posix):
                 use_copy_fastpath = mmd.dispos_indices_valid(fast_bf)
@@ -9158,7 +9072,7 @@ def export_merge(
             if disk_bytes != staged_bytes[rel_posix]:
                 raise MergeValidationError(f"回读核对失败：暂存文件 {rel_posix} 内容与预期不一致")
             if rel_posix in staged_bins:
-                mt.verify_raw_bin_bytes(disk_bytes)
+                gv.verify_raw_bin_bytes(disk_bytes)
                 readback_bins[rel_posix] = gb.read_bin(disk_bytes)
 
         # Independent BIN manifest readback verification (covers written AND omitted reverted_paths!)
@@ -9185,7 +9099,7 @@ def export_merge(
             if disk_b != src_bytes:
                 raise MergeValidationError(f"新增 Dispos 回读核对失败：暂存文件与源文件不一致 ({rel_posix})")
             try:
-                mt.verify_raw_bin_bytes(disk_b)
+                gv.verify_raw_bin_bytes(disk_b)
                 nd_bf = gb.read_bin(disk_b)
             except Exception as exc:
                 raise MergeValidationError(f"新增 Dispos 回读解析失败 ({rel_posix})：{exc}") from exc

@@ -35,7 +35,7 @@ import struct
 from typing import Any, Callable
 
 import gamedata_bin as gb
-import mod_tool as mt
+import gamedata_verify as gv
 
 CHOICE_A = "A"
 CHOICE_B = "B"
@@ -2316,7 +2316,7 @@ def verify_bin_readback(
 
     disk_bytes = staged_path.read_bytes()
     try:
-        mt.verify_raw_bin_bytes(disk_bytes)
+        gv.verify_raw_bin_bytes(disk_bytes)
         rb_bf = gb.read_bin(disk_bytes)
     except Exception as exc:
         raise BinReadbackError(f"BIN 回读核对失败：{rel_path} 二进制解析异常：{exc}") from exc

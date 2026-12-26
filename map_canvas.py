@@ -46,11 +46,6 @@ def _dim_rgb(rgb: tuple[int, int, int], factor: float = 0.52) -> tuple[int, int,
     return tuple(int(c * factor + b * (1.0 - factor)) for c, b in zip(rgb, base))
 
 
-def _contrast_text(rgb: tuple[int, int, int]) -> str:
-    lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-    return "#141820" if lum > 155 else "#eef2f8"
-
-
 def _is_reinforcement_group(group_name: str) -> bool:
     return (
         "Reinforce" in group_name

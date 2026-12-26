@@ -22,6 +22,7 @@ import re
 import struct
 from typing import Any, Callable
 
+import fefw_core as core
 import gamedata_bin as gb
 import mod_merge_bin_structure as mmbs
 
@@ -30,9 +31,6 @@ try:
 except ImportError:  # pragma: no cover - optional only in stripped environments
     _zstd = None
 
-
-FNV1_64_OFFSET = 0xCBF29CE484222325
-FNV1_64_PRIME = 0x100000001B3
 
 # Safe vanilla gaps in Person.通し番号 (1..75 lacks 42..49; 76..99 are unused before 100..105)
 PREFERRED_SERIAL_SLOTS: tuple[int, ...] = (
@@ -44,10 +42,7 @@ PREFERRED_SERIAL_SLOTS: tuple[int, ...] = (
 
 def fnv1_64(text: str) -> int:
     """Compute FEFW's 64-bit FNV-1 hash (multiply-then-xor) over UTF-8 text."""
-    h = FNV1_64_OFFSET
-    for b in text.encode("utf-8"):
-        h = ((h * FNV1_64_PRIME) & 0xFFFFFFFFFFFFFFFF) ^ b
-    return h
+    return core.fnv1_64(text.encode("utf-8"))
 
 
 def check_pid_hash_collisions(
@@ -117,15 +112,6 @@ def _row_content_sig(row: gb.Row) -> str:
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
-
-
-def _is_named_unique(rows: list[gb.Row], group_name: str = "") -> dict[str, int]:
-    return {
-        k: c
-        for k, c in collections.Counter(
-            r.key for r in rows if r.key and r.key != ">" and r.key != group_name
-        ).items()
-    }
 
 
 def _row_identity(

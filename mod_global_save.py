@@ -29,7 +29,7 @@ import map_config as mc
 import merge_adapters as ma
 import mod_project as mp
 import mod_session_base as msb
-import mod_tool as mt
+import gamedata_verify as gv
 import msbt
 import person_config as pc
 import skill_config as skc
@@ -914,7 +914,7 @@ def _merge_staged_entries(
                         person_session=bundle.person_session,
                     )
                 )
-            mt.verify_raw_bin_bytes(merged_bytes)
+            gv.verify_raw_bin_bytes(merged_bytes)
             merged_bf = gb.read_bin(merged_bytes)
             van_bf = p_ent.van_bin or m_ent.van_bin
             out_ent = StagedEntry(
@@ -960,7 +960,7 @@ def _merge_staged_entries(
                                 person_session=bundle.person_session,
                             )
                         )
-                    mt.verify_raw_bin_bytes(merged_bytes)
+                    gv.verify_raw_bin_bytes(merged_bytes)
                     disk_merged_bf = gb.read_bin(merged_bytes)
                     out_ent = StagedEntry(
                         rel_path=rel_path,
@@ -1096,7 +1096,7 @@ def _validate_merged_outputs(
     for rel_path, ent in sorted(merged_map.items()):
         if ent.kind == "bin":
             try:
-                mt.verify_raw_bin_bytes(ent.data)
+                gv.verify_raw_bin_bytes(ent.data)
                 if ent.bin_file is None:
                     ent.bin_file = gb.read_bin(ent.data)
             except Exception as exc:

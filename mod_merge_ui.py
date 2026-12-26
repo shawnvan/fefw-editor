@@ -21,23 +21,13 @@ import mod_merge_preflight as mmpf
 import mod_merge_preview as mmpv
 import mod_merge_terrain as mmt
 import mod_project as mp
-from mod_ui_theme import ScrolledTreeview, style_text_widget
+from mod_ui_theme import ScrolledTreeview, short_path, style_text_widget
 
 HERE = Path(__file__).resolve().parent
 
 
 def _short_dir(path: Path | None, max_len: int = 44) -> str:
-    if path is None:
-        return "未选择"
-    txt = str(path)
-    if len(txt) <= max_len:
-        return txt
-    parts = path.parts
-    if len(parts) >= 3:
-        tail = "/".join(parts[-3:])
-        if len(tail) + 2 <= max_len:
-            return f"…/{tail}"
-    return "…" + txt[-(max_len - 1):]
+    return short_path(path, max_len=max_len)
 
 
 class ModMergeFrame(ttk.Frame):
