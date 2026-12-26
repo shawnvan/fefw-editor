@@ -1,27 +1,33 @@
-## Mod 工作台 v0.2.2-beta 更新内容 / What's New
+## Mod 工作台 v0.3.0-beta 更新内容 / What's New
 
-> **Beta 阶段说明 / Beta Notice**：Mod 编辑器与 Mod 工作台（Fortune's Weave Mod Workbench）**目前仍处于 Beta 测试阶段（still in Beta）**。新增的双 Mod 合并、普通资源冲突选边、导出前预检与最终差分预览，以及界面上标有「推断」的字段，大多尚未逐项在游戏内完成实测；请在导出或合并前务必备份原 Mod 目录，并在游戏内验证最终结果。
+> **Beta 阶段说明 / Beta Notice**：Mod 编辑器与 Mod 工作台（Fortune's Weave Mod Workbench）**目前仍处于 Beta 测试阶段（still in Beta）**。新增的全局引用索引、共享模板 Fork 与删前依赖拦截、受控批量替换/解除引用，以及双 Mod 合并和界面上标有「推断」的字段，大多尚未逐项在游戏内完成实测；请在导出、批量替换或合并前务必备份原 Mod 目录，并在游戏内验证最终结果。
 
-本版本为 **`v0.2.1-beta` 的 Bug 修复版本**，重点加固了补丁工程构建的原子替换与路径/符号链接安全、修复了真实复杂 Mod（如 `FEFW-Veyle`）在合并预检中的图标回退与新增 MSBT 兼容性阻断，并补齐了道具、特技、角色、地图四个编辑器的未应用草稿保护与跨页/快捷操作防丢稿机制。
+本版本引入完整的**全局引用系统（Phase 1–3）**：涵盖六类实体与 MSBT 反向引用索引及跨编辑器精准跳转、共享模板/文本编辑护栏与删前依赖拦截，以及基于字段白名单与多会话原子事务的受控批量替换 / 解除引用闭环。
 
 安装包不含任何游戏数据，也不读写存档；使用时以你自己解包的游戏 RomFS 为基线。
 本仓库的 `main` 分支是简体中文版存档编辑器，Mod 工作台是与它相互独立的另一个工具。
 
-### v0.2.2-beta 修复与改进 / Fixes in v0.2.2-beta
+### v0.3.0-beta 新增功能 / What's New in v0.3.0-beta
 
-- **构建原子替换与路径/符号链接安全加固**：
-  - `build_mod()` 改为在输出目录同级临时目录构建、执行全量磁盘回读校验（包含严格单帧 Zstd 解压与 MSBT 完整字节及语义核验），校验通过后再执行原子替换与失败回滚，避免预清理阶段破坏旧输出。
-  - 补全工程目录与原版实际资源目录（`Msg`、`Layout`、`GameData` 等）的双向重叠保护，修复符号链接与 `..` 组合路径绕过问题。
-  - 非清理构建（`clean=False`）拒绝输出目录内的符号链接祖先路径；`atomic_commit_files()` 正常提交与回滚统一改用 `tempfile.mkstemp` 排他创建随机临时文件并经文件描述符写入，防止跟随预置符号链接。
-- **Mod 合并兼容性修复（含 FEFW-Veyle 实测场景）**：
-  - 技能图标引用校验与预览补齐 `Icon_System.arc.zst` 及 `^q` 后缀回退，消除合法图标误报；当最终覆盖的系统图标包损坏时严格阻断，不误用原版集合兜底。
-  - 单边或字节一致新增的 MSBT 文件若仅触发辅助区段（`ATO1` / `ATR1` / `TSY1` / `AOCM`）语义兼容异常，支持降级为告警并原样透传；严格拆分核心结构/正文校验，确保损坏 `TXT2`、重复区段或声明长度越界等异常仍保持阻断。
-- **全编辑器未应用草稿保护补齐**：
-  - 为道具、特技、角色、地图四个编辑器补齐 `has_unapplied_draft()`，打通跨页切换、刷新、全局保存与统一导出前的未应用草稿检测。
-  - 补齐跨编辑器关联跳转（同对象静默保留、异对象三选一确认；同时修复道具被筛选隐藏时跳转报错 `AttributeError` 的既有缺陷）、道具/特技/角色列表点击切换草稿保护与选中行恢复。
-  - 优化道具编辑器的快捷操作（解除纹章限制、天帝剑射程、遗产反噬）与局部应用，保留主表其他字段（包括未应用的 `装備スキル` 增删）与关联战技/军团草稿；应用道具主表变更关联战技或军团前新增三选一草稿保护（主表字段非法时提前拦截）。
+- **全局引用查询与跨编辑器精准跳转（Phase 1）**：
+  - 新增只读三层叠加索引引擎（`内存脏会话 > Mod 磁盘 > 原版基线`，支持 RomFS 与 G0 布局），覆盖全部可解析 `GameData/*.bin`、`Dispos/*.bin`、`HubDispos/*.bin` 与核心 `Msg/CNzh/*.msbt.zst`，安全跳过损坏/非表文件并记录跳过列表。
+  - 支持 `IID_`、`SID_`、`PID_`、`JID_`、`LID_`、`AID_` 六类实体及 MSBT 键反向引用检索、`Growth.bin` 无前缀 token 识别、`AID_` 二跳关联与精确词边界匹配；提供异步取消、单文件增量刷新、独立悬浮引用窗口与跨编辑器精准跳转。
+- **共享模板护栏、Fork 与删前依赖拦截（Phase 2）**：
+  - 对被多个条目共用的模板数据（商店、抽奖池、技能范围、角色成长表、技能习得组、支援效果等）及共享 MSBT 文本键提供编辑前风险提示、按需独立 Fork 与失败原子回滚。
+  - 在删除道具、特技、角色前自动检查全量托管引用并阻断悬空引用，同时在「保存全部」与「统一导出 RomFS…」阶段执行同一套最终态删除依赖校验。
+  - 强化缓存与磁盘新鲜度判定（同大小同 mtime 覆盖也能触发失效重扫），避免旧快照放行不安全修改或删除。
+- **受控批量替换与解除引用闭环（Phase 3）**：
+  - 新增无头引擎 `mod_ref_replace.py` 与 `BatchReplaceDialog`（接入全局引用查询页与删除依赖弹窗双入口），仅在内存中修改、不直接写盘，并复用 G0 增量 Mod 与未应用草稿门禁。
+  - 基于声明式 `REPLACEABLE_FIELDS` 白名单与 5 种有效 `BinFile` 源对齐策略（阻断与磁盘不一致的过期干净会话），强制校验替换目标存在于当前有效引用快照且实体类型精确一致；从实时 `BinFile` 读取完整未截断原始值，绝不从预览字符串反推写回。
+  - 完整处理四组材料数量联动清零（道具修理/錬成、特技強化/伝授）、商店 `交換対象`/`交換個数` 保序替换与配对移除、配置表 `アイテムk`/`落下k` 清零配对、二维 `data[,]` 空子组裁剪、`Growth.bin` 类别与白名单用途校验（支持白魔法ライブ/リカバー），以及同行 `remove_row` 包含禁用联动与删除后 `row.idx` 重排。
+  - 支持两阶段懒加载重绑定（`V1 -> 懒加载 -> V2` 全局漂移检测与逐字段稳定重绑）、`Person.bin` 双会话 7 种三路协调、6 阶段原子提交与局部失败全量回滚，以及提交后隔离式编辑器/索引刷新与只读扫描警告提示。
+  - 打通「先批量解除引用 → 再删除实体 → `Save All` 落盘」完整闭环；针对特殊 Mod 中同名重复分组补充了安全差异比较（防止 dirty 漏判与保存丢失）、歧义跳转阻断、普通编辑器只读保护（含搜索过滤后保持只读）及原版同名组统一导出掩盖阻断。
 
-### 既有功能 / Core Features (v0.2.1-beta, v0.2.0-beta & v0.1.0)
+### 既有功能 / Core Features (v0.2.x & v0.1.0)
+
+- **构建原子替换与兼容性加固（v0.2.2-beta）**：
+  - `build_mod()` 同级临时目录构建、全量磁盘回读校验（含严格单帧 Zstd 与 MSBT 字节/语义核验）、双向路径/符号链接重叠保护与 `mkstemp` 排他临时文件提交/回滚。
+  - 技能图标校验补齐 `Icon_System.arc.zst` 与 `^q` 后缀回退（损坏覆盖严格阻断）；单边/一致新增 MSBT 的辅助区段兼容告警透传；补齐道具、特技、角色、地图四编辑器未应用草稿保护与跨页/快捷操作防丢稿。
 
 - **普通 RomFS 资源冲突整文件人工选边（v0.2.1-beta）**：
   - 支持对普通资源文件的内容冲突按整文件进行三选一人工决策（采用 Mod A / 采用 Mod B / 恢复原版或放弃新增），完整复用方案保存与跨版本复用、批量操作、撤销、预检定位与正式导出链路。
@@ -74,7 +80,7 @@
 | **FEFW-Mod-Workbench-…-linux-x86_64.tar.gz** | Linux (glibc 2.35+: Arch, Fedora, Debian 12, Ubuntu 22.04 and newer) — no Python needed. Extract and run `./fefw-mod-workbench`. |
 | FEFW-Mod-Workbench-…-source.zip | macOS / anyone with Python 3.10+: `pip install -r requirements.txt`, then `python mod_viewer.py`. |
 
-**Beta notice:** The Mod Editor / Workbench is **still in Beta**. This bugfix release strengthens atomic staged builds and readback verification (including strict Zstd/MSBT byte checks, bidirectional vanilla/project overlap guards, symlink+`..` resolution, and exclusive `mkstemp` temp/rollback files), fixes real-world merge compatibility issues (`Icon_System.arc.zst` + `^q` skill icon fallback with strict blocking on corrupt overrides, and two-phase MSBT auxiliary-section warning passthrough), and completes unapplied-draft protection across Item, Skill, Person, and Map editors (including cross-editor jumps with hidden-filter reset, list-click guards, shortcut actions preserving unapplied equipment-skill drafts, and linked art/legion change prompts). Back up your mods before exporting or merging, and verify results in game.
+**Beta notice:** The Mod Editor / Workbench is **still in Beta**. This release introduces the complete **Global Reference system (Phases 1–3)**: a read-only three-layer reverse-reference index (`live session > mod disk > vanilla`) across `IID_`, `SID_`, `PID_`, `JID_`, `LID_`, `AID_`, and MSBT entries with cross-editor jumps; shared template/MSBT edit guards, independent forking, and pre-delete dependency blocking; and controlled in-memory batch replace / unlink-clear (`mod_ref_replace.py` & `BatchReplaceDialog`) featuring a schema-verified whitelist, paired field zeroing/pruning, `Growth.bin` category checks, two-phase lazy-load V1→V2 drift validation & rebinding, dual-session `Person.bin` 3-way coordination, 6-stage atomic publish/rollback, duplicate-named group safeguards, and a complete unlink-then-delete loop. Back up your mods before exporting, replacing, or merging, and verify results in game.
 
 The interface is in Simplified Chinese. No game data is included: on first start use
 **切换基线…** to pick your own extracted game dump (the original `GameData/`, `Msg/`
