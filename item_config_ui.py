@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mod_ref_ui as guard_ui
 
+import collections
 from pathlib import Path
 import re
 import tkinter as tk
@@ -76,6 +77,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._cur_shop_idx: int | None = None
         self._cur_lot_group: str | None = None
         self._cur_lot_idx: int | None = None
+        self._shop_grp_iid_to_idx: dict[str, int] = {}
+        self._lot_grp_iid_to_idx: dict[str, int] = {}
+        self._dup_shop_group_iids: set[str] = set()
+        self._dup_lot_group_iids: set[str] = set()
         self._cur_val_idx: int | None = None
 
         self._syncing_flags = False
@@ -142,6 +147,10 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._cur_shop_idx = None
         self._cur_lot_group = None
         self._cur_lot_idx = None
+        self._shop_grp_iid_to_idx.clear()
+        self._lot_grp_iid_to_idx.clear()
+        self._dup_shop_group_iids.clear()
+        self._dup_lot_group_iids.clear()
         self._cur_val_idx = None
         self._rendered_rev = -1
         self._item_form_snapshot = None
@@ -471,8 +480,11 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not group_name:
             return False
         tbl = self.session.shops_table()
-        grp = next((g for g in tbl.groups if g.name == group_name), None) if tbl else None
-        if grp is None or not (0 <= row_idx < len(grp.rows)):
+        matching = [g for g in tbl.groups if g.name == group_name] if tbl else []
+        if len(matching) != 1:
+            return False
+        grp = matching[0]
+        if not (0 <= row_idx < len(grp.rows)):
             return False
         siid = f"S:{row_idx}"
         if self._cur_shop_group == group_name and self._cur_shop_idx == row_idx:
@@ -510,8 +522,11 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not group_name:
             return False
         tbl = self.session.lottery_table()
-        grp = next((g for g in tbl.groups if g.name == group_name), None) if tbl else None
-        if grp is None or not (0 <= row_idx < len(grp.rows)):
+        matching = [g for g in tbl.groups if g.name == group_name] if tbl else []
+        if len(matching) != 1:
+            return False
+        grp = matching[0]
+        if not (0 <= row_idx < len(grp.rows)):
             return False
         liid = f"L:{row_idx}"
         if self._cur_lot_group == group_name and self._cur_lot_idx == row_idx:
@@ -2196,17 +2211,90 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         self._set_status(f"已删除 {row.key}")
         self._notify_data_changed()
 
+    def _resolve_shop_group(self, tbl: gb.Table | None, sel_iid: str | None) -> gb.Group | None:
+        if tbl is None or not sel_iid:
+            return None
+        g_idx = self._shop_grp_iid_to_idx.get(sel_iid)
+        if g_idx is not None and 0 <= g_idx < len(tbl.groups):
+            return tbl.groups[g_idx]
+        return next((g for g in tbl.groups if g.name == sel_iid), None)
+
+    def _resolve_lottery_group(self, tbl: gb.Table | None, sel_iid: str | None) -> gb.Group | None:
+        if tbl is None or not sel_iid:
+            return None
+        g_idx = self._lot_grp_iid_to_idx.get(sel_iid)
+        if g_idx is not None and 0 <= g_idx < len(tbl.groups):
+            return tbl.groups[g_idx]
+        return next((g for g in tbl.groups if g.name == sel_iid), None)
+
+    def _is_cur_shop_group_dup(self) -> bool:
+        if not self._cur_shop_group:
+            return False
+        if self._cur_shop_group in self._dup_shop_group_iids:
+            return True
+        if not self.session:
+            return False
+        tbl = self.session.shops_table()
+        if tbl is None:
+            return True
+        grp = self._resolve_shop_group(tbl, self._cur_shop_group)
+        if grp is None:
+            return True
+        return (
+            self._cur_shop_group != grp.name
+            or sum(1 for g in tbl.groups if g.name == grp.name) > 1
+        )
+
+    def _is_cur_lot_group_dup(self) -> bool:
+        if not self._cur_lot_group:
+            return False
+        if self._cur_lot_group in self._dup_lot_group_iids:
+            return True
+        if not self.session:
+            return False
+        tbl = self.session.lottery_table()
+        if tbl is None:
+            return True
+        grp = self._resolve_lottery_group(tbl, self._cur_lot_group)
+        if grp is None:
+            return True
+        return (
+            self._cur_lot_group != grp.name
+            or sum(1 for g in tbl.groups if g.name == grp.name) > 1
+        )
+
+    def _warn_dup_group_readonly(self, kind_label: str, sel_iid: str) -> None:
+        messagebox.showwarning(
+            "同名分组只读",
+            f"{kind_label}存在同名分组或无法唯一定位当前分组（{sel_iid}），普通编辑器仅支持只读浏览，"
+            "禁止添加、修改或删除，以避免误改同名分组。\n\n"
+            "请使用全局引用批量替换功能精确定位处理。",
+            parent=self,
+        )
+
     # ------------------------------------------------------------------ Shops Actions
     def _refresh_shop_groups(self) -> None:
         self.shop_grp_tree.delete(*self.shop_grp_tree.get_children())
+        self._shop_grp_iid_to_idx.clear()
+        self._dup_shop_group_iids.clear()
         if not self.session:
             return
         tbl = self.session.shops_table()
         if not tbl:
             return
+        name_counts = collections.Counter(g.name for g in tbl.groups)
         q = self._shop_q.get().strip().lower()
-        for g in tbl.groups:
+        for g_idx, g in enumerate(tbl.groups):
             g_lbl = self.session.shop_group_label(g.name)
+            is_dup = name_counts[g.name] > 1
+            if is_dup:
+                g_iid = f"{g.name}#{g_idx}"
+                disp_lbl = f"{g_lbl} [#{g_idx} · 同名只读]"
+                self._dup_shop_group_iids.add(g_iid)
+            else:
+                g_iid = g.name
+                disp_lbl = g_lbl
+            self._shop_grp_iid_to_idx[g_iid] = g_idx
             if q:
                 in_grp = q in g.name.lower() or q in g_lbl.lower() or any(
                     q in str(r.values.get("アイテム", "")).lower()
@@ -2215,7 +2303,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                 )
                 if not in_grp:
                     continue
-            self.shop_grp_tree.insert("", "end", iid=g.name, text=g_lbl, values=(len(g.rows),))
+            self.shop_grp_tree.insert("", "end", iid=g_iid, text=disp_lbl, values=(len(g.rows),))
 
     def _on_shop_group_select(self, _e=None) -> None:
         sel = self.shop_grp_tree.selection()
@@ -2233,10 +2321,12 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_shop_group:
             return
         tbl = self.session.shops_table()
-        grp = next((g for g in tbl.groups if g.name == self._cur_shop_group), None) if tbl else None
+        grp = self._resolve_shop_group(tbl, self._cur_shop_group)
         if not grp:
             return
-        self.shop_grp_lbl.configure(text=f"{self.session.shop_group_label(grp.name)} · 共 {len(grp.rows)} 件商品")
+        is_dup = self._is_cur_shop_group_dup()
+        ro_sfx = " [同名只读]" if is_dup else ""
+        self.shop_grp_lbl.configure(text=f"{self.session.shop_group_label(grp.name)}{ro_sfx} · 共 {len(grp.rows)} 件商品")
         for i, r in enumerate(grp.rows):
             iid = str(r.values.get("アイテム", ""))
             zh = self.session.item_name(iid) or iid
@@ -2253,15 +2343,19 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not force and idx == self._cur_shop_idx:
             return
         self._cur_shop_idx = idx
-        grp = next(g for g in self.session.shops_table().groups if g.name == self._cur_shop_group)
+        grp = self._resolve_shop_group(self.session.shops_table(), self._cur_shop_group)
+        if grp is None or not (0 <= idx < len(grp.rows)):
+            return
         r = grp.rows[idx]
         iid = str(r.values.get("アイテム", ""))
-        self.s_title.configure(text=f"{self.session.shop_group_label(grp.name)}[{idx}] · {self.session.item_name(iid)}")
+        is_dup = self._is_cur_shop_group_dup()
+        ro_sfx = " [同名只读]" if is_dup else ""
+        self.s_title.configure(text=f"{self.session.shop_group_label(grp.name)}[{idx}]{ro_sfx} · {self.session.item_name(iid)}")
         for k, var in self.s_vars.items():
             v = r.values.get(k, "")
             var.set(", ".join(str(x) for x in v) if isinstance(v, list) else str(v))
         self.s_item_lbl.configure(text=self.session.item_name(iid))
-        self._shop_form_snapshot = self._snapshot_shop_form()
+        self._shop_form_snapshot = None if is_dup else self._snapshot_shop_form()
 
     def _pick_shop_item(self) -> None:
         if not self.session:
@@ -2280,6 +2374,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
     def _apply_shop_edit(self) -> bool:
         if not self.session or not self._cur_shop_group or self._cur_shop_idx is None:
+            return False
+        if self._is_cur_shop_group_dup():
+            self._warn_dup_group_readonly("商店", self._cur_shop_group)
             return False
         try:
             vals = {k: var.get() for k, var in self.s_vars.items()}
@@ -2300,6 +2397,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def _add_shop_item(self) -> None:
         if not self.session or not self._cur_shop_group:
             return
+        if self._is_cur_shop_group_dup():
+            self._warn_dup_group_readonly("商店", self._cur_shop_group)
+            return
         dlg = ItemPickerDialog(self, f"添加到 {self._cur_shop_group}", self.session.item_picker_entries(), self.p)
         self.wait_window(dlg)
         if not dlg.result:
@@ -2315,6 +2415,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def _remove_shop_item(self) -> None:
         if not self.session or not self._cur_shop_group or self._cur_shop_idx is None:
             return
+        if self._is_cur_shop_group_dup():
+            self._warn_dup_group_readonly("商店", self._cur_shop_group)
+            return
         self.session.remove_shop_row(self._cur_shop_group, self._cur_shop_idx)
         self._cur_shop_idx = None
         self._shop_form_snapshot = None
@@ -2326,14 +2429,26 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     # ------------------------------------------------------------------ Lottery Actions
     def _refresh_lottery_groups(self) -> None:
         self.lot_grp_tree.delete(*self.lot_grp_tree.get_children())
+        self._lot_grp_iid_to_idx.clear()
+        self._dup_lot_group_iids.clear()
         if not self.session:
             return
         tbl = self.session.lottery_table()
         if not tbl:
             return
+        name_counts = collections.Counter(g.name for g in tbl.groups)
         q = self._lot_q.get().strip().lower()
-        for g in tbl.groups:
+        for g_idx, g in enumerate(tbl.groups):
             g_lbl = self.session.lottery_group_label(g.name)
+            is_dup = name_counts[g.name] > 1
+            if is_dup:
+                g_iid = f"{g.name}#{g_idx}"
+                disp_lbl = f"{g_lbl} [#{g_idx} · 同名只读]"
+                self._dup_lot_group_iids.add(g_iid)
+            else:
+                g_iid = g.name
+                disp_lbl = g_lbl
+            self._lot_grp_iid_to_idx[g_iid] = g_idx
             if q:
                 in_grp = q in g.name.lower() or q in g_lbl.lower() or any(
                     q in str(r.values.get("アイテム", "")).lower()
@@ -2342,7 +2457,7 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
                 )
                 if not in_grp:
                     continue
-            self.lot_grp_tree.insert("", "end", iid=g.name, text=g_lbl, values=(len(g.rows),))
+            self.lot_grp_tree.insert("", "end", iid=g_iid, text=disp_lbl, values=(len(g.rows),))
 
     def _on_lottery_group_select(self, _e=None) -> None:
         sel = self.lot_grp_tree.selection()
@@ -2360,10 +2475,12 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not self.session or not self._cur_lot_group:
             return
         tbl = self.session.lottery_table()
-        grp = next((g for g in tbl.groups if g.name == self._cur_lot_group), None) if tbl else None
+        grp = self._resolve_lottery_group(tbl, self._cur_lot_group)
         if not grp:
             return
-        self.lot_grp_lbl.configure(text=f"{self.session.lottery_group_label(grp.name)} · 共 {len(grp.rows)} 条")
+        is_dup = self._is_cur_lot_group_dup()
+        ro_sfx = " [同名只读]" if is_dup else ""
+        self.lot_grp_lbl.configure(text=f"{self.session.lottery_group_label(grp.name)}{ro_sfx} · 共 {len(grp.rows)} 条")
         for i, r in enumerate(grp.rows):
             iid = str(r.values.get("アイテム", ""))
             zh = self.session.item_name(iid) or iid
@@ -2381,15 +2498,19 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
         if not force and idx == self._cur_lot_idx:
             return
         self._cur_lot_idx = idx
-        grp = next(g for g in self.session.lottery_table().groups if g.name == self._cur_lot_group)
+        grp = self._resolve_lottery_group(self.session.lottery_table(), self._cur_lot_group)
+        if grp is None or not (0 <= idx < len(grp.rows)):
+            return
         r = grp.rows[idx]
         iid = str(r.values.get("アイテム", ""))
-        self.l_title.configure(text=f"{self.session.lottery_group_label(grp.name)}[{idx}] · {self.session.item_name(iid)}")
+        is_dup = self._is_cur_lot_group_dup()
+        ro_sfx = " [同名只读]" if is_dup else ""
+        self.l_title.configure(text=f"{self.session.lottery_group_label(grp.name)}[{idx}]{ro_sfx} · {self.session.item_name(iid)}")
         self.l_vars["アイテム"].set(iid)
         self.l_vars["比重"].set(str(r.values.get("比重", 0)))
         self.l_vars["条件"].set(", ".join(r.values.get("条件", [])))
         self.l_item_lbl.configure(text=self.session.item_name(iid))
-        self._lottery_form_snapshot = self._snapshot_lottery_form()
+        self._lottery_form_snapshot = None if is_dup else self._snapshot_lottery_form()
 
     def _pick_lottery_item(self) -> None:
         if not self.session:
@@ -2408,6 +2529,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
     def _apply_lottery_edit(self) -> bool:
         if not self.session or not self._cur_lot_group or self._cur_lot_idx is None:
+            return False
+        if self._is_cur_lot_group_dup():
+            self._warn_dup_group_readonly("抽奖池", self._cur_lot_group)
             return False
         try:
             vals = {k: var.get() for k, var in self.l_vars.items()}
@@ -2431,6 +2555,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
     def _add_lottery_item(self) -> None:
         if not self.session or not self._cur_lot_group:
             return
+        if self._is_cur_lot_group_dup():
+            self._warn_dup_group_readonly("抽奖池", self._cur_lot_group)
+            return
         dlg = ItemPickerDialog(self, f"添加到 {self._cur_lot_group}", self.session.item_picker_entries(), self.p)
         self.wait_window(dlg)
         if not dlg.result:
@@ -2449,6 +2576,9 @@ class ItemConfigEditorFrame(BaseModEditorFrame):
 
     def _remove_lottery_item(self) -> None:
         if not self.session or not self._cur_lot_group or self._cur_lot_idx is None:
+            return
+        if self._is_cur_lot_group_dup():
+            self._warn_dup_group_readonly("抽奖池", self._cur_lot_group)
             return
         outcome = guard_ui.guarded_edit(self, "", lambda trial: trial.remove_lottery_row(self._cur_lot_group, self._cur_lot_idx),
             template=guard_ui.guard.template_key("item_lottery", self._cur_lot_group))

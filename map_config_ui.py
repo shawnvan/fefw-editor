@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import mod_ref_ui as guard_ui
 
+import collections
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -27,6 +28,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         self._stage_map: dict[str, mc.StageInfo] = {}
         self._cur_stage: mc.StageInfo | None = None
         self._unit_rows: dict[str, tuple[str, int, gb.Row]] = {}
+        self._dup_unit_iids: set[str] = set()
+        self._readonly_dup_unit_info: tuple[str, int, str] | None = None
         self._cur_unit: tuple[str, int, gb.Row] | None = None
         self._cur_person: gb.Row | None = None
         self._chest_rows: dict[str, dict[str, Any]] = {}
@@ -87,6 +90,8 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self._stage_map = {s.stage_id: s for s in self._stages}
             self._cur_stage = None
             self._cur_unit = None
+            self._readonly_dup_unit_info = None
+            self._dup_unit_iids.clear()
             self._cur_person = None
             self._cur_chest = None
             self._refresh_stages()
@@ -223,6 +228,32 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         if refresh_catalog:
             self.session.refresh_job_catalog()
         self._refresh_job_ride_labels()
+
+    def refresh_all_views(self, *, force: bool = False) -> None:
+        """Refresh stage list, current stage units, unit form, and dirty label."""
+        if self.session is None:
+            return
+        if not force and self.has_unapplied_draft():
+            self._update_dirty_lbl()
+            return
+        cur_stage_id = self._cur_stage.stage_id if self._cur_stage is not None else None
+        cur_unit_key = (self._cur_unit[0], self._cur_unit[1]) if self._cur_unit is not None else None
+        self._stages = self.session.stages()
+        self._stage_map = {s.stage_id: s for s in self._stages}
+        self._refresh_stages()
+        if cur_stage_id and cur_stage_id in self._stage_map:
+            self._cur_stage = self._stage_map[cur_stage_id]
+            if self.stage_tree.exists(cur_stage_id):
+                self.stage_tree.selection_set(cur_stage_id)
+                self.stage_tree.see(cur_stage_id)
+            self._refresh_stage_units(redraw_map=False)
+            if cur_unit_key is not None:
+                uid = f"U:{cur_unit_key[0]}:{cur_unit_key[1]}"
+                if uid in self._unit_rows and self.unit_tree.exists(uid):
+                    self.unit_tree.selection_set(uid)
+                    self.unit_tree.see(uid)
+                    self._on_unit_select(force=True)
+        self._update_dirty_lbl()
 
     def _refresh_job_ride_labels(self, *_args: Any) -> None:
         if self.session is None:
@@ -753,6 +784,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             return
         self._cur_stage = st
         self._cur_unit = None
+        self._readonly_dup_unit_info = None
         self._cur_person = None
         self._cur_chest = None
         self.stage_lbl.configure(text=f"{st.stage_id} · {st.title} ({st.dispos_name} / {st.terrain_name})")
@@ -769,6 +801,7 @@ class MapConfigEditorFrame(BaseModEditorFrame):
     def _refresh_stage_units(self, *, redraw_map: bool = True) -> None:
         self.unit_tree.delete(*self.unit_tree.get_children())
         self._unit_rows.clear()
+        self._dup_unit_iids.clear()
         st = self._cur_stage
         if not st or not self.session:
             if redraw_map:
@@ -776,15 +809,19 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             return
         only_en = self.only_enemies.get()
         cur_uid = f"U:{self._cur_unit[0]}:{self._cur_unit[1]}" if self._cur_unit else None
-        for grp in self.session.dispos_groups(st):
-            gid = f"G:{grp.name}"
+        groups = self.session.dispos_groups(st)
+        name_counts = collections.Counter(g.name for g in groups)
+        for g_idx, grp in enumerate(groups):
+            is_dup_g = name_counts[grp.name] > 1
+            gid = f"G:{grp.name}#{g_idx}" if is_dup_g else f"G:{grp.name}"
+            g_text = f"{grp.name} [#{g_idx} · 同名只读]" if is_dup_g else grp.name
             inserted_grp = False
             for r_idx, row in enumerate(grp.rows):
                 army = row.values.get("軍", 0)
                 if only_en and army != 1:
                     continue
                 if not inserted_grp:
-                    self.unit_tree.insert("", "end", iid=gid, text=grp.name, open=True)
+                    self.unit_tree.insert("", "end", iid=gid, text=g_text, open=True)
                     inserted_grp = True
                 pid = row.values.get("個人", "")
                 pname = self.session.catalog.person_name(pid) if pid else "(空位)"
@@ -799,7 +836,9 @@ class MapConfigEditorFrame(BaseModEditorFrame):
                         has_drop = has_drop or dr
                         iname = self.session.catalog.item_name(it)
                         items_txt.append(f"{iname}{'[掉]' if dr else ''}")
-                uid = f"U:{grp.name}:{r_idx}"
+                uid = f"U:{grp.name}#{g_idx}:{r_idx}" if is_dup_g else f"U:{grp.name}:{r_idx}"
+                if is_dup_g:
+                    self._dup_unit_iids.add(uid)
                 self._unit_rows[uid] = (grp.name, r_idx, row)
                 self.unit_tree.insert(
                     gid, "end", iid=uid,
@@ -835,11 +874,46 @@ class MapConfigEditorFrame(BaseModEditorFrame):
             self._refresh_map_canvas()
         self._update_list_count_lbl()
 
+    def _show_readonly_dup_unit(self, gname: str, r_idx: int, row: gb.Row, uid: str) -> None:
+        self._cur_unit = None
+        self._cur_person = None
+        self._unit_form_snapshot = None
+        self._person_form_snapshot = None
+        self._readonly_dup_unit_info = (gname, r_idx, uid)
+        pid = row.values.get("個人", "")
+        pname = self.session.catalog.person_name(pid) if (self.session and pid) else "(空位)"
+        self.u_title.configure(
+            text=f"[同名分组只读] {uid} · {pname} ({pid}) — 仅可浏览，请用全局批量替换处理"
+        )
+        self.u_vars["lv"].set(str(row.values.get("レベル", 0)))
+        self.u_vars["army"].set(str(row.values.get("軍", 0)))
+        self.u_vars["diff"].set(str(row.values.get("ノーマル", 0)))
+        self.u_vars["x"].set(str(row.values.get("配置X", 0)))
+        self.u_vars["z"].set(str(row.values.get("配置Z", 0)))
+        self.u_vars["ax"].set(str(row.values.get("出現X", 0)))
+        self.u_vars["az"].set(str(row.values.get("出現Z", 0)))
+        self.u_vars["legion"].set(str(row.values.get("軍団兵", "")))
+        self.u_vars["ride"].set(str(row.values.get("乗り物", "")))
+        self._refresh_job_ride_labels()
+        for (ik, dk), (ivar, lbl, dvar) in zip(mc.ITEM_SLOTS, self.item_vars):
+            it = row.values.get(ik, "")
+            ivar.set(it)
+            lbl.configure(text=self.session.catalog.item_name(it) if (self.session and it) else "")
+            dvar.set(bool(row.values.get(dk, 0)))
+        self.p_title.configure(text="同名分组单位为只读浏览状态，禁止直接编辑关联角色")
+        self._set_status(f"同名分组只读浏览：{uid}（请使用全局引用批量替换精确定位处理）")
+        self._refresh_map_canvas()
+
     def _on_unit_select(self, _e=None, *, force: bool = False) -> None:
         sel = self.unit_tree.selection()
         if not sel or sel[0] not in self._unit_rows or not self.session or not self._cur_stage:
             return
-        gname, r_idx, row = self._unit_rows[sel[0]]
+        sel_uid = sel[0]
+        gname, r_idx, row = self._unit_rows[sel_uid]
+        if sel_uid in self._dup_unit_iids:
+            self._show_readonly_dup_unit(gname, r_idx, row, sel_uid)
+            return
+        self._readonly_dup_unit_info = None
         if not force and self._cur_unit is not None and self._cur_unit[0] == gname and self._cur_unit[1] == r_idx:
             return
         self._cur_unit = (gname, r_idx, row)
@@ -1039,6 +1113,15 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         return True
 
     def _apply_unit_edit(self) -> bool:
+        if self._readonly_dup_unit_info is not None:
+            messagebox.showwarning(
+                "同名分组只读",
+                f"当前选中的地图单位（{self._readonly_dup_unit_info[2]}）属于同名分组，"
+                "普通地图编辑器仅允许只读浏览，禁止直接应用修改以免误改同名分组。\n\n"
+                "请使用全局引用批量替换功能精确定位处理。",
+                parent=self,
+            )
+            return False
         if not self.session or not self._cur_stage or not self._cur_unit:
             return False
         _, _, row = self._cur_unit
@@ -1085,6 +1168,15 @@ class MapConfigEditorFrame(BaseModEditorFrame):
         return True
 
     def _apply_person_edit(self) -> bool:
+        if self._readonly_dup_unit_info is not None:
+            messagebox.showwarning(
+                "同名分组只读",
+                f"当前选中的地图单位（{self._readonly_dup_unit_info[2]}）属于同名分组，"
+                "普通地图编辑器仅允许只读浏览，禁止直接编辑关联角色。\n\n"
+                "请使用全局引用批量替换功能精确定位处理。",
+                parent=self,
+            )
+            return False
         if not self.session or not self._cur_stage or not self._cur_unit or self._cur_person is None:
             return False
         prow = self._cur_person

@@ -43,6 +43,71 @@ CHEST_TIDS = ("TID_宝箱_上", "TID_宝箱_下", "TID_宝箱_左", "TID_宝箱_
 ITEM_SLOTS = [(f"アイテム{chr(0xff10 + k)}", f"落下{chr(0xff10 + k)}") for k in range(1, 6)]
 ARMY_LABELS = {0: "我方", 1: "敌方", 3: "友军/中立"}
 
+
+def _table_has_duplicate_groups(tbl: gb.Table | None) -> bool:
+    return tbl is not None and tbl.kind == 2 and len({g.name for g in tbl.groups}) != len(tbl.groups)
+
+
+def _bin_has_duplicate_groups(bf: gb.BinFile | None) -> bool:
+    return bf is not None and any(_table_has_duplicate_groups(t) for t in bf.tables)
+
+
+def _rows_equal_strict(ra: gb.Row, rb: gb.Row) -> bool:
+    if ra.key != rb.key or ra.idx != rb.idx or ra.excel_row != rb.excel_row:
+        return False
+    all_keys = set(ra.values) | set(rb.values)
+    return all(gb._norm_val(ra.values.get(k)) == gb._norm_val(rb.values.get(k)) for k in all_keys)
+
+
+def _groups_differ_positional(ga_list: list[gb.Group], gb_list: list[gb.Group]) -> bool:
+    if len(ga_list) != len(gb_list):
+        return True
+    for ga, gb_grp in zip(ga_list, gb_list):
+        if (
+            ga.name != gb_grp.name
+            or ga.idx != gb_grp.idx
+            or ga.excel_row != gb_grp.excel_row
+            or ga.sub_flag != gb_grp.sub_flag
+            or ga.extra_q3 != gb_grp.extra_q3
+        ):
+            return True
+        if len(ga.rows) != len(gb_grp.rows):
+            return True
+        if any(not _rows_equal_strict(ra, rb) for ra, rb in zip(ga.rows, gb_grp.rows)):
+            return True
+    return False
+
+
+def _bins_differ_safe(a: gb.BinFile | None, b: gb.BinFile | None) -> bool:
+    """Duplicate-group-safe semantic comparison; uses gb.diff_bins fast path when group names are unique."""
+    if a is None or b is None:
+        return a is not b
+    if not _bin_has_duplicate_groups(a) and not _bin_has_duplicate_groups(b):
+        return bool(gb.diff_bins(a, b).get("tables"))
+    a_tables = {t.name: t for t in a.tables}
+    b_tables = {t.name: t for t in b.tables}
+    if set(a_tables) != set(b_tables):
+        return True
+    for tname, ta in a_tables.items():
+        tb = b_tables[tname]
+        if ta.kind != tb.kind:
+            return True
+        if ta.kind == 1:
+            if gb._diff_row_list(ta.rows, tb.rows):
+                return True
+        elif _table_has_duplicate_groups(ta) or _table_has_duplicate_groups(tb):
+            if _groups_differ_positional(ta.groups, tb.groups):
+                return True
+        else:
+            a_grps = {g.name: g for g in ta.groups}
+            b_grps = {g.name: g for g in tb.groups}
+            if set(a_grps) != set(b_grps):
+                return True
+            for gname, ga in a_grps.items():
+                if gb._diff_row_list(ga.rows, b_grps[gname].rows):
+                    return True
+    return False
+
 ITEM_KIND_LABELS = {
     0: "剑",
     1: "枪",
@@ -414,7 +479,7 @@ class MapConfigSession:
     def _sync_bin_dirty(self, rel: str) -> None:
         cur = self._cur_bins.get(rel)
         base = self._base_bins.get(rel)
-        if cur is not None and base is not None and not gb.diff_bins(base, cur).get("tables"):
+        if cur is not None and base is not None and not _bins_differ_safe(base, cur):
             self._dirty_bins.discard(rel)
         else:
             self._dirty_bins.add(rel)
@@ -436,7 +501,7 @@ class MapConfigSession:
         for rel in list(self._dirty_bins):
             cur = self._cur_bins.get(rel)
             base = self._base_bins.get(rel)
-            if cur is not None and base is not None and not gb.diff_bins(base, cur).get("tables"):
+            if cur is not None and base is not None and not _bins_differ_safe(base, cur):
                 self._dirty_bins.discard(rel)
                 self._bin_revs[rel] = self._bin_revs.get(rel, 0) + 1
         for fname in list(self._dirty_terrains):
@@ -770,7 +835,7 @@ class MapConfigSession:
             loaded_mod_bins = {
                 rel
                 for rel in self._cur_bins
-                if gb.diff_bins(self._van_bins[rel], self._cur_bins[rel]).get("tables")
+                if _bins_differ_safe(self._van_bins[rel], self._cur_bins[rel])
             }
             candidate_rels = sorted(set(self._dirty_bins) | set(snap.keys()) | loaded_mod_bins)
             for rel in candidate_rels:
@@ -848,12 +913,12 @@ class MapConfigSession:
         loaded_mod_bins = {
             rel
             for rel in self._cur_bins
-            if gb.diff_bins(self._van_bins[rel], self._cur_bins[rel]).get("tables")
+            if _bins_differ_safe(self._van_bins[rel], self._cur_bins[rel])
         }
         for rel in sorted(set(self._dirty_bins) | loaded_mod_bins):
             vbf = self._van_bins[rel]
             cbf = self._cur_bins[rel]
-            if not gb.diff_bins(vbf, cbf).get("tables"):
+            if not _bins_differ_safe(vbf, cbf):
                 continue
             dest = out_romfs_dir / "GameData" / rel
             dest.parent.mkdir(parents=True, exist_ok=True)

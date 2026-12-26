@@ -26,8 +26,9 @@ import mod_global_save as mgs
 from mod_merge_ui import ModMergeFrame
 import mod_project as mp
 import mod_ref_index as mri
-from mod_ref_ui import GlobalRefBrowserFrame, GlobalRefWindow, SharedTemplateBanner
+from mod_ref_ui import BatchReplaceDialog, GlobalRefBrowserFrame, GlobalRefWindow, SharedTemplateBanner
 import mod_ref_guard
+import mod_ref_replace as mrr
 from mod_ui_theme import (
     FONT_PRESETS,
     THEMES,
@@ -467,6 +468,9 @@ class ModViewerApp(tk.Tk):
         self._person_editor: PersonConfigEditorFrame | None = None
         self._merge_frame: ModMergeFrame | None = None
         self._shared_item_skill_session: ic.ItemConfigSession | None = None
+        self._lazy_job_session: jc.JobConfigSession | None = None
+        self._lazy_person_session: pc.PersonConfigSession | None = None
+        self._lazy_map_session: mc.MapConfigSession | None = None
 
         # Pane 1: file list
         left = ttk.Frame(paned, style="Section.TFrame", padding=10)
@@ -673,35 +677,54 @@ class ModViewerApp(tk.Tk):
                     item_skill_included = True
                 if has_skill_draft:
                     item_skill_summary.append("特技与加护表单有未应用草稿")
+        if (
+            not item_skill_included
+            and ("item_edit" in editors or "skill_edit" in editors)
+            and self._shared_item_skill_session is not None
+            and self._shared_item_skill_session.has_unsaved_changes()
+        ):
+            item_skill_summary.extend(self._shared_item_skill_session.unsaved_summary())
+            item_skill_included = True
         if item_skill_summary:
             parts.append(f"• Item / Skill 编辑器: {', '.join(item_skill_summary)}")
-        if "job_edit" in editors and self._job_editor is not None and self._job_editor.has_unsaved_changes():
-            assert self._job_editor.session is not None
-            job_parts = list(self._job_editor.session.unsaved_summary())
-            if self._job_editor.has_unapplied_draft():
-                job_parts.append("当前表单有未应用草稿")
-            items = ", ".join(job_parts) or "未保存修改"
-            parts.append(f"• 兵种与转职编辑器: {items}")
-        if "person_edit" in editors and self._person_editor is not None and self._person_editor.has_unsaved_changes():
-            assert self._person_editor.session is not None
-            person_parts = list(self._person_editor.session.unsaved_summary())
-            if callable(getattr(self._person_editor, "has_unapplied_draft", None)) and self._person_editor.has_unapplied_draft():
-                person_parts.append("当前表单有未应用草稿")
-            items = ", ".join(person_parts) or "未保存修改"
-            parts.append(f"• 角色与立绘编辑器: {items}")
-        if "map_edit" in editors and self._map_editor is not None and self._map_editor.session is not None:
-            nb, nt = self._map_editor.session.dirty_summary()
-            has_map_draft = bool(
-                callable(getattr(self._map_editor, "has_unapplied_draft", None))
-                and self._map_editor.has_unapplied_draft()
-            )
-            map_parts: list[str] = []
-            if nb or nt:
-                map_parts.append(f"{nb} 个 .bin / {nt} 张地形")
-            if has_map_draft:
-                map_parts.append("当前表单有未应用草稿")
-            if map_parts:
-                parts.append(f"• 地图配置编辑器: {', '.join(map_parts)}")
+        if "job_edit" in editors:
+            j_sess = self._active_job_session()
+            if j_sess is not None and (
+                (self._job_editor is not None and self._job_editor.has_unsaved_changes())
+                or j_sess.has_unsaved_changes()
+            ):
+                job_parts = list(j_sess.unsaved_summary())
+                if self._job_editor is not None and self._job_editor.has_unapplied_draft():
+                    job_parts.append("当前表单有未应用草稿")
+                items = ", ".join(job_parts) or "未保存修改"
+                parts.append(f"• 兵种与转职编辑器: {items}")
+        if "person_edit" in editors:
+            p_sess = self._active_person_session()
+            if p_sess is not None and (
+                (self._person_editor is not None and self._person_editor.has_unsaved_changes())
+                or p_sess.has_unsaved_changes()
+            ):
+                person_parts = list(p_sess.unsaved_summary())
+                if self._person_editor is not None and callable(getattr(self._person_editor, "has_unapplied_draft", None)) and self._person_editor.has_unapplied_draft():
+                    person_parts.append("当前表单有未应用草稿")
+                items = ", ".join(person_parts) or "未保存修改"
+                parts.append(f"• 角色与立绘编辑器: {items}")
+        if "map_edit" in editors:
+            m_sess = self._active_map_session()
+            if m_sess is not None:
+                nb, nt = m_sess.dirty_summary()
+                has_map_draft = bool(
+                    self._map_editor is not None
+                    and callable(getattr(self._map_editor, "has_unapplied_draft", None))
+                    and self._map_editor.has_unapplied_draft()
+                )
+                map_parts: list[str] = []
+                if nb or nt:
+                    map_parts.append(f"{nb} 个 .bin / {nt} 张地形")
+                if has_map_draft:
+                    map_parts.append("当前表单有未应用草稿")
+                if map_parts:
+                    parts.append(f"• 地图配置编辑器: {', '.join(map_parts)}")
         return parts
 
     def _confirm_discard_unsaved(
@@ -723,6 +746,21 @@ class ModViewerApp(tk.Tk):
             )
         )
 
+    def _active_job_session(self) -> jc.JobConfigSession | None:
+        if self._job_editor is not None and self._job_editor.session is not None:
+            return self._job_editor.session
+        return self._lazy_job_session
+
+    def _active_person_session(self) -> pc.PersonConfigSession | None:
+        if self._person_editor is not None and self._person_editor.session is not None:
+            return self._person_editor.session
+        return self._lazy_person_session
+
+    def _active_map_session(self) -> mc.MapConfigSession | None:
+        if self._map_editor is not None and self._map_editor.session is not None:
+            return self._map_editor.session
+        return self._lazy_map_session
+
     def _build_global_session_bundle(self) -> mgs.GlobalSessionBundle:
         van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
         mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
@@ -731,9 +769,9 @@ class ModViewerApp(tk.Tk):
             mod_data_root=mod_root,
             romfs_root=self._romfs_dir,
             item_skill_session=self._shared_item_skill_session,
-            job_session=self._job_editor.session if self._job_editor is not None else None,
-            person_session=self._person_editor.session if self._person_editor is not None else None,
-            map_session=self._map_editor.session if self._map_editor is not None else None,
+            job_session=self._active_job_session(),
+            person_session=self._active_person_session(),
+            map_session=self._active_map_session(),
         )
 
     def _sync_global_action_buttons(self) -> None:
@@ -964,6 +1002,17 @@ class ModViewerApp(tk.Tk):
             )
             return False
 
+        masked_bins = mrr.find_export_masked_duplicate_bins(bundle)
+        if masked_bins:
+            messagebox.showerror(
+                "统一导出已阻断",
+                "检测到以下文件包含与原版同名的重复分组，继续统一导出会导致其被误判为「已恢复原版」而静默遗漏：\n\n"
+                + "\n".join(f"• {p}" for p in masked_bins)
+                + "\n\n已中止统一导出以防数据丢失。可使用「保存全部」保留当前 Mod，或先消除与原版同名的重复分组后再导出。",
+                parent=self,
+            )
+            return False
+
         try:
             summary = mgs.preview_global_changes(bundle)
         except Exception as exc:
@@ -1084,10 +1133,14 @@ class ModViewerApp(tk.Tk):
 
     def _commit_editor_sessions(self, staged: dict[str, Any]) -> None:
         prev_iss = self._shared_item_skill_session
+        prev_lazy = (self._lazy_job_session, self._lazy_person_session, self._lazy_map_session)
         prev_map = self._map_editor.session if self._map_editor is not None else None
         prev_job = self._job_editor.session if self._job_editor is not None else None
         prev_person = self._person_editor.session if self._person_editor is not None else None
         try:
+            self._lazy_job_session = None
+            self._lazy_person_session = None
+            self._lazy_map_session = None
             if "iss" in staged:
                 self._shared_item_skill_session = staged["iss"]
                 if self._item_editor is not None:
@@ -1104,6 +1157,7 @@ class ModViewerApp(tk.Tk):
                 self._person_editor.set_session(staged["person"])
         except Exception:
             self._shared_item_skill_session = prev_iss
+            self._lazy_job_session, self._lazy_person_session, self._lazy_map_session = prev_lazy
             if prev_iss is not None:
                 if self._item_editor is not None and self._item_editor.session is not prev_iss:
                     try:
@@ -1142,14 +1196,14 @@ class ModViewerApp(tk.Tk):
             return False
         editors = tuple(
             e
-            for e, ed in (
-                ("map_edit", self._map_editor),
-                ("item_edit", self._item_editor),
-                ("skill_edit", self._skill_editor),
-                ("job_edit", self._job_editor),
-                ("person_edit", self._person_editor),
+            for e, active in (
+                ("map_edit", self._map_editor is not None or self._active_map_session() is not None),
+                ("item_edit", self._item_editor is not None or self._shared_item_skill_session is not None),
+                ("skill_edit", self._skill_editor is not None or self._shared_item_skill_session is not None),
+                ("job_edit", self._job_editor is not None or self._active_job_session() is not None),
+                ("person_edit", self._person_editor is not None or self._active_person_session() is not None),
             )
-            if ed is not None
+            if active
         )
         if editors and not self._confirm_discard_unsaved("切换基线目录", editors=editors):
             return False
@@ -1184,14 +1238,14 @@ class ModViewerApp(tk.Tk):
             return False
         editors = tuple(
             e
-            for e, ed in (
-                ("map_edit", self._map_editor),
-                ("item_edit", self._item_editor),
-                ("skill_edit", self._skill_editor),
-                ("job_edit", self._job_editor),
-                ("person_edit", self._person_editor),
+            for e, active in (
+                ("map_edit", self._map_editor is not None or self._active_map_session() is not None),
+                ("item_edit", self._item_editor is not None or self._shared_item_skill_session is not None),
+                ("skill_edit", self._skill_editor is not None or self._shared_item_skill_session is not None),
+                ("job_edit", self._job_editor is not None or self._active_job_session() is not None),
+                ("person_edit", self._person_editor is not None or self._active_person_session() is not None),
             )
-            if ed is not None
+            if active
         )
         if editors and not self._confirm_discard_unsaved("切换 Mod 目录", editors=editors):
             return False
@@ -1308,6 +1362,7 @@ class ModViewerApp(tk.Tk):
                     on_jump_target=self.open_reference_target,
                     on_request_refresh=lambda force=True: self.request_ref_index_build(force_full=force),
                     on_popout=lambda st: self.open_global_ref_query(popout=True, initial_state=st),
+                    on_batch_replace=self.open_batch_replace_dialog,
                     asset_resolver=self._get_ref_asset_resolver(),
                     status_cb=self.status_var.set,
                 )
@@ -1465,19 +1520,19 @@ class ModViewerApp(tk.Tk):
     def _live_companion_bins(self) -> tuple[dict[str, list[gb.BinFile]], Any]:
         bins_by_rel: dict[str, list[gb.BinFile]] = {}
         revs: list[Any] = []
-        if self._person_editor is not None and self._person_editor.session is not None:
-            ps = self._person_editor.session
+        ps = self._active_person_session()
+        if ps is not None:
             for rel, slot in (("Person.bin", "person"), ("Growth.bin", "growth"), ("Costume.bin", "costume")):
                 bf = ps.cur_bins.get(slot)
                 if bf is not None:
                     bins_by_rel.setdefault(rel, []).append(bf)
             revs.append(("person", id(ps), int(getattr(ps, "_session_rev", 0)), int(getattr(ps, "_edit_seq", 0))))
-        if self._job_editor is not None and self._job_editor.session is not None:
-            js = self._job_editor.session
+        js = self._active_job_session()
+        if js is not None:
             bins_by_rel.setdefault("Job.bin", []).append(js.cur_job)
             revs.append(("job", id(js), int(getattr(js, "_session_rev", 0)), int(getattr(js, "_edit_seq", 0))))
-        if self._map_editor is not None and self._map_editor.session is not None:
-            ms = self._map_editor.session
+        ms = self._active_map_session()
+        if ms is not None:
             for rel in ("Person.bin", "Growth.bin", "Costume.bin"):
                 bf = ms._cur_bins.get(rel)
                 if bf is not None:
@@ -1540,9 +1595,9 @@ class ModViewerApp(tk.Tk):
     def _current_sessions_snapshot(self) -> mri.LoadedSessionsSnapshot:
         return mri.LoadedSessionsSnapshot(
             item_skill_session=self._shared_item_skill_session,
-            job_session=self._job_editor.session if self._job_editor is not None else None,
-            person_session=self._person_editor.session if self._person_editor is not None else None,
-            map_session=self._map_editor.session if self._map_editor is not None else None,
+            job_session=self._active_job_session(),
+            person_session=self._active_person_session(),
+            map_session=self._active_map_session(),
         )
 
     def get_ref_index_manager(self) -> mri.GlobalRefIndexManager:
@@ -1801,6 +1856,7 @@ class ModViewerApp(tk.Tk):
                 on_jump_target=self.open_reference_target,
                 on_request_refresh=lambda force=True: self.request_ref_index_build(force_full=force),
                 on_close=_on_win_close,
+                on_batch_replace=self.open_batch_replace_dialog,
                 asset_resolver=self._get_ref_asset_resolver(),
                 initial_state=state,
             )
@@ -2037,12 +2093,189 @@ class ModViewerApp(tk.Tk):
         if self._job_editor is not None:
             self._job_editor.select_job_by_id(jid)
 
+    def _ensure_sessions_for_batch(self, session_keys: set[str]) -> None:
+        """Lazily create only missing sessions without mutating pre-existing sessions."""
+        van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+        if ("item_skill" in session_keys or "job" in session_keys or "person" in session_keys):
+            if self._shared_item_skill_session is None:
+                self._ensure_shared_item_skill_session()
+        if "job" in session_keys and self._active_job_session() is None:
+            js = jc.JobConfigSession(
+                van_root,
+                mod_root,
+                item_skill_session=self._shared_item_skill_session,
+            )
+            if self._job_editor is not None:
+                self._job_editor.set_session(js)
+            else:
+                self._lazy_job_session = js
+        if "person" in session_keys and self._active_person_session() is None:
+            ps = pc.PersonConfigSession(
+                van_root,
+                mod_root,
+                item_skill_session=self._shared_item_skill_session,
+                job_session=self._active_job_session(),
+            )
+            if self._person_editor is not None:
+                self._person_editor.set_session(ps)
+            else:
+                self._lazy_person_session = ps
+        if "map" in session_keys and self._active_map_session() is None:
+            ms = mc.MapConfigSession(
+                van_root,
+                mod_root,
+                job_session=self._active_job_session(),
+            )
+            if self._map_editor is not None:
+                self._map_editor.set_session(ms)
+            else:
+                self._lazy_map_session = ms
+
+    def _refresh_views_after_batch_replace(self, result: mrr.BatchReplaceResult) -> None:
+        if self._item_editor is not None and self._item_editor.session is not None:
+            self._item_editor.refresh_all_views(force=True)
+        if self._skill_editor is not None and self._skill_editor.session is not None:
+            self._skill_editor.refresh_all_views(force=True)
+        if self._job_editor is not None and self._job_editor.session is not None:
+            self._job_editor.refresh_all_views(force=True)
+        if self._person_editor is not None and self._person_editor.session is not None:
+            self._person_editor.refresh_all_views(force=True)
+        if self._map_editor is not None and self._map_editor.session is not None:
+            self._map_editor.refresh_all_views(force=True)
+        self._sync_global_action_buttons()
+        self.status_var.set(
+            f"批量{'替换' if result.mode == 'replace' else '解除'}完成："
+            f"{result.operation_count} 项操作 / {result.affected_ref_count} 处引用 · {len(result.touched_files)} 个文件（仅内存）"
+        )
+
+    def _refresh_ref_index_after_batch_replace(self, _result: mrr.BatchReplaceResult) -> mri.GlobalRefSnapshot:
+        mgr = self.get_ref_index_manager()
+        mgr.set_roots(self._vanilla_raw_dir, self.mod_dir)
+        snap = mgr.refresh()
+        self._broadcast_ref_snapshot(snap)
+        return snap
+
+    def open_batch_replace_dialog(
+        self,
+        source_id: str,
+        *,
+        initial_mode: str = "replace",
+        from_delete: bool = False,
+    ) -> mrr.BatchReplaceResult | None:
+        """Orchestrate G0/draft gates, preview dialog, two-phase lazy-load execute, and post refresh."""
+        bundle = self._build_global_session_bundle()
+        is_g0, g0_reason = mgs.detect_g0_unsupported(bundle)
+        if is_g0:
+            messagebox.showinfo(
+                "暂不支持 G0 模式",
+                f"当前为 G0 增量 Mod，已禁用跨会话批量替换/解除引用：\n{g0_reason}",
+                parent=self,
+            )
+            return None
+
+        draft_pages, _undetectable = self._check_unapplied_drafts()
+        if draft_pages:
+            messagebox.showwarning(
+                "存在未应用草稿",
+                f"检测到以下页面存在未应用的表单草稿：{'、'.join(draft_pages)}\n\n"
+                "已阻止批量替换并保留当前输入，请先在对应页面应用或放弃草稿后再试。",
+                parent=self,
+            )
+            return None
+
+        try:
+            snap = self.ensure_fresh_guard_snapshot()
+        except Exception as exc:
+            messagebox.showerror("无法打开批量替换", str(exc), parent=self)
+            return None
+
+        dlg = BatchReplaceDialog(
+            self,
+            self.get_ref_index_manager(),
+            source_id,
+            snapshot=snap,
+            initial_mode=initial_mode,
+            palette=self.palette,
+        )
+        decision = dlg.show()
+        if decision.action == "jump" and decision.jump_target is not None:
+            self.open_reference_target(decision.jump_target)
+            return None
+        if decision.action != "execute" or decision.plan is None:
+            return None
+
+        # Re-check G0 & unapplied drafts right before executing
+        is_g0_now, g0_reason_now = mgs.detect_g0_unsupported(self._build_global_session_bundle())
+        if is_g0_now:
+            messagebox.showinfo("暂不支持 G0 模式", g0_reason_now, parent=self)
+            return None
+        draft_now, _ = self._check_unapplied_drafts()
+        if draft_now:
+            messagebox.showwarning(
+                "存在未应用草稿",
+                f"检测到未应用的表单草稿：{'、'.join(draft_now)}，已取消执行。",
+                parent=self,
+            )
+            return None
+
+        try:
+            res = mrr.execute_batch_replace(
+                self.get_ref_index_manager(),
+                decision.plan,
+                decision.selected_ids,
+                session_loader=self._ensure_sessions_for_batch,
+                on_refresh_ui=self._refresh_views_after_batch_replace,
+                on_refresh_index=self._refresh_ref_index_after_batch_replace,
+            )
+        except Exception as exc:
+            messagebox.showerror("批量替换失败", str(exc), parent=self)
+            return None
+
+        lines = [
+            f"已完成批量{'替换' if res.mode == 'replace' else '解除'}（仅写入内存，未直接落盘）：",
+            f"• 实际操作数：{res.operation_count}",
+            f"• 受影响引用数：{res.affected_ref_count}",
+            f"• 涉及文件：{len(res.touched_files)} 个",
+            f"• 不可自动替换 / 剩余手动处理：{res.manual_count} 项",
+        ]
+        if res.lazy_loaded_sessions:
+            lines.append(f"• 已按需懒加载会话：{', '.join(res.lazy_loaded_sessions)}")
+        if from_delete and res.post_snapshot is not None:
+            try:
+                rem = mod_ref_guard.check_delete_dependencies(res.post_snapshot, source_id)
+                lines.append(f"• 剩余托管阻断引用：{len(rem.managed_blockers)} 处")
+            except Exception as exc:
+                lines.append(f"• 剩余托管引用复查失败：{exc}")
+        if res.readonly_scan_warnings:
+            lines.append(f"\n⚠ 只读文件扫描警告（以下只读文件解析失败，引用统计可能不完整，共 {len(res.readonly_scan_warnings)} 条）：")
+            lines.extend(f"• {w}" for w in res.readonly_scan_warnings[:6])
+            if len(res.readonly_scan_warnings) > 6:
+                lines.append(f"• …其余 {len(res.readonly_scan_warnings) - 6} 条已省略")
+        if res.ui_refresh_error or res.index_refresh_error or res.readonly_scan_warnings:
+            if res.ui_refresh_error:
+                lines.append(f"\n⚠ 界面刷新失败（数据已写入内存，请切页或手动刷新视图）：{res.ui_refresh_error}")
+            if res.index_refresh_error:
+                lines.append(f"\n⚠ 引用索引刷新失败（已标记失效等待重建）：{res.index_refresh_error}")
+            messagebox.showwarning("批量处理已完成（含风险/刷新提醒）", "\n".join(lines), parent=self)
+        else:
+            messagebox.showinfo("批量处理完成", "\n".join(lines), parent=self)
+        return res
+
     def _load_map_editor(self) -> None:
         if self._map_editor is None:
             return
+        if self._lazy_map_session is not None:
+            ms = self._lazy_map_session
+            self._lazy_map_session = None
+            js = self._active_job_session()
+            if js is not None:
+                ms.attach_job_session(js)
+            self._map_editor.set_session(ms)
+            return
         van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
         mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
-        js = self._job_editor.session if self._job_editor is not None else None
+        js = self._active_job_session()
         self._map_editor.load_session(van_root, mod_root, job_session=js)
 
     def _load_item_editor(self) -> None:
@@ -2058,33 +2291,52 @@ class ModViewerApp(tk.Tk):
     def _load_job_editor(self) -> None:
         if self._job_editor is None:
             return
-        van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
-        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
-        ps = self._person_editor.session if self._person_editor is not None else None
-        self._job_editor.load_session(
-            van_root,
-            mod_root,
-            item_skill_session=self._ensure_shared_item_skill_session(),
-            person_session=ps,
-        )
+        if self._lazy_job_session is not None:
+            js = self._lazy_job_session
+            self._lazy_job_session = None
+            js.attach_companions(
+                item_skill_session=self._ensure_shared_item_skill_session(),
+                person_session=self._active_person_session(),
+            )
+            self._job_editor.set_session(js)
+        else:
+            van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+            mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+            ps = self._active_person_session()
+            self._job_editor.load_session(
+                van_root,
+                mod_root,
+                item_skill_session=self._ensure_shared_item_skill_session(),
+                person_session=ps,
+            )
+        ps = self._active_person_session()
         if ps is not None and self._job_editor.session is not None:
             ps.attach_job_session(self._job_editor.session)
-        if self._map_editor is not None and self._map_editor.session is not None and self._job_editor.session is not None:
-            self._map_editor.session.attach_job_session(self._job_editor.session)
-            self._map_editor.refresh_job_references(refresh_catalog=False)
+        ms = self._active_map_session()
+        if ms is not None and self._job_editor.session is not None:
+            ms.attach_job_session(self._job_editor.session)
+            if self._map_editor is not None:
+                self._map_editor.refresh_job_references(refresh_catalog=False)
 
     def _load_person_editor(self) -> None:
         if self._person_editor is None:
             return
-        van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
-        mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
-        js = self._job_editor.session if self._job_editor is not None else None
-        self._person_editor.load_session(
-            van_root,
-            mod_root,
-            item_skill_session=self._ensure_shared_item_skill_session(),
-            job_session=js,
-        )
+        if self._lazy_person_session is not None:
+            ps = self._lazy_person_session
+            self._lazy_person_session = None
+            ps.attach_job_session(self._active_job_session())
+            self._person_editor.set_session(ps)
+        else:
+            van_root = self.vanilla_dir.parent if self.vanilla_dir.name == "GameData" else self.vanilla_dir
+            mod_root = mp.resolve_mod_data_root(self.mod_dir) if self.mod_dir else None
+            js = self._active_job_session()
+            self._person_editor.load_session(
+                van_root,
+                mod_root,
+                item_skill_session=self._ensure_shared_item_skill_session(),
+                job_session=js,
+            )
+        js = self._active_job_session()
         if js is not None and self._person_editor.session is not None:
             js.attach_companions(person_session=self._person_editor.session)
 

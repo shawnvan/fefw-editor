@@ -126,6 +126,7 @@ class GlobalRefBrowserFrame(ttk.Frame):
         on_jump_target: Callable[[mri.RefJumpTarget], Any] | None = None,
         on_request_refresh: Callable[[bool], None] | None = None,
         on_popout: Callable[[dict[str, Any]], None] | None = None,
+        on_batch_replace: Callable[[str], Any] | None = None,
         asset_resolver: ga.GameAssetResolver | None = None,
         status_cb: Callable[[str], None] | None = None,
     ) -> None:
@@ -134,6 +135,7 @@ class GlobalRefBrowserFrame(ttk.Frame):
         self._on_jump_target = on_jump_target
         self._on_request_refresh = on_request_refresh
         self._on_popout = on_popout
+        self._on_batch_replace = on_batch_replace
         self._asset_resolver = asset_resolver
         self._status_cb = status_cb
 
@@ -282,6 +284,14 @@ class GlobalRefBrowserFrame(ttk.Frame):
             state="disabled",
         )
         self._open_editor_btn.pack(fill="x", pady=(0, 4))
+        self._batch_replace_btn = ttk.Button(
+            btn_col,
+            text="批量替换/解除引用…",
+            style="Small.TButton",
+            command=self._handle_batch_replace,
+            state="disabled",
+        )
+        self._batch_replace_btn.pack(fill="x", pady=(0, 4))
         sub_btns = ttk.Frame(btn_col, style="Card.TFrame")
         sub_btns.pack(fill="x")
         if self._on_popout is not None:
@@ -694,6 +704,7 @@ class GlobalRefBrowserFrame(ttk.Frame):
         self._sum_layer_lbl.configure(text="")
         self._sum_id_lbl.configure(text="修改或删除前快照")
         self._open_editor_btn.configure(state="disabled")
+        self._batch_replace_btn.configure(state="disabled")
         self._render_ref_tree()
 
     def _show_entity_or_msbt(self, key: str) -> None:
@@ -725,6 +736,13 @@ class GlobalRefBrowserFrame(ttk.Frame):
             self._sum_stats_lbl.configure(
                 text=f"总计 {len(res.all_hits)}  |  ↗ {len(res.forward)}  |  ↙ {len(res.reverse)}  |  ⇄ {len(res.shared)}"
             )
+            can_replace = (
+                self._on_batch_replace is not None
+                and mri._entity_type_of(key) in mrr.SUPPORTED_ENTITY_TYPES
+                and not mri._is_sentinel(key)
+                and (not key.startswith("LID_") or rec is not None)
+            )
+            self._batch_replace_btn.configure(state="normal" if can_replace else "disabled")
         else:
             self._cur_entity_id = None
             self._cur_msbt_key = key
@@ -736,6 +754,7 @@ class GlobalRefBrowserFrame(ttk.Frame):
             self._sum_id_lbl.configure(text=key)
             self._sum_stats_lbl.configure(text=f"MSBT 共享使用 {len(users)} 处")
             self._open_editor_btn.configure(state="disabled")
+            self._batch_replace_btn.configure(state="disabled")
 
         self._refresh_summary_icon()
         self._render_ref_tree()
@@ -941,6 +960,10 @@ class GlobalRefBrowserFrame(ttk.Frame):
         if self._on_request_refresh is not None:
             self._on_request_refresh(True)
 
+    def _handle_batch_replace(self) -> None:
+        if self._on_batch_replace is not None and self._cur_entity_id:
+            self._on_batch_replace(self._cur_entity_id)
+
 
 # ---------------------------------------------------------------------------
 # Non-modal floating window
@@ -957,6 +980,7 @@ class GlobalRefWindow(tk.Toplevel):
         on_jump_target: Callable[[mri.RefJumpTarget], Any] | None = None,
         on_request_refresh: Callable[[bool], None] | None = None,
         on_close: Callable[[], None] | None = None,
+        on_batch_replace: Callable[[str], Any] | None = None,
         asset_resolver: ga.GameAssetResolver | None = None,
         initial_state: dict[str, Any] | None = None,
     ) -> None:
@@ -973,6 +997,7 @@ class GlobalRefWindow(tk.Toplevel):
             on_jump_target=on_jump_target,
             on_request_refresh=on_request_refresh,
             on_popout=None,
+            on_batch_replace=on_batch_replace,
             asset_resolver=asset_resolver,
         )
         self.browser.pack(fill="both", expand=True, padx=8, pady=8)
@@ -1220,6 +1245,7 @@ def build_ref_tree_and_raw_tab(
 from dataclasses import dataclass
 from tkinter import messagebox
 import mod_ref_guard as guard
+import mod_ref_replace as mrr
 
 
 @dataclass(frozen=True)
@@ -1341,6 +1367,13 @@ class DeleteDependencyDialog(_GuardDialog):
         self.accept = tk.BooleanVar(self)
         self.delete = self.button("禁止删除" if blocked else "强制删除", "delete")
         self.delete.configure(state="disabled")
+        self.batch_replace_btn = None
+        if (
+            bool(report.managed_blockers)
+            and not report.scan_failed
+            and mri._entity_type_of(report.target) in mrr.SUPPORTED_ENTITY_TYPES
+        ):
+            self.batch_replace_btn = self.button("批量替换/解除这些引用…", "batch_replace")
         if not blocked:
             ttk.Checkbutton(self.bar, text="我已了解只读文件可能断链，仍强制删除",
                 variable=self.accept, command=lambda: self.delete.configure(
@@ -1455,6 +1488,9 @@ def _decision(editor, snap, report, *, deleting=False):
         decision = GuardDecision("apply")
     if decision.action == "jump":
         host.open_reference_target(decision.target)
+    elif decision.action == "batch_replace" and deleting:
+        if hasattr(host, "open_batch_replace_dialog"):
+            host.open_batch_replace_dialog(report.target, initial_mode="clear", from_delete=True)
     elif decision.action == "open_global":
         host.open_global_ref_query(report.target)
         browser = getattr(host, "_ref_query_frame", None)
@@ -1599,3 +1635,646 @@ def guard_map_batch(editor, stage_ids, stat_add, stat_scale):
     except Exception as exc:
         messagebox.showerror("地图批量修改未应用", str(exc), parent=editor)
         return False
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Batch replace / unlink preview & selection dialog
+# ---------------------------------------------------------------------------
+
+_CHK_ON = "☑"
+_CHK_OFF = "☐"
+_CHK_PART = "◐"
+_CHK_SUB = "⊘"
+
+
+@dataclass(frozen=True)
+class BatchReplaceDialogDecision:
+    action: str = "cancel"  # "cancel" | "execute" | "jump"
+    plan: mrr.BatchReplacePlan | None = None
+    selected_ids: tuple[str, ...] = ()
+    jump_target: mri.RefJumpTarget | None = None
+
+
+class BatchReplaceDialog(tk.Toplevel):
+    """Modal preview & selective confirmation dialog for controlled batch replace/clear."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        manager: mri.GlobalRefIndexManager,
+        source_id: str,
+        *,
+        snapshot: mri.GlobalRefSnapshot | None = None,
+        initial_mode: str = "replace",
+        initial_target_id: str = "",
+        palette: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.title("受控批量替换 / 解除引用")
+        self.geometry("1040x720")
+        self.minsize(820, 560)
+        self._palette = dict(palette or {})
+        try:
+            _bg = self._palette.get("bg") or ttk.Style(self).lookup("TFrame", "background")
+            if _bg:
+                self.configure(bg=_bg)
+        except Exception:
+            pass
+
+        self._manager = manager
+        self.source_id = source_id
+        self.source_type = mri._entity_type_of(source_id)
+        self._snapshot = snapshot if snapshot is not None else manager.snapshot
+        self.plan: mrr.BatchReplacePlan | None = None
+        self.result = BatchReplaceDialogDecision()
+
+        self._mode_var = tk.StringVar(self, value=initial_mode if initial_mode in ("replace", "clear") else "replace")
+        self._target_search_var = tk.StringVar(self)
+        self._target_display_var = tk.StringVar(self)
+        self._target_candidates: list[tuple[str, str]] = []  # [(entity_id, display)]
+        self._display_to_id: dict[str, str] = {}
+        self._selected_target_id: str = initial_target_id
+
+        self._selected_ids: set[str] = set()
+        self._item_by_id: dict[str, mrr.BatchReplaceItem] = {}
+        self._node_to_item_ids: dict[str, list[str]] = {}
+        self._item_id_to_iid: dict[str, str] = {}
+        self._manual_by_iid: dict[str, mrr.BlockedReplaceItem] = {}
+        self._suppress_target_trace = False
+
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        self._build_ui()
+        self._populate_target_candidates()
+        if initial_target_id:
+            self.select_target_id(initial_target_id)
+        self._rebuild_plan()
+
+        self._target_search_var.trace_add("write", lambda *_a: self._filter_target_combo())
+
+    def _build_ui(self) -> None:
+        src_name = self._snapshot.resolve_name(self.source_id) if self._snapshot else self.source_id
+        top = ttk.Frame(self, padding=(12, 10, 12, 6))
+        top.pack(fill="x")
+        self._src_lbl = ttk.Label(
+            top,
+            text=f"源实体：{src_name} ({self.source_id})  ·  类型 {self.source_type}",
+            style="SectionTitle.TLabel",
+        )
+        self._src_lbl.pack(anchor="w")
+
+        ctrl = ttk.Frame(top)
+        ctrl.pack(fill="x", pady=(6, 0))
+        self._rb_replace = ttk.Radiobutton(
+            ctrl,
+            text="替换为目标 ID",
+            value="replace",
+            variable=self._mode_var,
+            command=self._on_mode_changed,
+        )
+        self._rb_replace.pack(side="left")
+        self._rb_clear = ttk.Radiobutton(
+            ctrl,
+            text="批量解除/清空可选引用",
+            value="clear",
+            variable=self._mode_var,
+            command=self._on_mode_changed,
+        )
+        self._rb_clear.pack(side="left", padx=(14, 18))
+
+        ttk.Label(ctrl, text="筛选目标:").pack(side="left")
+        self._target_search_entry = ttk.Entry(ctrl, textvariable=self._target_search_var, width=18)
+        self._target_search_entry.pack(side="left", padx=(4, 8))
+
+        ttk.Label(ctrl, text="目标:").pack(side="left")
+        self._target_combo = ttk.Combobox(ctrl, textvariable=self._target_display_var, state="readonly", width=36)
+        self._target_combo.pack(side="left", padx=(4, 0), fill="x", expand=True)
+        self._target_combo.bind("<<ComboboxSelected>>", self._on_target_selected)
+
+        self._err_lbl = ttk.Label(top, text="", foreground="#c04832", wraplength=980)
+        self._err_lbl.pack(anchor="w", pady=(4, 0))
+        self._warn_lbl = ttk.Label(top, text="", foreground="#c97a16", wraplength=980)
+        self._warn_lbl.pack(anchor="w", pady=(2, 0))
+
+        # Paned upper (checkable auto replace) / lower (grayed manual/blocked)
+        paned = ttk.PanedWindow(self, orient="vertical")
+        paned.pack(fill="both", expand=True, padx=12, pady=(4, 6))
+
+        upper = ttk.Frame(paned)
+        paned.add(upper, weight=3)
+        ubar = ttk.Frame(upper)
+        ubar.pack(fill="x", pady=(0, 4))
+        self._auto_title_lbl = ttk.Label(ubar, text="可自动处理项（0）", style="SectionTitle.TLabel")
+        self._auto_title_lbl.pack(side="left")
+        ttk.Button(ubar, text="反选", command=self._invert_selection).pack(side="right", padx=(4, 0))
+        ttk.Button(ubar, text="全不选", command=self._select_none).pack(side="right", padx=(4, 0))
+        ttk.Button(ubar, text="全选", command=self._select_all).pack(side="right")
+
+        awrap = ScrolledTreeview(
+            upper,
+            columns=("layer", "change", "note"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        awrap.pack(fill="both", expand=True)
+        self.auto_tree = awrap.tree
+        self.auto_tree.heading("#0", text="文件 / 分组 / 位置（点击勾选）", anchor="w")
+        self.auto_tree.heading("layer", text="来源", anchor="w")
+        self.auto_tree.heading("change", text="改前值 → 改后值", anchor="w")
+        self.auto_tree.heading("note", text="联动备注", anchor="w")
+        self.auto_tree.column("#0", width=360, minwidth=220)
+        self.auto_tree.column("layer", width=86, minwidth=68, stretch=False)
+        self.auto_tree.column("change", width=310, minwidth=180)
+        self.auto_tree.column("note", width=220, minwidth=120)
+        self.auto_tree.tag_configure("subsumed", foreground=self._palette.get("muted", "#888888"))
+        self.auto_tree.tag_configure("group", foreground=self._palette.get("accent", "#4a8fe7"))
+        self.auto_tree.bind("<Button-1>", self._on_auto_click)
+        self.auto_tree.bind("<space>", self._on_auto_space)
+        self.auto_tree.bind("<Double-1>", self._on_auto_double_click)
+
+        lower = ttk.Frame(paned)
+        paned.add(lower, weight=1)
+        lbar = ttk.Frame(lower)
+        lbar.pack(fill="x", pady=(4, 4))
+        self._manual_title_lbl = ttk.Label(lbar, text="不可自动替换 / 需手动处理（0 · 双击跳转）", style="Muted.TLabel")
+        self._manual_title_lbl.pack(side="left")
+
+        mwrap = ScrolledTreeview(
+            lower,
+            columns=("layer", "preview", "reason"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        mwrap.pack(fill="both", expand=True)
+        self.manual_tree = mwrap.tree
+        self.manual_tree.heading("#0", text="位置", anchor="w")
+        self.manual_tree.heading("layer", text="来源", anchor="w")
+        self.manual_tree.heading("preview", text="值预览", anchor="w")
+        self.manual_tree.heading("reason", text="原因", anchor="w")
+        self.manual_tree.column("#0", width=320, minwidth=180)
+        self.manual_tree.column("layer", width=80, minwidth=64, stretch=False)
+        self.manual_tree.column("preview", width=200, minwidth=120)
+        self.manual_tree.column("reason", width=380, minwidth=200)
+        self.manual_tree.tag_configure("manual", foreground=self._palette.get("muted", "#888888"))
+        self.manual_tree.bind("<Double-1>", self._on_manual_jump)
+        self.manual_tree.bind("<Return>", self._on_manual_jump)
+
+        # Bottom summary & action bar
+        bot = ttk.Frame(self, padding=(12, 6, 12, 12))
+        bot.pack(fill="x")
+        self._summary_lbl = ttk.Label(
+            bot,
+            text="实际操作数: 0  |  受影响引用数: 0  |  涉及文件: 0  |  手动处理: 0",
+        )
+        self._summary_lbl.pack(side="left")
+
+        self.execute_btn = ttk.Button(
+            bot,
+            text="执行批量替换",
+            style="Accent.TButton",
+            command=self._on_execute,
+            state="disabled",
+        )
+        self.execute_btn.pack(side="right", padx=(6, 0))
+        self.cancel_btn = ttk.Button(bot, text="取消", command=self.destroy)
+        self.cancel_btn.pack(side="right")
+
+    def _populate_target_candidates(self) -> None:
+        self._target_candidates.clear()
+        self._display_to_id.clear()
+        if self._snapshot is None:
+            return
+        sessions = self._manager._session_provider() if self._manager._session_provider else mri.LoadedSessionsSnapshot()
+        recs = self._snapshot.search_entities("", self.source_type, limit=10000)
+        for rec in recs:
+            eid = rec.entity_id
+            if eid == self.source_id or mri._is_sentinel(eid):
+                continue
+            if mrr._is_deleted_in_session(sessions, eid):
+                continue
+            disp = f"{rec.name_zh} ({eid})" if rec.name_zh and rec.name_zh != eid else eid
+            self._target_candidates.append((eid, disp))
+            self._display_to_id[disp] = eid
+        self._filter_target_combo()
+
+    def _filter_target_combo(self) -> None:
+        q = self._target_search_var.get().strip().lower()
+        parts = [p for p in q.split() if p]
+        filtered = [
+            disp for eid, disp in self._target_candidates
+            if not parts or all(p in disp.lower() for p in parts)
+        ]
+        self._target_combo.configure(values=filtered)
+        cur_disp = self._target_display_var.get()
+        if cur_disp and cur_disp not in filtered and not parts:
+            self._target_display_var.set("")
+
+    def select_target_id(self, target_id: str) -> bool:
+        """Select a target ID programmatically (also used by automated UI tests)."""
+        self._selected_target_id = target_id
+        for eid, disp in self._target_candidates:
+            if eid == target_id:
+                self._target_display_var.set(disp)
+                self._rebuild_plan()
+                return True
+        return False
+
+    def _on_mode_changed(self) -> None:
+        is_replace = self._mode_var.get() == "replace"
+        state = "normal" if is_replace else "disabled"
+        cb_state = "readonly" if is_replace else "disabled"
+        self._target_search_entry.configure(state=state)
+        self._target_combo.configure(state=cb_state)
+        self.execute_btn.configure(text="执行批量替换" if is_replace else "执行批量解除")
+        self._rebuild_plan()
+
+    def _on_target_selected(self, _e=None) -> None:
+        disp = self._target_display_var.get()
+        self._selected_target_id = self._display_to_id.get(disp, "")
+        self._rebuild_plan()
+
+    def _rebuild_plan(self) -> None:
+        mode = self._mode_var.get()
+        is_replace = mode == "replace"
+        self._target_search_entry.configure(state="normal" if is_replace else "disabled")
+        self._target_combo.configure(state="readonly" if is_replace else "disabled")
+        self.execute_btn.configure(text="执行批量替换" if is_replace else "执行批量解除")
+
+        self.auto_tree.delete(*self.auto_tree.get_children())
+        self.manual_tree.delete(*self.manual_tree.get_children())
+        self._item_by_id.clear()
+        self._node_to_item_ids.clear()
+        self._item_id_to_iid.clear()
+        self._manual_by_iid.clear()
+        self._selected_ids.clear()
+        self._err_lbl.configure(text="")
+        self._warn_lbl.configure(text="")
+
+        ro_warnings: tuple[str, ...] = ()
+        if self._snapshot is not None:
+            try:
+                ro_warnings = guard.scan_issues(self._snapshot)
+            except Exception as exc:
+                self.plan = None
+                self._err_lbl.configure(text=str(exc))
+                self._auto_title_lbl.configure(text="可自动处理项（托管文件扫描失败，已阻断）")
+                self._manual_title_lbl.configure(text="不可自动替换 / 需手动处理（0）")
+                self._update_summary()
+                return
+
+        def _apply_warn_banner(warns: tuple[str, ...]) -> None:
+            if not warns:
+                self._warn_lbl.configure(text="")
+                return
+            shown = "\n".join(f"• {w}" for w in warns[:4])
+            tail = f"\n…共 {len(warns)} 条只读文件扫描警告" if len(warns) > 4 else ""
+            self._warn_lbl.configure(
+                text=f"⚠ 存在只读文件扫描失败，引用统计可能不完整（托管范围已校验）：\n{shown}{tail}"
+            )
+
+        target_id = self._selected_target_id if is_replace else ""
+        if is_replace and not target_id:
+            self.plan = None
+            _apply_warn_banner(ro_warnings)
+            self._auto_title_lbl.configure(text="可自动处理项（请先选择替换目标）")
+            self._manual_title_lbl.configure(text="不可自动替换 / 需手动处理（0）")
+            self._update_summary()
+            return
+
+        try:
+            self.plan = mrr.build_batch_replace_plan(
+                self._manager,
+                self.source_id,
+                target_id,
+                mode,
+                snapshot=self._snapshot,
+            )
+        except Exception as exc:
+            self.plan = None
+            _apply_warn_banner(ro_warnings)
+            self._err_lbl.configure(text=str(exc))
+            self._auto_title_lbl.configure(text="可自动处理项（无法生成计划）")
+            self._manual_title_lbl.configure(text="不可自动替换 / 需手动处理（0）")
+            self._update_summary()
+            return
+
+        _apply_warn_banner(self.plan.warnings)
+
+        # Default select all non-subsumed auto items
+        for it in self.plan.items:
+            self._item_by_id[it.item_id] = it
+            self._selected_ids.add(it.item_id)
+
+        # Detect duplicate-named groups within the same (file_rel, table, group)
+        dup_group_keys: dict[tuple[str, str, str], set[int | None]] = defaultdict(set)
+        for it in self.plan.items:
+            dup_group_keys[(it.file_rel, it.table, it.group)].add(it.group_idx)
+
+        # Build hierarchy: File -> Group/Table -> Item
+        by_file: dict[str, dict[str, list[mrr.BatchReplaceItem]]] = defaultdict(lambda: defaultdict(list))
+        for it in self.plan.items:
+            if it.group:
+                if (it.jump_ambiguous_group or len(dup_group_keys[(it.file_rel, it.table, it.group)]) > 1) and it.group_idx is not None:
+                    gkey = f"{it.table} / {it.group} [#{it.group_idx}]"
+                else:
+                    gkey = f"{it.table} / {it.group}"
+            else:
+                gkey = it.table
+            by_file[it.file_rel][gkey].append(it)
+
+        f_seq = 0
+        for frel in sorted(by_file.keys()):
+            f_iid = f"F:{f_seq}"
+            f_seq += 1
+            f_ids: list[str] = []
+            self.auto_tree.insert("", "end", iid=f_iid, text=frel, values=("", "", ""), tags=("group",), open=True)
+            g_seq = 0
+            for gkey in sorted(by_file[frel].keys()):
+                g_iid = f"G:{f_seq}:{g_seq}"
+                g_seq += 1
+                g_items = by_file[frel][gkey]
+                g_ids = [it.item_id for it in g_items]
+                f_ids.extend(g_ids)
+                self._node_to_item_ids[g_iid] = g_ids
+                self.auto_tree.insert(f_iid, "end", iid=g_iid, text=gkey, values=("", "", ""), tags=("group",), open=True)
+                for it in g_items:
+                    r_iid = f"I:{len(self._item_id_to_iid)}"
+                    self._item_id_to_iid[it.item_id] = r_iid
+                    self._node_to_item_ids[r_iid] = [it.item_id]
+                    loc_txt = f"{it.row_key or f'#{it.row_idx}'} · {it.field}"
+                    self.auto_tree.insert(
+                        g_iid,
+                        "end",
+                        iid=r_iid,
+                        text=loc_txt,
+                        values=(
+                            _LAYER_BADGE_TEXT.get(it.source_layer, it.source_layer).strip("[]"),
+                            f"{it.before_preview} → {it.after_preview}",
+                            it.paired_note,
+                        ),
+                    )
+            self._node_to_item_ids[f_iid] = f_ids
+
+        for idx, b in enumerate(self.plan.blocked_or_manual):
+            m_iid = f"M:{idx}"
+            self._manual_by_iid[m_iid] = b
+            self.manual_tree.insert(
+                "",
+                "end",
+                iid=m_iid,
+                text=b.label,
+                values=(
+                    _LAYER_BADGE_TEXT.get(b.source_layer, b.source_layer).strip("[]"),
+                    b.value_preview,
+                    b.reason,
+                ),
+                tags=("manual",),
+            )
+
+        self._auto_title_lbl.configure(text=f"可自动处理项（{len(self.plan.items)}）")
+        self._manual_title_lbl.configure(text=f"不可自动替换 / 需手动处理（{len(self.plan.blocked_or_manual)} · 双击跳转）")
+        self._refresh_check_visuals()
+        self._update_summary()
+
+    def _active_remove_ids(self) -> set[str]:
+        return {
+            iid for iid in self._selected_ids
+            if iid in self._item_by_id and self._item_by_id[iid].action_kind == "remove_row"
+        }
+
+    def _refresh_check_visuals(self) -> None:
+        if self.plan is None:
+            return
+        active_removes = self._active_remove_ids()
+        for it in self.plan.items:
+            r_iid = self._item_id_to_iid[it.item_id]
+            loc_txt = f"{it.row_key or f'#{it.row_idx}'} · {it.field}"
+            is_sub = bool(it.subsumed_by_item_id and it.subsumed_by_item_id in active_removes)
+            if is_sub:
+                self.auto_tree.item(r_iid, text=f"{_CHK_SUB} {loc_txt}", tags=("subsumed",))
+                self.auto_tree.set(r_iid, "note", it.paired_note)
+            else:
+                mark = _CHK_ON if it.item_id in self._selected_ids else _CHK_OFF
+                self.auto_tree.item(r_iid, text=f"{mark} {loc_txt}", tags=())
+                clean_note = it.paired_note.replace(" · 已被整行删除包含", "").replace("已被整行删除包含", "")
+                self.auto_tree.set(r_iid, "note", clean_note)
+
+        # Group & File aggregate checkboxes
+        for node_iid, ids in self._node_to_item_ids.items():
+            if node_iid.startswith("I:"):
+                continue
+            elig = [
+                i for i in ids
+                if not (self._item_by_id[i].subsumed_by_item_id in active_removes)
+            ]
+            if not elig:
+                mark = _CHK_SUB
+            else:
+                cnt = sum(1 for i in elig if i in self._selected_ids)
+                mark = _CHK_ON if cnt == len(elig) else (_CHK_OFF if cnt == 0 else _CHK_PART)
+            base_txt = self.auto_tree.item(node_iid, "text")
+            for g in (_CHK_ON, _CHK_OFF, _CHK_PART, _CHK_SUB):
+                if base_txt.startswith(g + " "):
+                    base_txt = base_txt[2:]
+                    break
+            self.auto_tree.item(node_iid, text=f"{mark} {base_txt}")
+
+    def _update_summary(self) -> None:
+        if self.plan is None:
+            self._summary_lbl.configure(text="实际操作数: 0  |  受影响引用数: 0  |  涉及文件: 0  |  手动处理: 0")
+            self.execute_btn.configure(state="disabled")
+            return
+        sel = mrr.resolve_selection_summary(self.plan, self._selected_ids)
+        warn_part = (
+            f"  |  ⚠ 只读扫描警告: {len(self.plan.warnings)} 条（统计可能不完整）"
+            if self.plan.warnings
+            else ""
+        )
+        self._summary_lbl.configure(
+            text=(
+                f"实际操作数: {sel.operation_count}  |  受影响引用数: {sel.affected_ref_count}"
+                + (f"（含整行删除包含 {sel.subsumed_count} 处）" if sel.subsumed_count else "")
+                + f"  |  涉及文件: {sel.file_count}  |  手动处理: {len(self.plan.blocked_or_manual)}"
+                + warn_part
+            )
+        )
+        self.execute_btn.configure(state="normal" if sel.operation_count > 0 else "disabled")
+
+    def toggle_node(self, node_iid: str) -> None:
+        """Toggle check state for a file, group, or row item (respecting remove_row subsumption)."""
+        if self.plan is None:
+            return
+        ids = self._node_to_item_ids.get(node_iid)
+        if not ids:
+            return
+        active_removes = self._active_remove_ids()
+        if node_iid.startswith("I:"):
+            iid = ids[0]
+            it = self._item_by_id[iid]
+            if it.subsumed_by_item_id and it.subsumed_by_item_id in active_removes:
+                # Disabled while same-row remove_row is checked
+                return
+            if iid in self._selected_ids:
+                self._selected_ids.remove(iid)
+            else:
+                self._selected_ids.add(iid)
+        else:
+            # First toggle non-subsumed remove_row & ordinary items cleanly
+            all_on = all(i in self._selected_ids for i in ids if not (self._item_by_id[i].subsumed_by_item_id in active_removes))
+            for i in ids:
+                if all_on:
+                    self._selected_ids.discard(i)
+                else:
+                    self._selected_ids.add(i)
+        self._refresh_check_visuals()
+        self._update_summary()
+
+    def _on_auto_click(self, event: tk.Event) -> None:
+        elem = self.auto_tree.identify_element(event.x, event.y)
+        if elem in ("Treeitem.indicator",):
+            return
+        iid = self.auto_tree.identify_row(event.y)
+        if iid:
+            self.toggle_node(iid)
+
+    def _on_auto_space(self, _e=None) -> None:
+        iid = self.auto_tree.focus()
+        if iid:
+            self.toggle_node(iid)
+
+    def _ambiguous_group_jump_message(
+        self,
+        *,
+        file_rel: str,
+        table: str,
+        group: str,
+        group_idx: int | None,
+        row_idx: int | None,
+        row_key: str,
+        field: str,
+    ) -> str:
+        gidx_txt = f"#{group_idx}" if group_idx is not None else "未知（存在多组歧义）"
+        row_txt = f"#{row_idx}" if row_idx is not None else "未知"
+        if row_key:
+            row_txt = f"{row_txt}（{row_key}）"
+        return (
+            "该目标所在的表存在多个同名分组，当前编辑器无法唯一定位，"
+            "已保守阻止直接跳转以避免定位到错误分组。\n\n"
+            f"• 文件：{file_rel}\n"
+            f"• 表 / 组名：{table} / {group}\n"
+            f"• 分组序号：{gidx_txt}\n"
+            f"• 行号：{row_txt}\n"
+            f"• 字段：{field}"
+        )
+
+    def jump_auto_item(self, node_iid: str) -> bool:
+        """Jump from an auto-tree row item; blocks ambiguous duplicate-named groups."""
+        if not node_iid or not node_iid.startswith("I:"):
+            return False
+        ids = self._node_to_item_ids.get(node_iid)
+        if not ids:
+            return False
+        it = self._item_by_id[ids[0]]
+        if it.jump_ambiguous_group:
+            messagebox.showwarning(
+                "同名分组无法唯一定位",
+                self._ambiguous_group_jump_message(
+                    file_rel=it.file_rel,
+                    table=it.table,
+                    group=it.group,
+                    group_idx=it.group_idx,
+                    row_idx=it.row_idx,
+                    row_key=it.row_key,
+                    field=it.field,
+                ),
+                parent=self,
+            )
+            return False
+        if messagebox.askyesno(
+            "确认跳转",
+            f"关闭批量替换弹窗并跳转到：\n{it.label}？",
+            parent=self,
+        ):
+            self.result = BatchReplaceDialogDecision("jump", self.plan, (), it.jump_target)
+            self.destroy()
+            return True
+        return False
+
+    def jump_manual_item(self, node_iid: str) -> bool:
+        """Jump from a manual-tree item; blocks ambiguous duplicate-named groups."""
+        b = self._manual_by_iid.get(node_iid)
+        if b is None:
+            return False
+        if b.jump_ambiguous_group:
+            messagebox.showwarning(
+                "同名分组无法唯一定位",
+                self._ambiguous_group_jump_message(
+                    file_rel=b.file_rel,
+                    table=b.table,
+                    group=b.group,
+                    group_idx=b.group_idx,
+                    row_idx=b.row_idx,
+                    row_key=b.row_key,
+                    field=b.field,
+                ),
+                parent=self,
+            )
+            return False
+        self.result = BatchReplaceDialogDecision("jump", self.plan, (), b.jump_target)
+        self.destroy()
+        return True
+
+    def _on_auto_double_click(self, event: tk.Event) -> None:
+        iid = self.auto_tree.identify_row(event.y)
+        self.jump_auto_item(iid)
+
+    def _on_manual_jump(self, event: tk.Event) -> None:
+        iid = self.manual_tree.identify_row(event.y) if getattr(event, "keysym", "") != "Return" else self.manual_tree.focus()
+        self.jump_manual_item(iid)
+
+    def _select_all(self) -> None:
+        if self.plan is None:
+            return
+        self._selected_ids = {it.item_id for it in self.plan.items}
+        self._refresh_check_visuals()
+        self._update_summary()
+
+    def _select_none(self) -> None:
+        self._selected_ids.clear()
+        self._refresh_check_visuals()
+        self._update_summary()
+
+    def _invert_selection(self) -> None:
+        if self.plan is None:
+            return
+        active_removes = self._active_remove_ids()
+        new_sel: set[str] = set()
+        for it in self.plan.items:
+            if it.subsumed_by_item_id and it.subsumed_by_item_id in active_removes:
+                continue
+            if it.item_id not in self._selected_ids:
+                new_sel.add(it.item_id)
+        self._selected_ids = new_sel
+        self._refresh_check_visuals()
+        self._update_summary()
+
+    def _on_execute(self) -> None:
+        if self.plan is None:
+            return
+        sel = mrr.resolve_selection_summary(self.plan, self._selected_ids)
+        if sel.operation_count == 0:
+            return
+        self.result = BatchReplaceDialogDecision("execute", self.plan, tuple(sorted(self._selected_ids)), None)
+        self.destroy()
+
+    def show(self) -> BatchReplaceDialogDecision:
+        previous = self.grab_current()
+        self.deiconify()
+        self.wait_visibility()
+        self.grab_set()
+        self.wait_window()
+        if previous and previous.winfo_exists():
+            previous.grab_set()
+        return self.result

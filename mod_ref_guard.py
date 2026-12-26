@@ -376,6 +376,17 @@ def working_copy(session):
             setattr(clone, k, _clone_bin_file(data[k]))
     if "cur_bins" in data and isinstance(data["cur_bins"], dict):
         clone.cur_bins = {bk: _clone_bin_file(bv) for bk, bv in data["cur_bins"].items()}
+    # Complete MapConfigSession mutable-state isolation (keep _export_lock shared, terrain untouched).
+    if "_cur_bins" in data and isinstance(data["_cur_bins"], dict):
+        clone._cur_bins = {bk: _clone_bin_file(bv) for bk, bv in data["_cur_bins"].items()}
+    if "_dirty_bins" in data and isinstance(data["_dirty_bins"], set):
+        clone._dirty_bins = set(data["_dirty_bins"])
+    if "_bin_revs" in data and isinstance(data["_bin_revs"], dict):
+        clone._bin_revs = dict(data["_bin_revs"])
+    if "_van_bins" in data and isinstance(data["_van_bins"], dict):
+        clone._van_bins = dict(data["_van_bins"])
+    if "_base_bins" in data and isinstance(data["_base_bins"], dict):
+        clone._base_bins = dict(data["_base_bins"])
     for k in ("item_msg_doc", "skill_msg_doc", "cur_msg_doc"):
         if k in data:
             setattr(clone, k, _clone_msbt_doc(data[k]))
