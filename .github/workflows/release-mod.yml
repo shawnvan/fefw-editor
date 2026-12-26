@@ -101,7 +101,7 @@ jobs:
               binaries.append(name.replace("\\", "/"))
               if entry[-1] == "z":
                   modules.update(archive.open_embedded_archive(name).toc)
-          for module in ("gamedata_bin", "gamedata_verify", "msbt", "mod_project", "mod_session_base", "merge_adapters",
+          for module in ("fefw_schema", "gamedata_bin", "gamedata_verify", "msbt", "mod_project", "mod_session_base", "merge_adapters",
                          "mod_global_save", "mod_ref_index", "mod_ref_guard", "mod_ref_replace", "mod_ref_ui", "mod_merge", "mod_merge_bin_structure", "mod_merge_dispos",
                          "mod_merge_face", "mod_merge_icon", "mod_merge_msbt", "mod_merge_plan",
                          "mod_merge_preflight", "mod_merge_preview", "mod_merge_terrain", "mod_merge_ui",
@@ -203,7 +203,7 @@ jobs:
               binaries.append(name.replace("\\", "/"))
               if entry[-1] == "z":
                   modules.update(archive.open_embedded_archive(name).toc)
-          for module in ("gamedata_bin", "gamedata_verify", "msbt", "mod_project", "mod_session_base", "merge_adapters",
+          for module in ("fefw_schema", "gamedata_bin", "gamedata_verify", "msbt", "mod_project", "mod_session_base", "merge_adapters",
                          "mod_global_save", "mod_ref_index", "mod_ref_guard", "mod_ref_replace", "mod_ref_ui", "mod_merge", "mod_merge_bin_structure", "mod_merge_dispos",
                          "mod_merge_face", "mod_merge_icon", "mod_merge_msbt", "mod_merge_plan",
                          "mod_merge_preflight", "mod_merge_preview", "mod_merge_terrain", "mod_merge_ui",

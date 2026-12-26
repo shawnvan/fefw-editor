@@ -27,6 +27,7 @@ import time
 from typing import Any, Callable
 
 import fefw_core as core
+import fefw_schema as schema
 import gamedata_bin as gb
 import mod_project as mp
 import msbt
@@ -62,17 +63,9 @@ def _growth_token_to_iid(tok: str) -> str:
         return ""
     return s if s.startswith("IID_") else f"IID_{s}"
 
-ENTITY_TYPES: tuple[str, ...] = ("IID", "SID", "PID", "JID", "LID", "AID")
-ENTITY_PREFIXES: tuple[str, ...] = tuple(f"{t}_" for t in ENTITY_TYPES)
-ENTITY_TYPE_LABELS: dict[str, str] = {
-    "ALL": "全部",
-    "IID": "道具",
-    "SID": "特技",
-    "PID": "角色",
-    "JID": "兵种",
-    "LID": "军团",
-    "AID": "外观",
-}
+ENTITY_TYPES: tuple[str, ...] = schema.ENTITY_TYPES
+ENTITY_PREFIXES: tuple[str, ...] = schema.ENTITY_PREFIXES
+ENTITY_TYPE_LABELS: dict[str, str] = dict(schema.ENTITY_TYPE_LABELS)
 
 SOURCE_LAYER_LABELS: dict[str, str] = {
     "memory": "内存未保存",
@@ -86,32 +79,9 @@ DIRECTION_LABELS: dict[str, str] = {
     "shared": "⇄ 共享",
 }
 
-CORE_MSBT_NAMES: tuple[str, ...] = (
-    "Item.msbt.zst",
-    "Skill.msbt.zst",
-    "Job.msbt.zst",
-    "Ride.msbt.zst",
-    "Person.msbt.zst",
-    "Roster.msbt.zst",
-    "Legion.msbt.zst",
-    "BattleTitle.msbt.zst",
-    "Subquest.msbt.zst",
-    "Facility.msbt.zst",
-    "Terrain.msbt.zst",
-    "Clan.msbt.zst",
-)
+CORE_MSBT_NAMES: tuple[str, ...] = schema.CORE_MSBT_NAMES
 
-_SENTINEL_EXACT = frozenset({
-    "",
-    ">",
-    "IID_無し",
-    "SID_無し",
-    "PID_無し",
-    "JID_無し",
-    "LID_無し",
-    "AID_無し",
-    "なし",
-})
+_SENTINEL_EXACT = schema.REF_INDEX_SENTINELS
 
 _BACKUP_SUFFIX_RE = re.compile(r"\.bak\d*$", re.IGNORECASE)
 _MSBT_KEY_PREFIXES = (
@@ -228,7 +198,7 @@ class TemplateKey:
     template_id: str
 
 
-KNOWN_NON_TABLE_BINS = frozenset({"Gmap/Data.bin"})
+KNOWN_NON_TABLE_BINS = schema.KNOWN_NON_TABLE_BINS
 
 
 @dataclass(frozen=True)
@@ -420,8 +390,7 @@ def _format_value_preview(val: Any, *, max_len: int = 120) -> str:
 
 
 def _is_dlc_or_readonly_file(file_rel: str, table: str, stems=None) -> bool:
-    from mod_ref_guard import is_managed_ref_location
-    return not is_managed_ref_location(file_rel, table, editable_dispos_stems=stems)
+    return not schema.is_managed_ref_location(file_rel, table, editable_dispos_stems=stems)
 
 
 def _is_aid_two_hop_file(file_rel: str) -> bool:

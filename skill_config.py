@@ -10,6 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import fefw_core as core
+import fefw_schema as schema
 import gamedata_bin as gb
 import msbt
 
@@ -813,92 +814,70 @@ def parse_range_grid(group: gb.Group) -> dict[str, Any]:
     }
 
 
+_SKILL_REF_FILES_SET = frozenset(schema.SKILL_REF_FILES_CORE)
+_SKILL_REF_SPECS_BY_FILE: dict[str, dict[str, tuple[schema.FieldRefSpec, ...]]] = {}
+for _spec in schema.MERGE_CONFIRMED_REF_SPECS:
+    if _spec.target_kind != "SID" or _spec.file not in _SKILL_REF_FILES_SET:
+        continue
+    _by_tbl = _SKILL_REF_SPECS_BY_FILE.setdefault(_spec.file, {})
+    _by_tbl[_spec.table] = _by_tbl.get(_spec.table, ()) + (_spec,)
+
+
 def extract_bin_skill_refs(bf: gb.BinFile | None, fname: str) -> set[str]:
     """Return all non-empty skill SIDs referenced by a single `.bin` file."""
-    if bf is None:
+    if bf is None or fname not in _SKILL_REF_FILES_SET:
+        return set()
+    by_table = _SKILL_REF_SPECS_BY_FILE.get(fname)
+    if not by_table:
         return set()
     refs: set[str] = set()
-    if fname == "Item.bin":
-        tbl = bf.table("アイテム")
-        if tbl is not None:
-            for r in tbl.rows:
-                u_sid = r.values.get("使用スキル")
-                if u_sid:
-                    refs.add(str(u_sid))
-                for fld in ("装備スキル", "所持スキル", "付与スキル", "解除スキル", "必要スキル", "禁止スキル"):
-                    for sid in (r.values.get(fld) or []):
-                        if sid:
-                            refs.add(str(sid))
-    elif fname == "Legion.bin":
-        tbl = bf.table("軍団兵")
-        if tbl is not None:
-            for r in tbl.rows:
-                g_sid = r.values.get("計略")
-                if g_sid:
-                    refs.add(str(g_sid))
-                for sid in (r.values.get("追加スキル") or []):
-                    if sid:
-                        refs.add(str(sid))
-    elif fname == "Person.bin":
-        def _collect_nested_sids(val: Any) -> None:
-            if isinstance(val, str):
-                if val and val != "SID_無し":
-                    refs.add(val)
-            elif isinstance(val, (list, tuple)):
-                for elem in val:
-                    _collect_nested_sids(elem)
+    for tbl_name, specs in by_table.items():
+        tbl = bf.table(tbl_name)
+        if tbl is None:
+            continue
+        if fname == "Person.bin":
+            def _collect_nested_sids(val: Any) -> None:
+                if isinstance(val, str):
+                    if val and val != "SID_無し":
+                        refs.add(val)
+                elif isinstance(val, (list, tuple)):
+                    for elem in val:
+                        _collect_nested_sids(elem)
 
-        tbl = bf.table("個人")
-        if tbl is not None:
             for r in tbl.rows:
-                for fld in ("強制スキル", "除外スキル", "強制戦技", "除外戦技"):
-                    _collect_nested_sids(r.values.get(fld))
-        dtbl = bf.table("難易度差分")
-        if dtbl is not None:
-            for r in dtbl.rows:
-                for fld in ("初期スキル", "潜在スキル", "初期スキル#2", "潜在スキル#2", "初期スキル#3", "潜在スキル#3"):
-                    _collect_nested_sids(r.values.get(fld))
-    elif fname == "Growth.bin":
-        ltbl = bf.table("技能習得")
-        if ltbl is not None:
-            rows = [r for grp in ltbl.groups for r in grp.rows] if ltbl.kind == 2 else ltbl.rows
+                for spec in specs:
+                    _collect_nested_sids(r.values.get(spec.field))
+        elif fname == "Growth.bin":
+            rows = [r for grp in tbl.groups for r in grp.rows] if tbl.kind == 2 else tbl.rows
             for r in rows:
-                sid = r.values.get("スキル")
-                if sid and str(sid) != "SID_無し":
-                    refs.add(str(sid))
-    elif fname == "Costume.bin":
-        ctbl = bf.table("衣装制限")
-        if ctbl is not None:
-            for r in ctbl.rows:
-                sid = r.values.get("禁止スキル")
-                if sid and str(sid) != "SID_無し":
-                    refs.add(str(sid))
-    elif fname == "Skill.bin":
-        stbl = bf.table("スキル")
-        if stbl is not None:
-            for r in stbl.rows:
+                for spec in specs:
+                    sid = r.values.get(spec.field)
+                    if sid and str(sid) != "SID_無し":
+                        refs.add(str(sid))
+        elif fname == "Costume.bin":
+            for r in tbl.rows:
+                for spec in specs:
+                    sid = r.values.get(spec.field)
+                    if sid and str(sid) != "SID_無し":
+                        refs.add(str(sid))
+        else:
+            for r in tbl.rows:
                 v = r.values
-                for fld in ("同時習得スキル", "付与効果スキル"):
-                    for sid in (v.get(fld) or []):
-                        if sid and sid != r.key:
+                for spec in specs:
+                    if spec.value_kind == "scalar":
+                        sid = v.get(spec.field)
+                        if sid and (not spec.ignore_self_key or sid != r.key):
                             refs.add(str(sid))
-                for fld in ("必要スキル", "無効スキル", "必要スキル#2", "無効スキル#2"):
-                    for grp in (v.get(fld) or []):
-                        if isinstance(grp, list):
-                            for sid in grp:
-                                if sid and sid != r.key:
-                                    refs.add(str(sid))
-                for fld in ("強化スキル", "バーストスキル", "耐性スキル", "増強無効化", "継続行動条件", "配置条件"):
-                    sid = v.get(fld)
-                    if sid and sid != r.key:
-                        refs.add(str(sid))
-        btbl = bf.table("加護")
-        if btbl is not None:
-            for r in btbl.rows:
-                for f in ("レベル１", "レベル２", "レベル３"):
-                    sid = r.values.get(f)
-                    if sid:
-                        refs.add(str(sid))
+                    elif spec.value_kind == "list1d":
+                        for sid in (v.get(spec.field) or []):
+                            if sid and (not spec.ignore_self_key or sid != r.key):
+                                refs.add(str(sid))
+                    elif spec.value_kind == "list2d":
+                        for grp in (v.get(spec.field) or []):
+                            if isinstance(grp, list):
+                                for sid in grp:
+                                    if sid and (not spec.ignore_self_key or sid != r.key):
+                                        refs.add(str(sid))
     return refs
 
 

@@ -3,32 +3,14 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 
+import fefw_schema as schema
 import mod_ref_index as idx
 from mod_ref_index import TemplateKey, RefHit
 
-MANAGED = {
-    "Item.bin": {"アイテム", "店", "抽選"}, "Legion.bin": {"軍団兵"},
-    "Skill.bin": {"スキル", "加護", "範囲"}, "Job.bin": {"兵種", "乗り物", "支援効果"},
-    "Person.bin": {"個人"}, "Growth.bin": {"成長リスト", "技能習得"},
-    "Costume.bin": {"衣装制限"}, "AssetTable.bin": {"アセットテーブル", "容姿情報"},
-    "Profile.bin": {"プロフィール"}, "Reliance.bin": {"支援一覧", "支援会話"},
-}
-
-
-def is_managed_ref_location(file_rel, table, *, editable_dispos_stems=None):
-    rel = file_rel.removeprefix("GameData/")
-    if rel.startswith("Dispos/"):
-        stem = Path(rel).stem
-        return (table == "配置" and stem != "Dummy" and not stem.endswith("_Display")
-                and (editable_dispos_stems is None or stem in editable_dispos_stems))
-    return table in MANAGED.get(rel, ())
-
-
-def managed_file(rel, stems):
-    return rel in MANAGED or rel == "BattleField.bin" or is_managed_ref_location(
-        rel, "配置", editable_dispos_stems=stems)
+MANAGED = schema.MANAGED_TABLES
+is_managed_ref_location = schema.is_managed_ref_location
+managed_file = schema.managed_file
 
 
 def _hit(edge, stems, shared=False):
@@ -107,9 +89,7 @@ class ModifyImpactReport:
 
 
 def _external(edges, target):
-    definition = {"IID": ("Item.bin", "アイテム"), "SID": ("Skill.bin", "スキル"),
-                  "PID": ("Person.bin", "個人"), "JID": ("Job.bin", "兵種"),
-                  "LID": ("Legion.bin", "軍団兵")}.get(target.partition("_")[0])
+    definition = schema.ENTITY_DEF_LOCS.get(target.partition("_")[0])
     for e in edges:
         if e.row_key == target and (e.file_rel, e.table) == definition:
             continue

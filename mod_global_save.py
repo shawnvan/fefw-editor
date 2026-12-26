@@ -22,6 +22,7 @@ import shutil
 import tempfile
 from typing import Any
 
+import fefw_schema as schema
 import gamedata_bin as gb
 import item_config as ic
 import job_config as jc
@@ -40,11 +41,11 @@ SOURCE_PERSON = "角色与立绘"
 SOURCE_MAP = "地图与关卡"
 
 _BACKUP_SUFFIX_RE = re.compile(r"\.bak\d*$", re.IGNORECASE)
-_SKILL_SENTINELS = frozenset({"", "SID_無し"})
-_JOB_SENTINELS = frozenset({"", "JID_無し"})
-_ITEM_SENTINELS = frozenset({"", "IID_無し"})
-_RIDE_SENTINELS = frozenset({"", "RID_無し"})
-_LEGION_SENTINELS = frozenset({"", "LID_無し"})
+_SKILL_SENTINELS = schema.SKILL_SENTINELS
+_JOB_SENTINELS = schema.JOB_SENTINELS
+_ITEM_SENTINELS = schema.ITEM_SENTINELS
+_RIDE_SENTINELS = schema.RIDE_SENTINELS
+_LEGION_SENTINELS = schema.LEGION_SENTINELS
 _SCALAR_INT_BOUNDS: dict[str, tuple[int, int]] = {
     "s8": (-128, 127),
     "u8": (0, 255),
@@ -1191,7 +1192,7 @@ def _validate_merged_outputs(
 
     # 7. Newly introduced skill / job / item references across all staged bins
     eff_all_sids = final_sids if final_sids is not None else final_skill_bin_keys
-    for fname in ("Item.bin", "Legion.bin", "Skill.bin", "Person.bin", "Growth.bin", "Costume.bin"):
+    for fname in schema.SKILL_REF_FILES_CORE:
         ent = merged_map.get(f"GameData/{fname}")
         if ent is None or ent.bin_file is None:
             continue
@@ -1243,7 +1244,7 @@ def _validate_merged_outputs(
                 for idx, row in enumerate(grp.rows):
                     brow = bgrp.rows[idx] if (bgrp is not None and idx < len(bgrp.rows)) else None
                     if final_iids is not None:
-                        for ik, _dk in mc.ITEM_SLOTS:
+                        for ik, _dk in schema.DISPOS_ITEM_SLOTS:
                             cur_it = str(row.values.get(ik, "") or "")
                             base_it = str(brow.values.get(ik, "") or "") if brow is not None else ""
                             if cur_it and cur_it not in _ITEM_SENTINELS and cur_it != base_it and cur_it not in final_iids:

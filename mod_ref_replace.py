@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import fefw_schema as schema
 import gamedata_bin as gb
 import map_config as mc
 import merge_adapters as ma
@@ -48,13 +49,7 @@ class BatchReplaceConflictError(BatchReplaceError):
 
 SUPPORTED_ENTITY_TYPES: tuple[str, ...] = ("IID", "SID", "PID", "JID", "LID")
 
-_ENTITY_DEF_LOCS: dict[str, tuple[str, str]] = {
-    "IID": ("Item.bin", "アイテム"),
-    "SID": ("Skill.bin", "スキル"),
-    "PID": ("Person.bin", "個人"),
-    "JID": ("Job.bin", "兵種"),
-    "LID": ("Legion.bin", "軍団兵"),
-}
+_ENTITY_DEF_LOCS = schema.ENTITY_DEF_LOCS
 
 _GROWTH_WEAPON_MAGIC_COMBOS: frozenset[tuple[int, int]] = frozenset(
     {(k, 1) for k in (0, 1, 2, 3, 4)}
@@ -71,13 +66,7 @@ _GROWTH_FORBIDDEN_CAT_LABELS: dict[int, str] = {
     9: "预留槽位 9",
 }
 
-_DISPOS_ITEM_SLOTS: tuple[tuple[str, str], ...] = (
-    ("アイテム１", "落下１"),
-    ("アイテム２", "落下２"),
-    ("アイテム３", "落下３"),
-    ("アイテム４", "落下４"),
-    ("アイテム５", "落下５"),
-)
+_DISPOS_ITEM_SLOTS = schema.DISPOS_ITEM_SLOTS
 
 
 @dataclass(frozen=True)

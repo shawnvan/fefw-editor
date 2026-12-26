@@ -19,6 +19,7 @@ import tempfile
 from typing import Any, Callable
 import unicodedata
 
+import fefw_schema as schema
 import gamedata_bin as gb
 import gamedata_verify as gv
 import job_config as jc
@@ -188,7 +189,7 @@ class MergeCancelledError(MergeError):
     """Merge export was safely cancelled before final delivery."""
 
 
-_PERSON_SENTINELS = frozenset({"", "PID_無し"})
+_PERSON_SENTINELS = schema.PERSON_SENTINELS
 
 
 # ---------------------------------------------------------------------------
@@ -5533,10 +5534,10 @@ def _validate_job_bin_standalone(
                     target_kind="JID",
                 )
             else:
-                _check_ref("兵種", r.key, er, obj_lbl, vr, rf, val, "兵种 JID", "JID", valid_jids, van_jids, mgs._JOB_SENTINELS)
+                _check_ref("兵種", r.key, er, obj_lbl, vr, rf, val, "兵种 JID", "JID", valid_jids, van_jids, schema.JOB_SENTINELS)
         _check_ref(
             "兵種", r.key, er, obj_lbl, vr, "乗り物", str(r.values.get("乗り物", "") or ""),
-            "坐骑 RID", "RID", valid_rids, van_rids, mgs._RIDE_SENTINELS,
+            "坐骑 RID", "RID", valid_rids, van_rids, schema.RIDE_SENTINELS,
         )
         _check_ref(
             "兵種", r.key, er, obj_lbl, vr, "支援効果", str(r.values.get("支援効果", "") or ""),
@@ -5545,18 +5546,18 @@ def _validate_job_bin_standalone(
         for iid_f in ("CC必要アイテム", "CC表示武器"):
             _check_ref(
                 "兵種", r.key, er, obj_lbl, vr, iid_f, str(r.values.get(iid_f, "") or ""),
-                "道具 IID", "IID", final_iids, van_iids, mgs._ITEM_SENTINELS,
+                "道具 IID", "IID", final_iids, van_iids, schema.ITEM_SENTINELS,
             )
         for iid in (r.values.get("専用装備", []) or []):
             _check_ref(
                 "兵種", r.key, er, obj_lbl, vr, "専用装備", str(iid or ""),
-                "专用装备 IID", "IID", final_iids, van_iids, mgs._ITEM_SENTINELS,
+                "专用装备 IID", "IID", final_iids, van_iids, schema.ITEM_SENTINELS,
             )
         for sf, _slbl in jc.SKILL_ARRAY_FIELDS:
             for sid in (r.values.get(sf, []) or []):
                 _check_ref(
                     "兵種", r.key, er, obj_lbl, vr, sf, str(sid or ""),
-                    "特技 SID", "SID", final_sids, van_sids, mgs._SKILL_SENTINELS,
+                    "特技 SID", "SID", final_sids, van_sids, schema.SKILL_SENTINELS,
                 )
         for pid in (r.values.get("CC禁止キャラ", []) or []):
             _check_ref(
@@ -5574,13 +5575,13 @@ def _validate_job_bin_standalone(
             obj_lbl = f"乗り物/{rr.key}"
             _check_ref(
                 "乗り物", rr.key, er, obj_lbl, vrr, "重複変換", str(rr.values.get("重複変換", "") or ""),
-                "坐骑 RID", "RID", valid_rids, van_rids, mgs._RIDE_SENTINELS,
+                "坐骑 RID", "RID", valid_rids, van_rids, schema.RIDE_SENTINELS,
             )
             for rsf, _rslbl in jc.RIDE_SKILL_ARRAY_FIELDS:
                 for sid in (rr.values.get(rsf, []) or []):
                     _check_ref(
                         "乗り物", rr.key, er, obj_lbl, vrr, rsf, str(sid or ""),
-                        "特技 SID", "SID", final_sids, van_sids, mgs._SKILL_SENTINELS,
+                        "特技 SID", "SID", final_sids, van_sids, schema.SKILL_SENTINELS,
                     )
 
     return errors, warnings
@@ -5658,123 +5659,17 @@ def _conflict_hint_for_id(
 # Unified Confirmed Cross-File Reference & Companion Dependency Registry
 # ---------------------------------------------------------------------------
 
-_DEF_CATALOG_FILES: dict[str, tuple[str, ...]] = {
-    "SID": ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"),
-    "IID": ("Item.bin", "Item_P0.bin", "Item_P1.bin"),
-    "PID": ("Person.bin",),
-    "JID": ("Job.bin",),
-    "RID": ("Job.bin",),
-    "LID": ("Legion.bin",),
-    "REL_RID": ("Reliance.bin",),
-    "SUPPORT": ("Job.bin",),
-}
+_DEF_CATALOG_FILES = schema.DEF_CATALOG_FILES
 
 # Tuple of (file_names, table_name, fields, target_kind, ignore_self_key)
-# Verified against real vanilla GameData/*.bin (zero false positives).
+# Re-exported from fefw_schema.MERGE_CONFIRMED_REF_GROUPS (42 groups / 174 expanded specs).
 _CONFIRMED_REF_SPECS: tuple[tuple[tuple[str, ...], str, tuple[str, ...], str, bool], ...] = (
-    # Item.bin / Item_P0.bin / Item_P1.bin
-    (("Item.bin", "Item_P0.bin", "Item_P1.bin"), "アイテム", ("修理素材", "錬成先", "錬成素材", "変換先"), "IID", False),
-    (
-        ("Item.bin", "Item_P0.bin", "Item_P1.bin"),
-        "アイテム",
-        ("使用スキル", "装備スキル", "所持スキル", "付与スキル", "解除スキル", "必要スキル", "禁止スキル"),
-        "SID",
-        False,
-    ),
-    (("Item.bin", "Item_P0.bin", "Item_P1.bin"), "店", ("アイテム", "交換対象"), "IID", False),
-    (("Item.bin", "Item_P0.bin", "Item_P1.bin"), "抽選", ("アイテム",), "IID", False),
-    # Job.bin (validated in _validate_job_bin_standalone; registered here so dependency & catalog maps stay in sync)
-    (("Job.bin",), "兵種", tuple(jc.REF_FIELDS), "JID", False),
-    (("Job.bin",), "兵種", ("CC必要アイテム", "CC表示武器", "専用装備"), "IID", False),
-    (("Job.bin",), "兵種", tuple(sf for sf, _ in jc.SKILL_ARRAY_FIELDS), "SID", False),
-    (("Job.bin",), "兵種", ("CC禁止キャラ",), "PID", False),
-    (("Job.bin",), "兵種", ("乗り物",), "RID", False),
-    (("Job.bin",), "兵種", ("支援効果",), "SUPPORT", False),
-    (("Job.bin",), "乗り物", tuple(sf for sf, _ in jc.RIDE_SKILL_ARRAY_FIELDS), "SID", False),
-    # Person.bin
-    (("Person.bin",), "個人", ("兵種", "前期デフォルト兵種", "後期デフォルト兵種"), "JID", False),
-    (("Person.bin",), "個人", ("初期アイテム", "落下アイテム", "落下アイテム3部", "固有アイテム", "強制魔法", "除外魔法"), "IID", False),
-    (("Person.bin",), "個人", ("アセット流用", "オリジナル"), "PID", False),
-    (("Person.bin",), "個人", ("強制スキル", "除外スキル", "強制戦技", "除外戦技"), "SID", False),
-    (("Person.bin",), "個人", ("自動騎乗",), "RID", False),
-    (("Person.bin",), "個人", ("支援関係",), "REL_RID", False),
-    (("Person.bin",), "難易度差分", ("障壁アイテム", "障壁アイテム#2", "障壁アイテム#3"), "IID", False),
-    (("Person.bin",), "難易度差分", ("初期スキル", "潜在スキル", "初期スキル#2", "潜在スキル#2", "初期スキル#3", "潜在スキル#3"), "SID", False),
-    (("Person.bin",), "おまかせ装備", ("個人",), "PID", False),
-    (("Person.bin",), "おまかせ装備", ("専用装備",), "IID", False),
-    # Reliance.bin (PIDs + confirmed scout/drink IIDs)
-    (("Reliance.bin",), "特殊支援", ("対象１", "対象２"), "PID", False),
-    (("Reliance.bin",), "支援会話", ("対象１", "対象２", "いずれか加入"), "PID", False),
-    (("Reliance.bin",), "連携掛合", ("話者", "対象"), "PID", False),
-    (("Reliance.bin",), "スカウト", ("必要アイテム",), "IID", False),
-    (("Reliance.bin",), "トビヤススカウト", ("渡す飲み物",), "IID", False),
-    # Skill.bin / Skill_P0.bin / Skill_P1.bin
-    (
-        ("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"),
-        "スキル",
-        (
-            "同時習得スキル",
-            "付与効果スキル",
-            "必要スキル",
-            "無効スキル",
-            "必要スキル#2",
-            "無効スキル#2",
-            "強化スキル",
-            "バーストスキル",
-            "耐性スキル",
-            "増強無効化",
-            "継続行動条件",
-            "配置条件",
-        ),
-        "SID",
-        True,
-    ),
-    (("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル", ("強制装備", "強化素材", "伝授素材"), "IID", False),
-    (("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "スキル", ("召喚対象",), "PID", False),
-    (("Skill.bin", "Skill_P0.bin", "Skill_P1.bin"), "加護", ("レベル１", "レベル２", "レベル３"), "SID", False),
-    # Legion.bin
-    (("Legion.bin",), "軍団兵", ("計略", "追加スキル"), "SID", False),
-    (("Legion.bin",), "軍団兵", ("装備",), "IID", False),
-    # Costume.bin
-    (("Costume.bin",), "衣装制限", ("禁止スキル",), "SID", False),
-    (("Costume.bin",), "衣装制限", ("禁止キャラ",), "PID", False),
-    (("Costume.bin",), "衣装制限", ("禁止兵種",), "JID", False),
-    # Growth.bin
-    (("Growth.bin",), "技能習得", ("スキル",), "SID", False),
-    (("Growth.bin",), "自動成長兵種判定", ("兵種",), "JID", False),
-    (("Growth.bin",), "自動成長兵種判定", ("限定対象",), "PID", False),
-    (
-        ("Growth.bin",),
-        "自動成長付与アイテム",
-        ("技能レベルS", "技能レベルA", "技能レベルB", "技能レベルC", "技能レベルD", "技能レベルE"),
-        "IID",
-        False,
-    ),
-    (("Growth.bin",), "自動成長主人公付与アイテム", ("個人",), "PID", False),
-    (("Growth.bin",), "自動成長主人公付与アイテム", ("条件付き付与", "無条件付与"), "IID", False),
-    (("Growth.bin",), "2部支給アイテム", ("アイテム",), "IID", False),
+    schema.iter_merge_confirmed_ref_tuples()
 )
 
 # Confirmed Dispos/*.bin::配置 AI behavior -> argument ref specs:
 # (action_field, arg_field, behavior_name) -> (target_kind, comma_slot_index)
-# Verified against all vanilla GameData/Dispos/*.bin (100% match rate, 0 false positives).
-_DISPOS_AI_ARG_SPECS: dict[tuple[str, str, str], tuple[str, int]] = {
-    ("攻撃", "攻撃引数", "AI_AT_Clan"): ("PID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_ClanOnly"): ("PID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_ExcludePerson"): ("PID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_Leda_SC00_05"): ("PID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_Person"): ("PID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_PersonOnly"): ("PID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_ItemHolder"): ("IID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_ItemUseToAttack"): ("IID", 0),
-    ("攻撃", "攻撃引数", "AI_AT_LedaArtsAttack"): ("SID", 2),
-    ("移動", "移動引数", "AI_MV_AttackPersonOnly"): ("PID", 0),
-    ("移動", "移動引数", "AI_MV_Clan"): ("PID", 0),
-    ("移動", "移動引数", "AI_MV_Person"): ("PID", 0),
-    ("移動", "移動引数", "AI_MV_PersonOrAgitation"): ("PID", 0),
-    ("移動", "移動引数", "AI_MV_Person_SCXX_04"): ("PID", 0),
-    ("移動", "移動引数", "AI_MV_ItemHolder"): ("IID", 0),
-}
+_DISPOS_AI_ARG_SPECS = schema.DISPOS_AI_ARG_SPECS
 
 
 def _iter_dispos_ai_arg_refs_detailed(row: gb.Row) -> list[tuple[str, str, str, int, str, str]]:
@@ -5796,9 +5691,9 @@ def _iter_dispos_ai_arg_refs_detailed(row: gb.Row) -> list[tuple[str, str, str, 
                 continue
             if target_kind == "PID" and tok in _PERSON_SENTINELS:
                 continue
-            if target_kind == "IID" and tok in mgs._ITEM_SENTINELS:
+            if target_kind == "IID" and tok in schema.ITEM_SENTINELS:
                 continue
-            if target_kind == "SID" and tok in mgs._SKILL_SENTINELS:
+            if target_kind == "SID" and tok in schema.SKILL_SENTINELS:
                 continue
             out.append((act_f, act, arg_f, slot_idx, target_kind, tok))
     return out
@@ -6497,12 +6392,12 @@ def validate_merged_outputs_standalone(
 
     # 6. Unified confirmed cross-file reference validation (Item*, Person, Reliance, Skill*, Legion, Costume, Growth)
     _catalog_by_kind: dict[str, tuple[set[str] | None, set[str] | None, set[str], frozenset[str], str]] = {
-        "SID": (final_sids, van_sids, deleted_sids, mgs._SKILL_SENTINELS, "特技 SID"),
-        "IID": (final_iids, van_iids, deleted_iids, mgs._ITEM_SENTINELS, "道具 IID"),
+        "SID": (final_sids, van_sids, deleted_sids, schema.SKILL_SENTINELS, "特技 SID"),
+        "IID": (final_iids, van_iids, deleted_iids, schema.ITEM_SENTINELS, "道具 IID"),
         "PID": (final_pids, van_pids, deleted_pids, _PERSON_SENTINELS, "角色 PID"),
-        "JID": (final_jids, van_jids, deleted_jids, mgs._JOB_SENTINELS, "兵种 JID"),
-        "RID": (final_rids, van_rids, deleted_rids, mgs._RIDE_SENTINELS, "坐骑 RID"),
-        "REL_RID": (final_rel_rids, van_rel_rids, deleted_rel_rids, mgs._RIDE_SENTINELS, "支援矩阵 RID"),
+        "JID": (final_jids, van_jids, deleted_jids, schema.JOB_SENTINELS, "兵种 JID"),
+        "RID": (final_rids, van_rids, deleted_rids, schema.RIDE_SENTINELS, "坐骑 RID"),
+        "REL_RID": (final_rel_rids, van_rel_rids, deleted_rel_rids, schema.RIDE_SENTINELS, "支援矩阵 RID"),
     }
 
     eff_bin_cache: dict[str, gb.BinFile | None] = {}
@@ -6722,19 +6617,19 @@ def validate_merged_outputs_standalone(
                         for ik, _dk in mc.ITEM_SLOTS:
                             cur_it = str(row.values.get(ik, "") or "")
                             van_it = str(vrow.values.get(ik, "") or "") if vrow is not None else ""
-                            if cur_it and cur_it not in mgs._ITEM_SENTINELS and cur_it not in final_iids:
+                            if cur_it and cur_it not in schema.ITEM_SENTINELS and cur_it not in final_iids:
                                 if not (vrow is not None and cur_it == van_it and (van_iids is None or cur_it not in van_iids)):
                                     _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, ik, "IID", "道具 IID", cur_it, is_ai=False, is_deleted=False, inherited=False)
                     if final_rids is not None:
                         cur_rid = str(row.values.get("乗り物", "") or "")
                         van_rid = str(vrow.values.get("乗り物", "") or "") if vrow is not None else ""
-                        if cur_rid and cur_rid not in mgs._RIDE_SENTINELS and cur_rid not in final_rids:
+                        if cur_rid and cur_rid not in schema.RIDE_SENTINELS and cur_rid not in final_rids:
                             if not (vrow is not None and cur_rid == van_rid and (van_rids is None or cur_rid not in van_rids)):
                                 _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "乗り物", "RID", "坐骑 RID", cur_rid, is_ai=False, is_deleted=False, inherited=False)
                     if final_legion_ids is not None:
                         cur_lid = str(row.values.get("軍団兵", "") or "")
                         van_lid = str(vrow.values.get("軍団兵", "") or "") if vrow is not None else ""
-                        if cur_lid and cur_lid not in mgs._LEGION_SENTINELS and cur_lid not in final_legion_ids:
+                        if cur_lid and cur_lid not in schema.LEGION_SENTINELS and cur_lid not in final_legion_ids:
                             if not (vrow is not None and cur_lid == van_lid and (van_legion_ids is None or cur_lid not in van_legion_ids)):
                                 _emit_dispos_ref_err(rel_path, grp.name, er_num, obj, "軍団兵", "LID", "军团兵 LID", cur_lid, is_ai=False, is_deleted=False, inherited=False)
                     vrow_ai_allow: collections.Counter[tuple[str, str, str, int, str, str]] = collections.Counter()
