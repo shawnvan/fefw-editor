@@ -1232,7 +1232,7 @@ class BinStructureHeadlessTests(unittest.TestCase):
 
                 out_d = t / f"out_tamper_{tag}"
                 out_d.mkdir()
-                with mock.patch("mod_merge._build_merged_bin_for_export", side_effect=_wrapped):
+                with mock.patch("mod_merge_export._build_merged_bin_for_export", side_effect=_wrapped):
                     with self.assertRaises(mm.MergeValidationError, msg=f"Tamper {tag} must fail") as cx:
                         mm.export_merge(plan, choices_map, out_d)
                 self.assertIn(expect_sub, str(cx.exception))
@@ -1282,7 +1282,7 @@ class BinStructureHeadlessTests(unittest.TestCase):
 
             out_res = t / "out_tamper_residue"
             out_res.mkdir()
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_inject_omitted_residue):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_inject_omitted_residue):
                 with self.assertRaises(mm.MergeValidationError) as cx_res:
                     mm.export_merge(plan, {cid_it: mm.CHOICE_A, cid_sg: mm.CHOICE_BASE}, out_res)
             self.assertIn("残留", str(cx_res.exception))

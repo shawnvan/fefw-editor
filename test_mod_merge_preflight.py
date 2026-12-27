@@ -571,8 +571,8 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
             _write_bin(ma_bd, "Dispos/SC13_11.bin", da_bd)
             _write_bin(mb_bd, "Dispos/SC13_11.bin", db_bd)
             plan_bd = mm.analyze_merge(van_bad_dep, ma_bd, mb_bd)
-            with mock.patch("mod_merge._resolve_companion_vanilla_strict", return_value=(None, "模拟伴随依赖表异常")), \
-                 mock.patch("mod_merge.verify_inputs_unchanged", return_value=[]):
+            with mock.patch("mod_merge_inputs._resolve_companion_vanilla_strict", return_value=(None, "模拟伴随依赖表异常")), \
+                 mock.patch("mod_merge_inputs.verify_inputs_unchanged", return_value=[]):
                 rep_bd = mmpf.preflight_merge(plan_bd, {})
             self.assertEqual(rep_bd.status, mmpf.STATUS_VALIDATION_FAILED)
             self.assertTrue(any(i.category == mmpf.CAT_COMPANION_DEP for i in rep_bd.issues))
@@ -768,7 +768,7 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
                 else:
                     real_write_blob(dest, blob)
 
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_corrupt_write):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_corrupt_write):
                 with self.assertRaises(mm.MergeValidationError):
                     mm.export_merge(plan, choices, out_rb_fail)
             self.assertEqual(list(out_rb_fail.iterdir()), [])
@@ -791,10 +791,10 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
             plan = mm.analyze_merge(van, ma, mb)
 
             forbidden_patches = [
-                mock.patch("mod_merge.validate_merge_export_target", side_effect=AssertionError("must not validate target")),
+                mock.patch("mod_merge_export.validate_merge_export_target", side_effect=AssertionError("must not validate target")),
                 mock.patch("mod_merge.tempfile.mkdtemp", side_effect=AssertionError("must not mkdtemp")),
-                mock.patch("mod_merge._write_staged_blob", side_effect=AssertionError("must not write staged blob")),
-                mock.patch("mod_merge._deliver_into_empty_dir", side_effect=AssertionError("must not deliver")),
+                mock.patch("mod_merge_export._write_staged_blob", side_effect=AssertionError("must not write staged blob")),
+                mock.patch("mod_merge_export._deliver_into_empty_dir", side_effect=AssertionError("must not deliver")),
                 mock.patch("mod_merge.os.rename", side_effect=AssertionError("must not rename")),
                 mock.patch("mod_merge.shutil.rmtree", side_effect=AssertionError("must not rmtree")),
             ]
@@ -1090,7 +1090,7 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
             mb_dd = _mk_romfs(base / "dd_b", {nfd_file: b"SAME"})
             plan_dd = mm.analyze_merge(van, ma_dd, mb_dd)
             out_dd = base / "dd_out"
-            with mock.patch("mod_merge._detect_staged_output_path_collisions", return_value=[]):
+            with mock.patch("mod_merge_export._detect_staged_output_path_collisions", return_value=[]):
                 # On macOS (Unicode-insensitive APFS/HFS+), writing NFC+NFD collapses to 1 inode.
                 # On a Unicode-sensitive FS, verify `_verify_staged_physical_manifest` directly below.
                 try:
@@ -1235,7 +1235,7 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
             mb_def = _mk_romfs(base / "p3_def_b", {})
             plan_def = mm.analyze_merge(van, ma_def, mb_def)
             out_def = base / "p3_def_out"
-            with mock.patch("mod_merge._detect_illegal_top_level_romfs_paths", return_value=[]):
+            with mock.patch("mod_merge_export._detect_illegal_top_level_romfs_paths", return_value=[]):
                 with self.assertRaises(mm.MergePathError) as ctx_def:
                     mm.export_merge(plan_def, {}, out_def)
             self.assertIn("检测到非法双层 romfs/romfs 目录结构", str(ctx_def.exception))
@@ -1297,7 +1297,7 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
                 with mock.patch("os.scandir", side_effect=_scandir_fail):
                     orig_verify(stage_romfs, written_rels)
 
-            with mock.patch("mod_merge._verify_staged_physical_manifest", side_effect=_inject_extra_and_fail_walk):
+            with mock.patch("mod_merge_export._verify_staged_physical_manifest", side_effect=_inject_extra_and_fail_walk):
                 with self.assertRaises(mm.MergePathError) as ctx:
                     mm.export_merge(plan, {}, out)
 
@@ -1320,7 +1320,7 @@ class ModMergePreflightHeadlessTests(unittest.TestCase):
                     orig_verify(stage_romfs, written_rels)
 
             out2 = base / "r3_p1_out2"
-            with mock.patch("mod_merge._verify_staged_physical_manifest", side_effect=_inject_lstat_fail):
+            with mock.patch("mod_merge_export._verify_staged_physical_manifest", side_effect=_inject_lstat_fail):
                 with self.assertRaises(mm.MergePathError) as ctx2:
                     mm.export_merge(plan, {}, out2)
             self.assertIn("Permission denied", str(ctx2.exception))

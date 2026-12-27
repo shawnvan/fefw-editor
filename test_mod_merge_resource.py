@@ -673,7 +673,7 @@ class TestGroup4PreflightDriftPathAndOutputFilter(unittest.TestCase):
             self.assertIn(mmpf.CAT_UNKNOWN_CONFLICT_ID, cats)
 
             # Decision consumption guard: unconsumed resource conflict ID rejected
-            with mock.patch("mod_merge._build_resource_for_export", return_value=(b"modA", False)):
+            with mock.patch("mod_merge_export._build_resource_for_export", return_value=(b"modA", False)):
                 rep_uncons = mmpf.preflight_merge(
                     plan, {cid_theme: mm.CHOICE_A, cid_clash: mm.CHOICE_B}
                 )
@@ -810,7 +810,7 @@ class TestGroup4PreflightDriftPathAndOutputFilter(unittest.TestCase):
                 blockers=[],
                 baseline_notices=[],
             )
-            with mock.patch("mod_merge._verify_inputs_unchanged_structured", return_value=[]):
+            with mock.patch("mod_merge_inputs._verify_inputs_unchanged_structured", return_value=[]):
                 rep_syn_a = mmpf.preflight_merge(syn_plan, {cid_other: mm.CHOICE_A})
                 self.assertEqual(rep_syn_a.status, mmpf.STATUS_VALIDATION_FAILED)
                 p_issues = [i for i in rep_syn_a.issues if i.category == mmpf.CAT_PATH_COLLISION]
@@ -824,7 +824,7 @@ class TestGroup4PreflightDriftPathAndOutputFilter(unittest.TestCase):
                 self.assertEqual(list(rep_syn_base.reverted_paths or ()), ["UI/Other"])
                 out_syn = root / "out_syn_base"
                 out_syn.mkdir()
-                with mock.patch("mod_merge.verify_inputs_unchanged", return_value=[]):
+                with mock.patch("mod_merge_inputs.verify_inputs_unchanged", return_value=[]):
                     res_syn = mm.export_merge(syn_plan, {cid_other: mm.CHOICE_BASE}, out_syn)
                 self.assertEqual(res_syn["rel_paths"], ["UI/Other/note.txt"])
                 self.assertEqual(res_syn["reverted_paths"], ["UI/Other"])
@@ -871,7 +871,7 @@ class TestGroup5FaultInjectionAndZeroWritePreflight(unittest.TestCase):
 
             out_f1 = root / "out_f1"
             out_f1.mkdir()
-            with mock.patch("mod_merge._build_resource_for_export", side_effect=_wrong_build):
+            with mock.patch("mod_merge_export._build_resource_for_export", side_effect=_wrong_build):
                 with self.assertRaises(mm.MergeValidationError) as ctx1:
                     mm.export_merge(plan, ch_ab, out_f1)
             self.assertIn("UI/Other/theme.dat", str(ctx1.exception))
@@ -888,7 +888,7 @@ class TestGroup5FaultInjectionAndZeroWritePreflight(unittest.TestCase):
 
             out_f2 = root / "out_f2"
             out_f2.mkdir()
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_tamper_write):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_tamper_write):
                 with self.assertRaises(mm.MergeValidationError):
                     mm.export_merge(plan, ch_ab, out_f2)
             self.assertEqual(list(out_f2.iterdir()), [])
@@ -903,7 +903,7 @@ class TestGroup5FaultInjectionAndZeroWritePreflight(unittest.TestCase):
 
             out_f3 = root / "out_f3"
             out_f3.mkdir()
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_inject_base_residue):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_inject_base_residue):
                 with self.assertRaises(mm.MergeValidationError) as ctx3:
                     mm.export_merge(plan, ch_base, out_f3)
             self.assertIn("残留", str(ctx3.exception))
@@ -1233,7 +1233,7 @@ class TestCodexReviewRound1Regressions(unittest.TestCase):
 
             out2 = root / "out2"
             out2.mkdir()
-            with mock.patch("mod_merge._build_resource_for_export", side_effect=_bad_build):
+            with mock.patch("mod_merge_export._build_resource_for_export", side_effect=_bad_build):
                 with self.assertRaises(mm.MergeValidationError) as ctx2:
                     mm.export_merge(plan, {}, out2)
             self.assertIn("UI/auto.bin", str(ctx2.exception))

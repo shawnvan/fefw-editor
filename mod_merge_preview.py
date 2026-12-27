@@ -6,7 +6,6 @@ Strictly immutable, lightweight metadata only: snapshots never retain raw byte p
 """
 from __future__ import annotations
 
-from bisect import bisect_left
 from dataclasses import dataclass
 import hashlib
 from pathlib import PurePosixPath
@@ -16,6 +15,16 @@ import mod_merge_bin_structure as mmbs
 import mod_merge_dispos as mmd
 import mod_merge_face as mmf
 import mod_merge_icon as mmi
+import mod_merge_models as mm_models
+from mod_merge_models import (
+    ACTION_DROPPED,
+    BASELINE_ABSENT,
+    BASELINE_PRESENT,
+    FinalDiffPreviewSnapshot,
+    PreviewDecisionEntry,
+    PreviewFileEntry,
+    _count_base_decision_kinds,
+)
 import mod_merge_msbt as mmm
 import mod_merge_terrain as mmt
 
@@ -26,7 +35,6 @@ import mod_merge_terrain as mmt
 ACTION_ADDED = "added"
 ACTION_MODIFIED = "modified"
 ACTION_REVERTED = "reverted"
-ACTION_DROPPED = "dropped"
 ACTION_UNCHANGED = "unchanged"
 
 ACTION_LABELS: dict[str, str] = {
@@ -37,8 +45,6 @@ ACTION_LABELS: dict[str, str] = {
     ACTION_UNCHANGED: "未变",
 }
 
-BASELINE_PRESENT = "present"
-BASELINE_ABSENT = "absent"
 BASELINE_UNKNOWN = "unknown"
 
 ORIGIN_WHOLE_A = "whole_a"
@@ -103,310 +109,6 @@ _MAX_ICON_REFS_IN_PREVIEW = 20
 # Lightweight Immutable Data Models (NO mutable containers, NO payloads)
 # ---------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class PreviewDecisionEntry:
-    """Immutable decision/auto-merge record associated with one output file."""
-
-    item_id: str
-    kind: str  # "auto" | "conflict"
-    conflict_id: str | None
-    table: str
-    group: str
-    row_key: str
-    row_display: str
-    field: str
-    field_display: str
-    status: str
-    status_label: str
-    choice: str | None
-    choice_label: str
-    base_absent: bool
-    result_short: str
-    reason: str
-    detail_text: str
-
-
-def _count_base_decision_kinds(decisions: Iterable[PreviewDecisionEntry]) -> tuple[int, int]:
-    """Return `(revert_count, drop_count)` across BASE conflict decisions using `base_absent`."""
-    revert_cnt = 0
-    drop_cnt = 0
-    for dec in decisions:
-        if dec.kind == "conflict" and dec.choice == "BASE":
-            if dec.base_absent:
-                drop_cnt += 1
-            else:
-                revert_cnt += 1
-    return revert_cnt, drop_cnt
-
-
-@dataclass(frozen=True)
-class PreviewFileEntry:
-    """Immutable per-file diff summary and associated decision snapshot."""
-
-    rel_path: str
-    filename: str
-    category: str
-    category_label: str
-    strategy: str
-    strategy_label: str
-    action: str
-    action_label: str
-    written: bool
-    omitted: bool
-    unchanged: bool
-    in_a: bool | None
-    in_b: bool | None
-    baseline_state: str
-    baseline_source_label: str
-    baseline_size: int | None
-    baseline_sha256: str
-    baseline_digest_available: bool
-    output_size: int | None
-    output_sha256: str
-    size_delta: int | None
-    origin: str
-    origin_label: str
-    auto_count: int
-    conflict_count: int
-    choice_a_count: int
-    choice_b_count: int
-    choice_base_count: int
-    conflict_ids: tuple[str, ...]
-    decisions: tuple[PreviewDecisionEntry, ...]
-    person_slot_remaps: tuple[tuple[str, int, int], ...]
-    notes: tuple[str, ...]
-    outcome_summary: str
-
-    @property
-    def baseline_size_display(self) -> str:
-        if self.baseline_state == BASELINE_ABSENT:
-            return "无原版"
-        if self.baseline_digest_available and self.baseline_size is not None:
-            return f"{self.baseline_size} B"
-        return "不可用"
-
-    @property
-    def baseline_sha256_short(self) -> str:
-        if self.baseline_state == BASELINE_ABSENT:
-            return "—"
-        if self.baseline_digest_available and len(self.baseline_sha256) == 64:
-            return self.baseline_sha256[:12]
-        return "不可用"
-
-    @property
-    def output_size_display(self) -> str:
-        if self.written and self.output_size is not None:
-            return f"{self.output_size} B"
-        return "—"
-
-    @property
-    def output_sha256_short(self) -> str:
-        if self.written and len(self.output_sha256) == 64:
-            return self.output_sha256[:12]
-        return "—"
-
-    def format_detail_text(self) -> str:
-        """Render complete human-readable detail clearly separating file outcome from decisions."""
-        lines: list[str] = [
-            "【本文件写出结果】",
-            f"相对路径：{self.rel_path}",
-            f"文件名：{self.filename}",
-            f"类型：{self.category_label} ({self.category})  |  策略：{self.strategy_label} ({self.strategy})",
-            f"最终动作：{self.action_label} ({self.action})",
-            f"输出来源：{self.origin_label} ({self.origin})",
-            f"结果说明：{self.outcome_summary}",
-        ]
-        # Baseline line
-        if self.baseline_state == BASELINE_ABSENT:
-            lines.append("原版基线：无原版（缺失）")
-        elif self.baseline_digest_available and self.baseline_size is not None and len(self.baseline_sha256) == 64:
-            src_sfx = f"（来源：{self.baseline_source_label}）" if self.baseline_source_label else ""
-            lines.append(f"原版基线：{self.baseline_size} B  |  SHA-256: {self.baseline_sha256}{src_sfx}")
-        elif self.baseline_state == BASELINE_PRESENT:
-            src_sfx = f"（来源：{self.baseline_source_label}）" if self.baseline_source_label else ""
-            lines.append(f"原版基线：存在，但摘要不可用{src_sfx}")
-        else:
-            src_sfx = f"（来源：{self.baseline_source_label}）" if self.baseline_source_label else ""
-            lines.append(f"原版基线：未知 / 摘要不可用{src_sfx}")
-
-        # Output line
-        if self.written and self.output_size is not None and len(self.output_sha256) == 64:
-            delta_txt = ""
-            if self.size_delta is not None:
-                sign = "+" if self.size_delta > 0 else ""
-                delta_txt = f"  |  大小变化: {sign}{self.size_delta} B"
-            lines.append(
-                f"最终输出：{self.output_size} B  |  SHA-256: {self.output_sha256}{delta_txt}"
-            )
-            if self.choice_base_count > 0:
-                base_rev_cnt, base_drop_cnt = _count_base_decision_kinds(self.decisions)
-                if base_rev_cnt > 0 and base_drop_cnt > 0:
-                    lines.append(
-                        "混合决策提示：本文件同时含单项恢复原版与放弃新增 (BASE) 决策，但因与其他保留改动并存，本文件仍需写出合并结果。"
-                    )
-                elif base_drop_cnt > 0:
-                    lines.append(
-                        "混合决策提示：本文件含单项放弃新增 (BASE) 决策，但因与其他保留改动并存，本文件仍需写出合并结果。"
-                    )
-                elif base_rev_cnt > 0:
-                    lines.append(
-                        "混合决策提示：本文件含单项恢复原版 (BASE) 决策，但因与其他保留改动并存，本文件仍需写出合并结果。"
-                    )
-        elif self.omitted:
-            if self.action == ACTION_DROPPED:
-                lines.append("最终输出：不写出（放弃新增，不复制原版，不写入删除标记）")
-            else:
-                lines.append("最终输出：不写出（恢复并沿用原版，不复制原版，不写入删除标记）")
-        else:
-            lines.append("最终输出：不写出（相对原版无变动，跳过输出）")
-
-        if self.person_slot_remaps:
-            lines.append(f"实际角色通行编号重排（{len(self.person_slot_remaps)} 项）：")
-            for pid, frm, to in self.person_slot_remaps:
-                lines.append(f"  • {pid}: {frm} → {to}")
-
-        if self.notes:
-            lines.append("备注：")
-            for n in self.notes:
-                lines.append(f"  • {n}")
-
-        lines.append("")
-        base_detail = ""
-        if self.choice_base_count > 0:
-            base_rev_cnt, base_drop_cnt = _count_base_decision_kinds(self.decisions)
-            b_parts: list[str] = []
-            if base_rev_cnt > 0:
-                b_parts.append(f"恢复原版 {base_rev_cnt}")
-            if base_drop_cnt > 0:
-                b_parts.append(f"放弃新增 {base_drop_cnt}")
-            if b_parts:
-                base_detail = f"（{'、'.join(b_parts)}）"
-        lines.append(
-            f"【相关自动合并项与冲突决策】（自动 {self.auto_count} 项 · 冲突 {self.conflict_count} 项"
-            f"：A={self.choice_a_count} / B={self.choice_b_count} / BASE={self.choice_base_count}{base_detail}）"
-        )
-        if not self.decisions:
-            if self.unchanged:
-                lines.append("（未变动文件，无关联自动合并项或冲突决策）")
-            else:
-                lines.append("（无关联的逐项明细记录）")
-        else:
-            for idx, dec in enumerate(self.decisions, 1):
-                kind_lbl = "冲突" if dec.kind == "conflict" else "自动"
-                ch_txt = f"  |  选择：{dec.choice_label}" if dec.kind == "conflict" else ""
-                lines.append(f"--- #{idx} [{kind_lbl}] {dec.row_display or dec.row_key} · {dec.field_display or dec.field}{ch_txt} ---")
-                lines.append(dec.detail_text)
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True)
-class FinalDiffPreviewSnapshot:
-    """Read-only, immutable snapshot of final merge outputs derived from one preflight build."""
-
-    snapshot_key: str
-    files: tuple[PreviewFileEntry, ...]
-    written_count: int
-    total_written_bytes: int
-    added_count: int
-    modified_count: int
-    reverted_count: int
-    dropped_count: int
-    omitted_count: int
-    unchanged_count: int
-    total_files_in_snapshot: int
-    written_rel_paths: tuple[str, ...]
-    reverted_rel_paths: tuple[str, ...]
-    unchanged_rel_paths: tuple[str, ...]
-    person_slot_remaps: tuple[tuple[str, int, int], ...]
-    scope_notice: str
-
-    def get_file(self, rel_path: str) -> PreviewFileEntry | None:
-        """O(log N) lookup by canonical relative path on the sorted `files` tuple."""
-        idx = bisect_left(self.files, rel_path, key=lambda e: e.rel_path)
-        if idx < len(self.files) and self.files[idx].rel_path == rel_path:
-            return self.files[idx]
-        return None
-
-    def filter_files(
-        self,
-        *,
-        actions: Iterable[str] | None = None,
-        include_unchanged: bool = False,
-        keyword: str = "",
-    ) -> list[PreviewFileEntry]:
-        """Return matching file entries without altering any full snapshot totals."""
-        action_set = set(actions) if actions is not None else None
-        kw = keyword.strip().lower()
-        out: list[PreviewFileEntry] = []
-        for entry in self.files:
-            if action_set is not None:
-                if entry.action not in action_set:
-                    continue
-            elif entry.unchanged and not include_unchanged:
-                continue
-            if kw:
-                hay = " ".join((
-                    entry.rel_path,
-                    entry.filename,
-                    entry.category,
-                    entry.category_label,
-                    entry.strategy,
-                    entry.strategy_label,
-                    entry.action,
-                    entry.action_label,
-                    entry.origin,
-                    entry.origin_label,
-                    entry.baseline_sha256,
-                    entry.output_sha256,
-                    entry.outcome_summary,
-                )).lower()
-                if kw not in hay:
-                    continue
-            out.append(entry)
-        return out
-
-    def summary_text(self) -> str:
-        """Concise human-readable full-snapshot summary distinguishing empty success from failure."""
-        if self.written_count == 0 and self.total_written_bytes == 0:
-            head = "最终差分（空集）：写出 0 个文件（0 B）"
-        else:
-            head = f"最终差分：写出 {self.written_count} 个文件（共 {self.total_written_bytes} B）"
-        return (
-            f"{head}  |  新增 {self.added_count} · 修改 {self.modified_count} · "
-            f"恢复原版 {self.reverted_count} · 放弃新增 {self.dropped_count} · "
-            f"未变 {self.unchanged_count}"
-        )
-
-    def to_copyable_text(self, entries: Iterable[PreviewFileEntry] | None = None) -> str:
-        target = list(self.files if entries is None else entries)
-        lines: list[str] = [
-            self.summary_text(),
-            self.scope_notice,
-            (
-                f"全量统计（不受筛选影响）：总计 {self.total_files_in_snapshot} 项 | "
-                f"写出 {self.written_count}（{self.total_written_bytes} B） | "
-                f"省略 {self.omitted_count}（恢复原版 {self.reverted_count} / 放弃新增 {self.dropped_count}） | "
-                f"未变 {self.unchanged_count}"
-            ),
-        ]
-        if self.person_slot_remaps:
-            lines.append("最终角色通行编号重排：")
-            for pid, frm, to in self.person_slot_remaps:
-                lines.append(f"  • {pid}: {frm} → {to}")
-        lines.append("")
-        lines.append(f"=== 文件明细（当前列出 {len(target)} / 共 {self.total_files_in_snapshot} 项）===")
-        if not target:
-            lines.append("（无匹配文件）")
-        else:
-            for e in target:
-                if e.written and e.output_size is not None:
-                    lines.append(
-                        f"  [{e.action_label}] {e.rel_path} | {e.output_size} B | "
-                        f"SHA-256: {e.output_sha256} | {e.origin_label}"
-                    )
-                else:
-                    lines.append(f"  [{e.action_label}] {e.rel_path} | — | {e.origin_label}")
-        return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -691,11 +393,9 @@ def build_final_diff_preview(
     """Build an immutable final diff preview strictly from `prep.staged_bytes`, `prep.reverted_paths`,
     and `plan.unchanged_files` without re-scanning, re-parsing, or reading any file from disk.
     """
-    import mod_merge as mm
-
     def _check_cancelled() -> None:
         if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
-            raise mm.MergeCancelledError("导出前预检已取消，未执行任何写入。")
+            raise mm_models.MergeCancelledError("导出前预检已取消，未执行任何写入。")
 
     _check_cancelled()
     choices_snap: dict[str, str] = dict(choices) if choices is not None else {}
@@ -712,13 +412,13 @@ def build_final_diff_preview(
     # Guard strict mutual exclusivity across the three authoritative path sets
     if written_set & reverted_set:
         dup = sorted(written_set & reverted_set)[:3]
-        raise mm.MergeValidationError(f"最终差分快照冲突：路径同时出现在写出与省略集合中：{dup}")
+        raise mm_models.MergeValidationError(f"最终差分快照冲突：路径同时出现在写出与省略集合中：{dup}")
     if written_set & unchanged_set:
         dup = sorted(written_set & unchanged_set)[:3]
-        raise mm.MergeValidationError(f"最终差分快照冲突：路径同时出现在写出与未变集合中：{dup}")
+        raise mm_models.MergeValidationError(f"最终差分快照冲突：路径同时出现在写出与未变集合中：{dup}")
     if reverted_set & unchanged_set:
         dup = sorted(reverted_set & unchanged_set)[:3]
-        raise mm.MergeValidationError(f"最终差分快照冲突：路径同时出现在省略与未变集合中：{dup}")
+        raise mm_models.MergeValidationError(f"最终差分快照冲突：路径同时出现在省略与未变集合中：{dup}")
 
     written_rels = tuple(sorted(written_set))
     reverted_rels = tuple(sorted(reverted_set))
@@ -726,14 +426,14 @@ def build_final_diff_preview(
     all_rels = sorted(written_set | reverted_set | unchanged_set)
 
     # Single call to compute effective items (no per-file full-table scan)
-    _eff_all, eff_file_items, _eff_remaps = mm.build_effective_items_for_choices(plan, choices_snap)
+    _eff_all, eff_file_items, _eff_remaps = mm_models.build_effective_items_for_choices(plan, choices_snap)
 
     actual_remaps_raw: dict[str, dict[str, int]] = getattr(prep, "actual_person_slot_remaps", None) or {}
     actual_remaps_tuple: tuple[tuple[str, int, int], ...] = tuple(
         (str(pid), int(rm.get("from", 0)), int(rm.get("to", 0)))
         for pid, rm in sorted(actual_remaps_raw.items())
     )
-    p_rel = mm._find_rel_by_lower(plan.files, "gamedata/person.bin")
+    p_rel = mm_models._find_rel_by_lower(plan.files, "gamedata/person.bin")
     p_ctx = plan.person_serial_context if isinstance(getattr(plan, "person_serial_context", None), dict) else None
     pid_displays = (p_ctx.get("pid_displays") or {}) if p_ctx is not None else {}
     p_fld_disp = str(p_ctx.get("field_display") or "通行编号 (通し番号)") if p_ctx is not None else "通行编号 (通し番号)"
@@ -756,7 +456,7 @@ def build_final_diff_preview(
         if rel_path == p_rel and fp is not None:
             base_items = [it for it in fp.items if it.status != "auto_remap"]
             live_remap_items = [
-                mm._make_person_remap_item(
+                mm_models._make_person_remap_item(
                     rel_path,
                     pid,
                     rm,
@@ -826,12 +526,12 @@ def build_final_diff_preview(
                     status_label=str(it.status_label or ""),
                     choice=ch,
                     choice_label=_format_choice_label(
-                        ch, base_absent=bool(it.base_absent), table=str(it.table or ""), mm=mm
+                        ch, base_absent=bool(it.base_absent), table=str(it.table or ""), mm=mm_models
                     ),
                     base_absent=bool(it.base_absent),
-                    result_short=_format_item_result_short(it, ch, mm),
+                    result_short=_format_item_result_short(it, ch, mm_models),
                     reason=str(it.reason or ""),
-                    detail_text=_format_item_detail_for_choices(it, choices_snap, mm),
+                    detail_text=_format_item_detail_for_choices(it, choices_snap, mm_models),
                 )
             )
 

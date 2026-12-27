@@ -1852,7 +1852,7 @@ class TestGroup6GuiSmokeAndMetrics(unittest.TestCase):
                         orig_choices = dict(fr._choices)
 
                         # Start async plan load blocked on gate, then cancel via on_hidden()!
-                        with mock.patch("mod_merge.analyze_merge", side_effect=_slow_analyze):
+                        with mock.patch("mod_merge_analyze.analyze_merge", side_effect=_slow_analyze):
                             self.assertTrue(
                                 fr.load_merge_plan(
                                     mixed_plan_path,

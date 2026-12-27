@@ -816,14 +816,16 @@ class TestGroup5SingleBuildZeroWriteNoPayloadAndPerf(unittest.TestCase):
             plan = mm.analyze_merge(van, ma, mb)
             choices = {cid_theme: mm.CHOICE_A, cid_clash: mm.CHOICE_B}
 
+            import mod_merge_export as mm_export
+
             calls: list[bool] = []
-            orig_prep = mm._prepare_merge_outputs
+            orig_prep = mm_export._prepare_merge_outputs
 
             def _counting_prep(*args, **kwargs):
                 calls.append(bool(kwargs.get("for_export", True)))
                 return orig_prep(*args, **kwargs)
 
-            with mock.patch.object(mm, "_prepare_merge_outputs", side_effect=_counting_prep), \
+            with mock.patch.object(mm_export, "_prepare_merge_outputs", side_effect=_counting_prep), \
                  mock.patch("tempfile.mkdtemp", side_effect=AssertionError("preflight must not create temp dirs")):
                 rep = mmpf.preflight_merge(plan, choices)
 
@@ -837,7 +839,7 @@ class TestGroup5SingleBuildZeroWriteNoPayloadAndPerf(unittest.TestCase):
             _assert_immutable_no_payload(rep, forbid_mutable_containers=False)
 
             # Browsing, filtering, formatting trigger 0 builds and 0 disk reads
-            with mock.patch.object(mm, "_prepare_merge_outputs", side_effect=AssertionError("must not rebuild")), \
+            with mock.patch.object(mm_export, "_prepare_merge_outputs", side_effect=AssertionError("must not rebuild")), \
                  mock.patch.object(Path, "read_bytes", side_effect=AssertionError("must not read disk")):
                 self.assertEqual(len(pv.filter_files(keyword="clash")), 1)
                 self.assertEqual(len(pv.filter_files(include_unchanged=True)), 5)
@@ -849,7 +851,7 @@ class TestGroup5SingleBuildZeroWriteNoPayloadAndPerf(unittest.TestCase):
             out_dir = t / "out_g5"
             out_dir.mkdir()
             calls.clear()
-            with mock.patch.object(mm, "_prepare_merge_outputs", side_effect=_counting_prep):
+            with mock.patch.object(mm_export, "_prepare_merge_outputs", side_effect=_counting_prep):
                 mm.export_merge(plan, choices, out_dir)
             self.assertEqual(calls, [True])
             _assert_preview_matches_disk(self, pv, out_dir)

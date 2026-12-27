@@ -1918,7 +1918,7 @@ class TerrainMergeGuiSmokeTests(unittest.TestCase):
                 out_exp_w.mkdir()
                 infos3: list[tuple[str, str]] = []
                 with (
-                    mock.patch("mod_merge.validate_merged_outputs_standalone", return_value=export_only_warns),
+                    mock.patch("mod_merge_validate.validate_merged_outputs_standalone", return_value=export_only_warns),
                     mock.patch("mod_merge_ui.filedialog.askdirectory", return_value=str(out_exp_w)),
                     mock.patch("mod_merge_ui.messagebox.askokcancel", return_value=True),
                     mock.patch("mod_merge_ui.messagebox.showinfo", side_effect=lambda title, msg, **_kw: infos3.append((title, msg))),

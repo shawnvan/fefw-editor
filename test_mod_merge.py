@@ -609,7 +609,7 @@ class ModMergeHeadlessTests(unittest.TestCase):
                     raise OSError("simulated disk full on second file")
                 orig_write(dest, blob)
 
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_boom_on_second):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_boom_on_second):
                 with self.assertRaises(OSError):
                     mm.export_merge(plan, {}, fail_out)
             self.assertTrue(fail_out.is_dir())
@@ -651,7 +651,7 @@ class ModMergeHeadlessTests(unittest.TestCase):
                     injected[0] = True
                     (target_romfs / "userfile.txt").write_bytes(b"USER_DO_NOT_DELETE")
 
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_inject_userfile):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_inject_userfile):
                 with self.assertRaises(mm.MergePathError):
                     mm.export_merge(plan, {}, target_romfs)
 
@@ -671,7 +671,7 @@ class ModMergeHeadlessTests(unittest.TestCase):
                     injected2[0] = True
                     (target_parent / "userfile.txt").write_bytes(b"PARENT_KEEP")
 
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_inject_parent_file):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_inject_parent_file):
                 with self.assertRaises(mm.MergePathError):
                     mm.export_merge(plan, {}, target_parent)
 

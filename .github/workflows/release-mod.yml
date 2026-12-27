@@ -102,9 +102,12 @@ jobs:
               if entry[-1] == "z":
                   modules.update(archive.open_embedded_archive(name).toc)
           for module in ("fefw_schema", "gamedata_bin", "gamedata_verify", "msbt", "mod_project", "mod_session_base", "merge_adapters",
-                         "mod_global_save", "mod_ref_index", "mod_ref_guard", "mod_ref_replace", "mod_ref_ui", "mod_merge", "mod_merge_bin_structure", "mod_merge_dispos",
-                         "mod_merge_face", "mod_merge_icon", "mod_merge_msbt", "mod_merge_plan",
+                         "mod_global_save", "mod_ref_index", "mod_ref_guard", "mod_ref_replace", "mod_ref_ui", "mod_merge",
+                         "mod_merge_analyze", "mod_merge_bin_structure", "mod_merge_diagnostics", "mod_merge_dispos",
+                         "mod_merge_export", "mod_merge_face", "mod_merge_fingerprint", "mod_merge_icon",
+                         "mod_merge_inputs", "mod_merge_models", "mod_merge_msbt", "mod_merge_plan",
                          "mod_merge_preflight", "mod_merge_preview", "mod_merge_terrain", "mod_merge_ui",
+                         "mod_merge_validate",
                          "game_assets", "person_assets", "g0_plan", "map_canvas", "item_config",
                          "item_config_ui", "job_config", "job_config_ui", "person_config",
                          "person_config_ui", "map_config", "map_config_ui", "skill_config",
@@ -204,9 +207,12 @@ jobs:
               if entry[-1] == "z":
                   modules.update(archive.open_embedded_archive(name).toc)
           for module in ("fefw_schema", "gamedata_bin", "gamedata_verify", "msbt", "mod_project", "mod_session_base", "merge_adapters",
-                         "mod_global_save", "mod_ref_index", "mod_ref_guard", "mod_ref_replace", "mod_ref_ui", "mod_merge", "mod_merge_bin_structure", "mod_merge_dispos",
-                         "mod_merge_face", "mod_merge_icon", "mod_merge_msbt", "mod_merge_plan",
+                         "mod_global_save", "mod_ref_index", "mod_ref_guard", "mod_ref_replace", "mod_ref_ui", "mod_merge",
+                         "mod_merge_analyze", "mod_merge_bin_structure", "mod_merge_diagnostics", "mod_merge_dispos",
+                         "mod_merge_export", "mod_merge_face", "mod_merge_fingerprint", "mod_merge_icon",
+                         "mod_merge_inputs", "mod_merge_models", "mod_merge_msbt", "mod_merge_plan",
                          "mod_merge_preflight", "mod_merge_preview", "mod_merge_terrain", "mod_merge_ui",
+                         "mod_merge_validate",
                          "game_assets", "person_assets", "g0_plan", "map_canvas", "item_config",
                          "item_config_ui", "job_config", "job_config_ui", "person_config",
                          "person_config_ui", "map_config", "map_config_ui", "skill_config",

@@ -1300,7 +1300,7 @@ class FaceMergeEngineTests(unittest.TestCase):
                     stray.write_bytes(small_van_zst)
 
             out_stray = t / "out_stray_face"
-            with mock.patch("mod_merge._write_staged_blob", side_effect=_inject_stray_face):
+            with mock.patch("mod_merge_export._write_staged_blob", side_effect=_inject_stray_face):
                 with self.assertRaises(mm.MergeValidationError) as ctx_stray:
                     mm.export_merge(p_rev, {cid_t0: mm.CHOICE_BASE}, out_stray)
             self.assertIn("省略写出", str(ctx_stray.exception))
