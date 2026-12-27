@@ -16,7 +16,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import Any, Iterable, Protocol, TypeVar
 
 import g0_plan
 import gamedata_bin as gb
@@ -978,3 +978,161 @@ def resolve_ride_name(
         if rd and rd.get("name"):
             return str(rd["name"])
     return rid.removeprefix("RID_")
+
+
+# ---------------------------------------------------------------------------
+# Person Asset Rule & Effective FID Resolution (shared with mod_ref_index)
+# ---------------------------------------------------------------------------
+
+class _AssetRowLike(Protocol):
+    key: str
+    values: dict[str, Any]
+
+
+_RowT = TypeVar("_RowT", bound=_AssetRowLike)
+
+
+def pick_primary_asset_rule(
+    tokens: set[str],
+    idx_rules: list[tuple[int, _RowT]],
+    direct_tokens: set[str] | None = None,
+    pid: str = "",
+) -> _RowT | None:
+    if not idx_rules:
+        return None
+    avoid_tokens = {"3部", "SID_冥界兵", "AID_方尖塔", "Spine", "ダンジョン", "デモ", "!デフォルト衣装"}
+
+    def _score(idx_row: tuple[int, _RowT]) -> tuple[int, int, int, int, int, int, int, int]:
+        idx, r = idx_row
+        conds = r.values.get("条件") or []
+        matching_clauses = [cl for cl in conds if any(tok in tokens for tok in cl)]
+        exact_base = any(cl and all(tok in tokens for tok in cl) for cl in matching_clauses)
+        exclusive = bool(conds) and len(matching_clauses) == len(conds)
+        own_pid_all_pen = 0 if (pid and conds and all(pid in cl for cl in conds)) else 1
+        direct_pen = 0 if (direct_tokens is None or any(any(tok in direct_tokens for tok in cl) for cl in matching_clauses)) else 1
+        has_app = bool(r.values.get("容姿"))
+        has_head = bool(r.values.get("頭モデル"))
+        has_hair = bool(r.values.get("髪モデル"))
+        has_body = bool(r.values.get("体モデル"))
+        has_visual = has_app or has_head or has_hair or has_body
+
+        best_clause_pen = 999
+        min_clause_len = 99
+        for cl in matching_clauses:
+            pen = 0
+            if any(t.startswith("JID_") for t in cl):
+                pen += 50
+            if any(t in avoid_tokens for t in cl):
+                pen += 20
+            if any(t.startswith("!") for t in cl):
+                pen += 5
+            if pen < best_clause_pen or (pen == best_clause_pen and len(cl) < min_clause_len):
+                best_clause_pen = pen
+                min_clause_len = len(cl)
+
+        if exact_base and has_visual:
+            tier = 0
+        elif has_app and best_clause_pen < 20:
+            tier = 1
+        elif has_head and best_clause_pen < 20:
+            tier = 2
+        elif has_app:
+            tier = 3
+        elif has_visual and best_clause_pen < 50:
+            tier = 4
+        elif has_visual:
+            tier = 5
+        else:
+            tier = 6
+        richness = -(int(has_app) * 4 + int(has_head) * 2 + int(has_hair) + int(has_body))
+        shared_pen = 0 if exclusive else 1
+        return (tier, own_pid_all_pen, direct_pen, shared_pen, best_clause_pen, min_clause_len, richness, idx)
+
+    return min(idx_rules, key=_score)[1]
+
+
+def resolve_person_fids(
+    persons: Iterable[_AssetRowLike],
+    rules: Iterable[_AssetRowLike],
+    appearances: Iterable[_AssetRowLike],
+) -> dict[str, str]:
+    """Resolve effective appearance bindings without creating a session."""
+    # 1. Index AssetTable rules by every condition token once: O(R)
+    tok_to_rules: dict[str, list[tuple[int, _AssetRowLike]]] = {}
+    for idx, r in enumerate(rules):
+        seen_toks: set[str] = set()
+        for cl in (r.values.get("条件") or []):
+            for tok in cl:
+                if tok and tok not in seen_toks:
+                    seen_toks.add(tok)
+                    tok_to_rules.setdefault(tok, []).append((idx, r))
+
+    # 2. Index appearance table keys once: O(A)
+    app_keys: dict[str, str] = {}
+    for ar in appearances:
+        if ar.key:
+            app_keys[ar.key] = ar.key
+            if ar.key.startswith("FID_"):
+                app_keys[ar.key.removeprefix("FID_")] = ar.key
+
+    # 3. Pre-index Person.bin rows by PID for O(1) アセット流用 traversal
+    person_by_pid = {r.key: r for r in persons if r.key}
+
+    fid_map: dict[str, str] = {}
+    eff_tok_fid_cache: dict[tuple[frozenset[str], frozenset[str], str], str] = {}
+    for pid in person_by_pid:
+        prow0 = person_by_pid[pid]
+        direct_tokens: set[str] = {pid}
+        raw_flags0 = str(prow0.values.get("アセットフラグ", ""))
+        if raw_flags0:
+            for part in raw_flags0.split(","):
+                p = part.strip()
+                if p:
+                    direct_tokens.add(p)
+
+        tokens: set[str] = set(direct_tokens)
+        seen_p: set[str] = {pid}
+        cur = str(prow0.values.get("アセット流用", ""))
+        while cur and cur not in seen_p:
+            seen_p.add(cur)
+            tokens.add(cur)
+            prow = person_by_pid.get(cur)
+            if prow is None:
+                break
+            raw_flags = str(prow.values.get("アセットフラグ", ""))
+            if raw_flags:
+                for part in raw_flags.split(","):
+                    p = part.strip()
+                    if p:
+                        tokens.add(p)
+            cur = str(prow.values.get("アセット流用", ""))
+
+        eff_all = frozenset(t for t in tokens if t in tok_to_rules)
+        if not eff_all:
+            continue
+        eff_direct = frozenset(t for t in direct_tokens if t in tok_to_rules)
+        eff_pid = pid if pid in tok_to_rules else ""
+        ck = (eff_all, eff_direct, eff_pid)
+        cached_fid = eff_tok_fid_cache.get(ck)
+        if cached_fid is None:
+            cand_by_idx: dict[int, _AssetRowLike] = {}
+            for tok in eff_all:
+                for idx, r in tok_to_rules[tok]:
+                    cand_by_idx[idx] = r
+            rule = pick_primary_asset_rule(
+                set(eff_all),
+                sorted(cand_by_idx.items()),
+                direct_tokens=set(eff_direct),
+                pid=eff_pid,
+            )
+            app_ref = str(rule.values.get("容姿", "")).strip() if rule is not None else ""
+            cached_fid = (
+                app_keys.get(app_ref) or (app_ref if app_ref.startswith("FID_") else f"FID_{app_ref}")
+                if app_ref
+                else ""
+            )
+            eff_tok_fid_cache[ck] = cached_fid
+        if cached_fid:
+            fid_map[pid] = cached_fid
+
+    return fid_map

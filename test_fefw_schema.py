@@ -97,8 +97,16 @@ class TestFefwSchemaAstAndPurity(unittest.TestCase):
                 if node.module.split(".")[0] == "mod_ref_guard":
                     guard_lines.append(node.lineno)
         self.assertEqual(guard_lines, [], f"mod_ref_index still imports mod_ref_guard at lines {guard_lines}")
-        # Preserve the deferred PersonConfigSession import required by Phase 2 scope.
-        self.assertIn("from person_config import PersonConfigSession", src)
+        person_lines: list[int] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "person_config":
+                        person_lines.append(node.lineno)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] == "person_config":
+                    person_lines.append(node.lineno)
+        self.assertEqual(person_lines, [], f"mod_ref_index still imports person_config at lines {person_lines}")
 
     def test_immutability(self) -> None:
         spec = schema.MERGE_CONFIRMED_REF_SPECS[0]

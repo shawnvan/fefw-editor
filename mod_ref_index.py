@@ -30,6 +30,7 @@ import fefw_core as core
 import fefw_schema as schema
 import gamedata_bin as gb
 import mod_project as mp
+import mod_session_base as msb
 import msbt
 
 HERE = Path(__file__).resolve().parent
@@ -608,7 +609,6 @@ def _template_fields(file, table, values):
 
 
 def _aggregate_templates(fragments, *, appearance_cache=None):
-    from person_config import PersonConfigSession
     uses = defaultdict(list)
     app_sig = tuple((rel, frag.sig, len(frag.appearance_rows))
                     for rel, frag in sorted(fragments.items()) if frag.appearance_rows)
@@ -630,7 +630,7 @@ def _aggregate_templates(fragments, *, appearance_cache=None):
         apps = rows["容姿情報"]
         faces = {r.key: str(r.values.get("フェイス") or "").partition("_")[0] for r in apps}
         owners = {r.key: r for r in rows["個人"]}
-        for pid, fid in PersonConfigSession.resolve_fids(owners.values(), rows["アセットテーブル"], apps).items():
+        for pid, fid in msb.resolve_person_fids(owners.values(), rows["アセットテーブル"], apps).items():
             for kind, field, tok in (("appearance_fid", "容姿", fid), ("spine_prefix", "フェイス", faces.get(fid))):
                 if tok:
                     key = TemplateKey(kind, "AssetTable.bin", "容姿情報", tok)

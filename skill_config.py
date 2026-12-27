@@ -7,15 +7,12 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 import fefw_core as core
 import fefw_schema as schema
 import gamedata_bin as gb
 import msbt
-
-if TYPE_CHECKING:
-    from item_config import ItemConfigSession
 
 _ARG_TAG_RE = re.compile(r"\{(\d+)\}")
 
@@ -881,8 +878,30 @@ def extract_bin_skill_refs(bf: gb.BinFile | None, fname: str) -> set[str]:
     return refs
 
 
+class _SkillRefSessionLike(Protocol):
+    """Structural session contract required by `_build_skill_ref_index` and `find_skill_references`."""
+
+    mod_gd: Path | None
+    cur_bf: gb.BinFile | None
+    cur_legion_bf: gb.BinFile | None
+    cur_skill_bf: gb.BinFile | None
+    _person_rows: dict[str, Any]
+    _person_msgs: dict[str, str]
+    _skill_ref_cache: dict[str, dict[str, list[tuple[str, str]]]]
+    _skill_ref_cache_rev: Any
+
+    def items_table(self) -> gb.Table | None: ...
+    def legion_table(self) -> gb.Table | None: ...
+    def skill_table(self) -> gb.Table | None: ...
+    def skill_blessing_table(self) -> gb.Table | None: ...
+    def item_name(self, iid: str) -> str: ...
+    def legion_name(self, lid: str) -> str: ...
+    def skill_name(self, sid: str) -> str: ...
+    def skill_msg_text(self, label: str) -> str: ...
+
+
 def _build_skill_ref_index(
-    session: "ItemConfigSession",
+    session: _SkillRefSessionLike,
     *,
     extra_gd_dir: Path | None = None,
     candidate_bins: dict[str, gb.BinFile] | None = None,
@@ -1106,7 +1125,7 @@ def _build_skill_ref_index(
 
 
 def find_skill_references(
-    session: "ItemConfigSession",
+    session: _SkillRefSessionLike,
     sid: str,
     *,
     extra_gd_dir: Path | None = None,

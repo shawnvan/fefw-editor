@@ -45,3 +45,5 @@ jobs:
                        'skill_config_ui', 'person_config', 'person_config_ui', 'map_config',
                        'map_config_ui', 'map_canvas', 'mod_ui_theme', 'mod_ui_widgets'):
               importlib.import_module(name)
+      - name: Run zero-game-data schema and architecture tests
+        run: python -m unittest test_fefw_schema test_mod_merge_architecture test_repo_architecture -v
