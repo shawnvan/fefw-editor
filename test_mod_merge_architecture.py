@@ -5,10 +5,12 @@ Contains zero real game data and performs zero writes inside the repository.
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
 import re
 import subprocess
 import sys
+from tkinter import ttk
 import typing
 import unittest
 
@@ -23,6 +25,10 @@ import mod_merge_models as mm_models
 import mod_merge_plan as mm_plan
 import mod_merge_preflight as mm_preflight
 import mod_merge_preview as mm_preview
+import mod_merge_ui as mm_ui
+import mod_merge_ui_plan as mm_ui_plan
+import mod_merge_ui_preflight as mm_ui_preflight
+import mod_merge_ui_preview_panel as mm_ui_preview_panel
 import mod_merge_validate as mm_validate
 
 ROOT = Path(__file__).resolve().parent
@@ -75,6 +81,49 @@ MERGE_LAYER_RANK: dict[str, int] = {
 }
 
 ALL_NON_UI_MERGE_MODULES = tuple(sorted(MERGE_LAYER_RANK))
+
+MERGE_UI_MIXIN_MODULES = (
+    "mod_merge_ui_preview_panel",
+    "mod_merge_ui_plan",
+    "mod_merge_ui_preflight",
+)
+
+MERGE_UI_MODULES = (
+    *MERGE_UI_MIXIN_MODULES,
+    "mod_merge_ui",
+)
+
+# Exact 112 method names on ModMergeFrame frozen from baseline commit 900e550 (no runtime Git dependency).
+EXPECTED_MOD_MERGE_FRAME_METHODS: frozenset[str] = frozenset({
+    "__init__", "_apply_pending_romfs_dir_if_any", "_apply_preflight_report", "_build_ui",
+    "_cancel_export_poll", "_cancel_face_preview_poll", "_cancel_load_poll", "_cancel_poll",
+    "_cancel_preflight_poll", "_check_fresh_preview", "_clear_face_preview_state", "_clear_preflight_state",
+    "_close_active_load_dialog", "_close_preflight_candidate_win", "_close_preflight_report_win", "_close_reuse_report_win",
+    "_copy_text_to_clipboard", "_effective_item_result_and_status", "_ensure_face_preview_worker", "_face_preview_worker_loop",
+    "_fill_a_with_active_mod", "_finish_plan_load_on_main", "_format_item_detail", "_format_item_reuse_lines",
+    "_get_filtered_preflight_issues", "_get_filtered_preview_files", "_handle_export_success", "_hide_face_preview_panel",
+    "_hide_job_composite_strip", "_invalidate_in_flight", "_is_busy", "_is_preflight_report_fresh",
+    "_jump_to_item_iid", "_mark_preflight_stale", "_on_file_select", "_on_item_select",
+    "_on_preflight_button_click", "_on_toggle_preview_checker", "_open_full_value_dialog", "_open_warnings_dialog",
+    "_pick_mod_a", "_pick_mod_b", "_pil_to_tk_photo_main", "_poll_analysis_worker",
+    "_poll_export_worker", "_poll_face_preview_worker", "_poll_plan_load_worker", "_poll_preflight_worker",
+    "_preview_meta_for_item", "_prompt_plan_load_confirmation", "_prompt_preflight_candidate_picker", "_prompt_preview_conflict_picker",
+    "_put_face_cache", "_record_export_target_dirs", "_record_exported_target_dir", "_refresh_file_tree",
+    "_refresh_item_tree", "_refresh_notice_bar", "_refresh_preflight_banner", "_refresh_preflight_issue_list",
+    "_refresh_preflight_report_dialog", "_refresh_preview_file_list", "_refresh_preview_tab", "_refresh_reuse_banner_and_dialog",
+    "_refresh_reuse_report_dialog", "_refresh_source_labels", "_refresh_summary_and_views", "_relax_filters_for_target",
+    "_render_face_slot", "_resolve_face_side_spec", "_resolve_job_layer_disk_source", "_reuse_filter_mode",
+    "_save_filter_state_once", "_selected_conflict_ids", "_set_detail_text", "_show_face_preview_panel",
+    "_sync_busy_controls", "_update_face_preview_for_item", "_update_face_result_banner", "_update_job_composite_strip",
+    "apply_choice_to_selection", "apply_theme", "cancel_plan_load", "cancel_preflight",
+    "clear_choice_on_selection", "clear_plan", "destroy", "export_merged_romfs",
+    "is_exporting", "is_face_preview_loading", "is_loading_plan", "is_preflighting",
+    "load_merge_plan", "locate_preflight_issue", "locate_preview_conflict", "locate_preview_file",
+    "on_hidden", "on_shown", "open_face_zoom_dialog", "open_preflight_report_dialog",
+    "open_reuse_report_dialog", "refresh_unsaved_notice", "restore_saved_filters", "save_merge_plan",
+    "set_active_mod_dir", "set_mod_a", "set_mod_b", "set_romfs_dir",
+    "set_vanilla_dir", "start_analysis", "start_preflight", "undo_last_choice",
+})
 
 
 def _is_type_checking_if(node: ast.If) -> bool:
@@ -392,6 +441,101 @@ class TestMergeFacadeAndReexports(unittest.TestCase):
         self.assertEqual(entry_hints["decisions"], tuple[mm_preview.PreviewDecisionEntry, ...])
 
 
+class TestMergeUiModularArchitecture(unittest.TestCase):
+    def test_ui_mixin_and_headless_dependency_matrix(self) -> None:
+        # Mixins may depend on headless merge modules, but never on mod_merge_ui, mod_viewer, or sibling mixins.
+        for mod in MERGE_UI_MIXIN_MODULES:
+            imps = _collect_imports(ROOT / f"{mod}.py", include_type_checking=True)
+            self.assertNotIn("mod_merge_ui", imps, f"{mod} must not import mod_merge_ui")
+            self.assertNotIn("mod_viewer", imps, f"{mod} must not import mod_viewer")
+            siblings = set(MERGE_UI_MIXIN_MODULES) - {mod}
+            bad_siblings = sorted(imps & siblings)
+            self.assertEqual(bad_siblings, [], f"{mod} must not import sibling mixins: {bad_siblings}")
+
+        # Headless merge modules must never import any merge UI module.
+        ui_set = set(MERGE_UI_MODULES)
+        for mod in ALL_NON_UI_MERGE_MODULES:
+            imps = _collect_imports(ROOT / f"{mod}.py", include_type_checking=True)
+            bad_ui = sorted(imps & ui_set)
+            self.assertEqual(bad_ui, [], f"Headless module {mod} must not import merge UI modules: {bad_ui}")
+
+        # Host frame module composes all three mixins.
+        host_imps = _collect_imports(ROOT / "mod_merge_ui.py", include_type_checking=False)
+        for mixin_mod in MERGE_UI_MIXIN_MODULES:
+            self.assertIn(mixin_mod, host_imps, f"mod_merge_ui must import {mixin_mod}")
+
+    def test_method_partition_disjointness_descriptors_and_lifecycle(self) -> None:
+        self.assertTrue(issubclass(mm_ui.ModMergeFrame, mm_ui_preview_panel.ModMergePreviewPanelMixin))
+        self.assertTrue(issubclass(mm_ui.ModMergeFrame, mm_ui_plan.ModMergePlanMixin))
+        self.assertTrue(issubclass(mm_ui.ModMergeFrame, mm_ui_preflight.ModMergePreflightMixin))
+        self.assertTrue(issubclass(mm_ui.ModMergeFrame, ttk.Frame))
+
+        def _direct_methods(cls: type) -> dict[str, object]:
+            return {
+                name: obj
+                for name, obj in cls.__dict__.items()
+                if isinstance(obj, (staticmethod, classmethod)) or callable(obj)
+            }
+
+        specs = (
+            (mm_ui_preview_panel.ModMergePreviewPanelMixin, 23),
+            (mm_ui_plan.ModMergePlanMixin, 15),
+            (mm_ui_preflight.ModMergePreflightMixin, 31),
+            (mm_ui.ModMergeFrame, 43),
+        )
+        seen: dict[str, str] = {}
+        total = 0
+        for cls, expected_cnt in specs:
+            dmethods = _direct_methods(cls)
+            self.assertEqual(len(dmethods), expected_cnt, f"{cls.__name__}: {sorted(dmethods)}")
+            total += len(dmethods)
+            for name, raw_obj in dmethods.items():
+                self.assertNotIn(name, seen, f"Duplicate method {name} in {cls.__name__} and {seen.get(name)}")
+                seen[name] = cls.__name__
+                if cls is not mm_ui.ModMergeFrame:
+                    self.assertNotIn(name, ("__init__", "destroy"), f"{cls.__name__} must not define {name}")
+                fn_obj = raw_obj.__func__ if isinstance(raw_obj, (staticmethod, classmethod)) else raw_obj
+                typing.get_type_hints(fn_obj)
+        self.assertEqual(total, 112)
+        self.assertEqual(len(seen), 112)
+        self.assertSetEqual(set(seen), set(EXPECTED_MOD_MERGE_FRAME_METHODS))
+
+        # Preserve @staticmethod descriptor on _preview_meta_for_item.
+        self.assertIsInstance(
+            inspect.getattr_static(mm_ui_preview_panel.ModMergePreviewPanelMixin, "_preview_meta_for_item"),
+            staticmethod,
+        )
+        self.assertIsInstance(
+            inspect.getattr_static(mm_ui.ModMergeFrame, "_preview_meta_for_item"),
+            staticmethod,
+        )
+
+        # Preserve all 5 class-level constants on ModMergeFrame via their owning classes.
+        for owner, const_name in (
+            (mm_ui.ModMergeFrame, "ALL_FILES_IID"),
+            (mm_ui_plan.ModMergePlanMixin, "_REUSE_FILTER_MAP"),
+            (mm_ui_plan.ModMergePlanMixin, "_REUSE_STATUS_LABELS"),
+            (mm_ui_preflight.ModMergePreflightMixin, "_PREFLIGHT_SEV_FILTER_MAP"),
+            (mm_ui_preflight.ModMergePreflightMixin, "_PREVIEW_ACTION_FILTER_MAP"),
+        ):
+            self.assertIn(const_name, owner.__dict__, f"{owner.__name__} missing {const_name}")
+            self.assertIs(getattr(mm_ui.ModMergeFrame, const_name), owner.__dict__[const_name])
+
+    def test_dialog_module_object_identity_and_no_direct_from_imports(self) -> None:
+        self.assertIs(mm_ui.messagebox, mm_ui_plan.messagebox)
+        self.assertIs(mm_ui.filedialog, mm_ui_plan.filedialog)
+        self.assertIs(mm_ui.messagebox, mm_ui_preflight.messagebox)
+
+        forbidden_from = {"tkinter.messagebox", "tkinter.filedialog"}
+        bad: list[tuple[str, int, str]] = []
+        for mod in MERGE_UI_MODULES:
+            tree = ast.parse((ROOT / f"{mod}.py").read_text(encoding="utf-8"), filename=f"{mod}.py")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module in forbidden_from:
+                    bad.append((mod, node.lineno, node.module))
+        self.assertEqual(bad, [], f"Direct dialog from-imports break existing monkeypatches: {bad}")
+
+
 class TestMergeCiWorkflowLists(unittest.TestCase):
     def test_checks_and_release_workflows_include_all_new_modules(self) -> None:
         prod_modules = {
@@ -402,17 +546,18 @@ class TestMergeCiWorkflowLists(unittest.TestCase):
             "tkinter", "tkinter.ttk", "PIL.Image", "PIL.PngImagePlugin", "texture2ddecoder", "zstandard",
         }
         expected_release_set = (prod_modules - {"mod_tool", "mod_viewer"}) | expected_release_extras
+        expected_added = (*NEW_MERGE_MODULES, *MERGE_UI_MIXIN_MODULES)
 
         checks_text = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
         m = re.search(r"for name in \((.*?)\):", checks_text, re.S)
         self.assertIsNotNone(m)
         checks_mods = re.findall(r"'([^']+)'", m.group(1))
-        self.assertEqual(len(checks_mods), 49)
+        self.assertEqual(len(checks_mods), 52)
         self.assertEqual(len(checks_mods), len(set(checks_mods)), "Duplicate modules in checks.yml")
         self.assertEqual(set(checks_mods), prod_modules, "checks.yml module set mismatch with repo production modules")
         self.assertIn("mod_tool", checks_mods)
         self.assertIn("fefw_schema", checks_mods)
-        for mod in NEW_MERGE_MODULES:
+        for mod in expected_added:
             self.assertIn(mod, checks_mods)
 
         rel_text = (ROOT / ".github/workflows/release-mod.yml").read_text(encoding="utf-8")
@@ -421,12 +566,12 @@ class TestMergeCiWorkflowLists(unittest.TestCase):
         parsed: dict[str, list[str]] = {}
         for label, block in (("windows", matches[0]), ("linux", matches[1])):
             mods = re.findall(r'"([^"]+)"', block)
-            self.assertEqual(len(mods), 53, label)
+            self.assertEqual(len(mods), 56, label)
             self.assertEqual(len(mods), len(set(mods)), f"Duplicate modules in release-mod.yml ({label})")
             self.assertEqual(set(mods), expected_release_set, f"release-mod.yml ({label}) module set mismatch")
             self.assertNotIn("mod_tool", mods, label)
             self.assertIn("fefw_schema", mods, label)
-            for mod in NEW_MERGE_MODULES:
+            for mod in expected_added:
                 self.assertIn(mod, mods, f"{label}: missing {mod}")
             parsed[label] = mods
         self.assertEqual(set(parsed["windows"]), set(parsed["linux"]), "Windows and Linux release sets differ")

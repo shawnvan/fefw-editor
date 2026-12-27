@@ -40,7 +40,8 @@ jobs:
                        'mod_merge_fingerprint', 'mod_merge_icon', 'mod_merge_inputs',
                        'mod_merge_models', 'mod_merge_msbt', 'mod_merge_plan',
                        'mod_merge_preflight', 'mod_merge_preview', 'mod_merge_terrain',
-                       'mod_merge_ui', 'mod_merge_validate', 'g0_plan', 'game_assets', 'person_assets',
+                       'mod_merge_ui', 'mod_merge_ui_plan', 'mod_merge_ui_preflight',
+                       'mod_merge_ui_preview_panel', 'mod_merge_validate', 'g0_plan', 'game_assets', 'person_assets',
                        'item_config', 'item_config_ui', 'job_config', 'job_config_ui', 'skill_config',
                        'skill_config_ui', 'person_config', 'person_config_ui', 'map_config',
                        'map_config_ui', 'map_canvas', 'mod_ui_theme', 'mod_ui_widgets'):
