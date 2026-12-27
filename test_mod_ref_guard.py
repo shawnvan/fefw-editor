@@ -509,8 +509,12 @@ class GuardTests(unittest.TestCase):
             "job": "apply_current_form apply_job_support_binding apply_support_group_edits quick_support_delta copy_support_from_other undo_current_support_group restore_current_support_group_vanilla delete_current_support_group apply_ride_edits quick_ride_all_tiers_delta add_ride_skill remove_ride_skill undo_current_ride restore_current_ride_vanilla",
             "map":"apply_person_edit run_batch",
         }.items():
-            module = ast.parse((ROOT/f"{editor}_config_ui.py").read_text())
-            funcs = {n.name:n for n in ast.walk(module) if isinstance(n,ast.FunctionDef)}
+            funcs: dict[str, ast.FunctionDef] = {}
+            for ui_path in [ROOT / f"{editor}_config_ui.py", *sorted(ROOT.glob(f"{editor}_config_ui_*.py"))]:
+                module = ast.parse(ui_path.read_text(encoding="utf-8"), filename=ui_path.name)
+                for n in ast.walk(module):
+                    if isinstance(n, ast.FunctionDef):
+                        funcs[n.name] = n
             for name in methods.split():
                 calls = {n.func.attr for n in ast.walk(funcs["_"+name])
                          if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)}

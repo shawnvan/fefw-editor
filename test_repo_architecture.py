@@ -264,7 +264,7 @@ class TestChecksWorkflowTestGate(unittest.TestCase):
     def test_checks_yml_runs_zero_game_data_guard_tests(self) -> None:
         text = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
         self.assertIn("python -m unittest", text)
-        for mod in ("test_fefw_schema", "test_mod_merge_architecture", "test_repo_architecture"):
+        for mod in ("test_fefw_schema", "test_mod_merge_architecture", "test_repo_architecture", "test_job_config_architecture"):
             self.assertIn(mod, text, f"checks.yml missing guard test: {mod}")
 
 
