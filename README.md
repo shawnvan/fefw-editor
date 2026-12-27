@@ -158,14 +158,14 @@ python build_chinese_names.py <RomFS 目录> <简体中文语言文件夹名>
 |---|---|
 | `mod_viewer.py` | 工作台主窗口 |
 | `item_config*.py`、`skill_config*.py`、`job_config*.py`、`person_config*.py`、`map_config*.py`、`map_canvas.py` | 五个编辑器的数据逻辑与界面 |
-| `gamedata_bin.py`、`msbt.py`、`g0_plan.py`、`merge_adapters.py` | `.bin` 与文本文件的解析和回写、G0 计划文件、三路合并 |
+| `gamedata_bin.py`、`gamedata_verify.py`、`msbt.py`、`g0_plan.py`、`merge_adapters.py` | `.bin` 解析/回写与独立校验、文本文件处理、G0 计划文件与三路合并 |
 | `game_assets.py`、`person_assets.py` | 游戏贴图与立绘的解码、预览和打包 |
 | `mod_global_save.py` | 全局保存与统一 RomFS 导出、跨编辑页校验与回滚保护 |
 | `mod_ref_index.py`、`mod_ref_guard.py`、`mod_ref_replace.py`、`mod_ref_ui.py` | 全局反向引用索引、共享模板/文本护栏与删前依赖拦截、受控批量替换/解除引擎及对应界面弹窗 |
-| `mod_merge*.py` | 双 Mod 可视化合并（BIN/结构/Dispos/MSBT/地形/头像/图标/普通资源）、方案复用、导出前预检与最终差分预览 |
+| `mod_merge.py`、`mod_merge_*.py` | 分层双 Mod 合并引擎（模型/诊断/指纹/输入/校验/分析/导出与各格式引擎）、方案复用、导出前预检、最终差分预览与合并界面 |
 | `mod_project.py`、`mod_session_base.py`、`mod_ui_theme.py`、`mod_ui_widgets.py` | 补丁工程、原子写入与备份、通用界面组件 |
 | `mod_tool.py` | 命令行工具 |
-| `fefw_core.py` | ID 哈希 |
+| `fefw_schema.py`、`fefw_core.py` | 跨表引用与托管表静态定义、ID 哈希与基础工具 |
 | `*_ids.json`、`chinese_names.json`、`ride_details.json` | 道具、单位、兵种、特技的 ID 表，中文名称和坐骑详情 |
 | `build_*.py` | 从游戏文本重建名称表 |
 | `icons/` | 自带的角色头像与程序图标，见 [icons/README.md](icons/README.md) |
