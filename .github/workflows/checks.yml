@@ -46,8 +46,11 @@ jobs:
                        'job_config_refs', 'job_config_ride_support', 'job_config_ui',
                        'job_config_ui_combat_cc', 'job_config_ui_dialogs', 'job_config_ui_inspect',
                        'job_config_ui_mount_support', 'skill_config',
-                       'skill_config_ui', 'person_config', 'person_config_ui', 'map_config',
+                       'skill_config_ui', 'person_config', 'person_config_appearance',
+                       'person_config_growth', 'person_config_io', 'person_config_models',
+                       'person_config_ui', 'person_config_ui_details', 'person_config_ui_dialogs',
+                       'person_config_ui_growth', 'person_config_ui_preview', 'map_config',
                        'map_config_ui', 'map_canvas', 'mod_ui_theme', 'mod_ui_widgets'):
               importlib.import_module(name)
       - name: Run zero-game-data schema and architecture tests
-        run: python -m unittest test_fefw_schema test_mod_merge_architecture test_repo_architecture test_job_config_architecture -v
+        run: python -m unittest test_fefw_schema test_mod_merge_architecture test_repo_architecture test_job_config_architecture test_person_config_architecture -v
