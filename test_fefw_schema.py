@@ -136,7 +136,7 @@ class TestFefwSchemaAstAndPurity(unittest.TestCase):
         m = re.search(r"for name in \((.*?)\):", checks_text, re.S)
         self.assertIsNotNone(m)
         checks_mods = re.findall(r"'([^']+)'", m.group(1))
-        self.assertEqual(len(checks_mods), 68)
+        self.assertEqual(len(checks_mods), 75)
         self.assertIn("fefw_schema", checks_mods)
         self.assertIn("mod_tool", checks_mods)
 
@@ -145,7 +145,7 @@ class TestFefwSchemaAstAndPurity(unittest.TestCase):
         self.assertEqual(len(matches), 2)
         for label, block in (("windows", matches[0]), ("linux", matches[1])):
             mods = re.findall(r'"([^"]+)"', block)
-            self.assertEqual(len(mods), 72, f"{label} module list count mismatch")
+            self.assertEqual(len(mods), 79, f"{label} module list count mismatch")
             self.assertIn("fefw_schema", mods, label)
             self.assertNotIn("mod_tool", mods, label)
 

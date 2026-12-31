@@ -495,7 +495,7 @@ class TestJobConfigCiWorkflowLists(unittest.TestCase):
         m = re.search(r"for name in \((.*?)\):", checks_text, re.S)
         self.assertIsNotNone(m)
         checks_mods = re.findall(r"'([^']+)'", m.group(1))
-        self.assertEqual(len(checks_mods), 68)
+        self.assertEqual(len(checks_mods), 75)
         self.assertEqual(len(checks_mods), len(set(checks_mods)), "Duplicate modules in checks.yml")
         self.assertEqual(set(checks_mods), prod_modules, "checks.yml module set mismatch")
         for mod in NEW_JOB_CONFIG_MODULES:
@@ -508,7 +508,7 @@ class TestJobConfigCiWorkflowLists(unittest.TestCase):
         parsed: dict[str, list[str]] = {}
         for label, block in (("windows", matches[0]), ("linux", matches[1])):
             mods = re.findall(r'"([^"]+)"', block)
-            self.assertEqual(len(mods), 72, label)
+            self.assertEqual(len(mods), 79, label)
             self.assertEqual(len(mods), len(set(mods)), f"Duplicate modules in release-mod.yml ({label})")
             self.assertEqual(set(mods), expected_release_set, f"release-mod.yml ({label}) mismatch")
             for mod in NEW_JOB_CONFIG_MODULES:
