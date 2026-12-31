@@ -32,7 +32,8 @@ jobs:
               py_compile.compile(str(path), doraise=True)
           for path in Path('.').glob('*.json'):
               json.loads(path.read_text(encoding='utf-8'))
-          for name in ('mod_viewer', 'mod_tool', 'fefw_schema', 'gamedata_bin', 'gamedata_verify', 'msbt', 'fefw_core', 'mod_project',
+          for name in ('mod_viewer', 'mod_viewer_browser', 'mod_viewer_models', 'mod_viewer_refs',
+                       'mod_viewer_sessions', 'mod_tool', 'fefw_schema', 'gamedata_bin', 'gamedata_verify', 'msbt', 'fefw_core', 'mod_project',
                        'mod_session_base', 'merge_adapters', 'mod_global_save', 'mod_ref_index',
                        'mod_ref_guard', 'mod_ref_replace', 'mod_ref_ui', 'mod_merge',
                        'mod_merge_analyze', 'mod_merge_bin_structure', 'mod_merge_diagnostics',
@@ -58,4 +59,4 @@ jobs:
                        'map_config_ui', 'map_canvas', 'mod_ui_theme', 'mod_ui_widgets'):
               importlib.import_module(name)
       - name: Run zero-game-data schema and architecture tests
-        run: python -m unittest test_fefw_schema test_mod_merge_architecture test_repo_architecture test_job_config_architecture test_person_config_architecture test_item_config_architecture test_skill_config_architecture -v
+        run: python -m unittest test_fefw_schema test_mod_merge_architecture test_repo_architecture test_job_config_architecture test_person_config_architecture test_item_config_architecture test_skill_config_architecture test_mod_viewer_architecture -v

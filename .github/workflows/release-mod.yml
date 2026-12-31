@@ -122,7 +122,8 @@ jobs:
                          "person_config_ui_growth", "person_config_ui_preview", "map_config", "map_config_ui", "skill_config",
                          "skill_config_models", "skill_config_refs", "skill_config_ui",
                          "skill_config_ui_blessings", "skill_config_ui_ranges", "skill_config_ui_skills",
-                         "mod_ui_theme", "mod_ui_widgets", "fefw_core", "tkinter",
+                         "mod_ui_theme", "mod_ui_widgets", "mod_viewer_browser", "mod_viewer_models",
+                         "mod_viewer_refs", "mod_viewer_sessions", "fefw_core", "tkinter",
                          "tkinter.ttk", "PIL.Image", "PIL.PngImagePlugin", "texture2ddecoder",
                          "zstandard"):
               assert module in modules, f"module not bundled: {module}"
@@ -238,7 +239,8 @@ jobs:
                          "person_config_ui_growth", "person_config_ui_preview", "map_config", "map_config_ui", "skill_config",
                          "skill_config_models", "skill_config_refs", "skill_config_ui",
                          "skill_config_ui_blessings", "skill_config_ui_ranges", "skill_config_ui_skills",
-                         "mod_ui_theme", "mod_ui_widgets", "fefw_core", "tkinter",
+                         "mod_ui_theme", "mod_ui_widgets", "mod_viewer_browser", "mod_viewer_models",
+                         "mod_viewer_refs", "mod_viewer_sessions", "fefw_core", "tkinter",
                          "tkinter.ttk", "PIL.Image", "PIL.PngImagePlugin", "texture2ddecoder",
                          "zstandard"):
               assert module in modules, f"module not bundled: {module}"
