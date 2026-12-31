@@ -1,0 +1,1179 @@
+"""skill_config_ui_skills.py - Main Skill.bin browser, property tabs, raw fields, and CRUD UI mixin."""
+from __future__ import annotations
+
+import re
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
+from typing import Any
+
+import game_assets as ga
+import gamedata_bin as gb
+import mod_ref_ui as guard_ui
+from mod_ref_ui import build_ref_tree_and_raw_tab
+from mod_ui_theme import (
+    ModernTabs,
+    ScrollablePanel,
+    ScrolledTreeview,
+    SectionCard,
+    build_fonts,
+    style_text_widget,
+)
+from mod_ui_widgets import (
+    ItemPickerDialog,
+    SkillPickerDialog,
+    build_entry_grid,
+    filter_raw_fields_tree,
+    format_code_combo as _format_code_combo,
+    parse_code_combo as _parse_code_combo,
+    render_icon_preview,
+)
+import skill_config as skc
+
+_INTERNAL_SKILL_RE = re.compile(r"(^SID_\[e\]|^SID_>|^SID_SC\d+|_SC\d+|^SID_テスト)")
+
+
+class SkillMainTabUiMixin:
+    """Main Skill.bin browser, property tabs, icon previews, raw fields, and CRUD UI actions."""
+
+    def select_skill_by_id(self, sid: str) -> bool:
+        if not self.session or not sid:
+            return False
+        tbl = self.session.skill_table()
+        if tbl is None:
+            return False
+        idx = next((i for i, r in enumerate(tbl.rows) if r.key == sid), None)
+        if idx is None:
+            return False
+        if self._cur_skill_idx == idx:
+            self._subview.set("skills")
+            self._on_subview_change()
+            iid = f"S:{idx}"
+            if not self.skill_tree.exists(iid):
+                self._suppress_search_trace = True
+                try:
+                    self._skill_cat.set("全部")
+                    self._hide_internal.set(False)
+                    self._skill_q.set("")
+                finally:
+                    self._suppress_search_trace = False
+                self._refresh_skill_list(keep_iid=iid)
+            if self.skill_tree.exists(iid):
+                self._suppress_select_guard = True
+                try:
+                    self.skill_tree.selection_set(iid)
+                    self.skill_tree.see(iid)
+                finally:
+                    self._suppress_select_guard = False
+                return True
+            return False
+        if not self._guard_skill_switch_draft(f"切换至特技 {sid}"):
+            return False
+        self._subview.set("skills")
+        self._on_subview_change()
+        iid = f"S:{idx}"
+        if not self.skill_tree.exists(iid):
+            self._suppress_search_trace = True
+            try:
+                self._skill_cat.set("全部")
+                self._hide_internal.set(False)
+                self._skill_q.set("")
+            finally:
+                self._suppress_search_trace = False
+            self._refresh_skill_list(keep_iid=iid)
+        if self.skill_tree.exists(iid):
+            self._cur_skill_idx = idx
+            self._suppress_select_guard = True
+            try:
+                self.skill_tree.selection_set(iid)
+                self.skill_tree.see(iid)
+            finally:
+                self._suppress_select_guard = False
+            self._populate_skill_form(idx)
+            return True
+        return False
+
+    def _build_skills_pane(self) -> None:
+        left = ttk.Frame(self._skills_pane, style="Section.TFrame", padding=10)
+        self._skills_pane.add(left, weight=3)
+
+        f1 = ttk.Frame(left, style="Card.TFrame")
+        f1.pack(fill="x")
+        ttk.Label(f1, text="搜索:", style="Muted.TLabel").pack(side="left")
+        self._skill_q = tk.StringVar()
+        self._skill_q.trace_add("write", lambda *_a: self._schedule_skill_refresh())
+        ttk.Entry(f1, textvariable=self._skill_q).pack(side="left", fill="x", expand=True, padx=(6, 8))
+
+        self._skill_cat = tk.StringVar(value="全部")
+        cb = ttk.Combobox(
+            f1, textvariable=self._skill_cat, state="readonly", width=16,
+            values=skc.SKILL_FILTER_CATEGORIES,
+        )
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_skill_list())
+
+        f2 = ttk.Frame(left, style="Card.TFrame")
+        f2.pack(fill="x", pady=(6, 8))
+        self._hide_internal = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            f2, text="隐藏内部演出([e])/占位/关卡专用", variable=self._hide_internal,
+            command=self._refresh_skill_list,
+        ).pack(side="left")
+        self._skill_count_lbl = ttk.Label(f2, text="", style="Muted.TLabel")
+        self._skill_count_lbl.pack(side="right")
+
+        twrap = ScrolledTreeview(
+            left, columns=("kind", "stats", "status", "sid"), show="tree headings", selectmode="browse"
+        )
+        twrap.pack(fill="both", expand=True)
+        self.skill_tree = twrap.tree
+        self.skill_tree.heading("#0", text="特技名称", anchor="w")
+        self.skill_tree.heading("kind", text="分类", anchor="w")
+        self.skill_tree.heading("stats", text="攻/耗/射程", anchor="w")
+        self.skill_tree.heading("status", text="来源", anchor="w")
+        self.skill_tree.heading("sid", text="内部编号", anchor="w")
+        self.skill_tree.column("#0", width=135, minwidth=95)
+        self.skill_tree.column("kind", width=86, minwidth=65, stretch=False)
+        self.skill_tree.column("stats", width=92, minwidth=75, stretch=False)
+        self.skill_tree.column("status", width=58, minwidth=50, stretch=False)
+        self.skill_tree.column("sid", width=135, minwidth=95)
+        self.skill_tree.tag_configure("mod_added", foreground=self.p["added"])
+        self.skill_tree.tag_configure("mod_modified", foreground=self.p["modified"])
+        self.skill_tree.tag_configure("edited", foreground=self.p.get("edited", "#68b5ff"))
+        self.skill_tree.bind("<<TreeviewSelect>>", self._on_skill_select)
+
+        right = ttk.Frame(self._skills_pane, style="Section.TFrame", padding=10)
+        self._skills_pane.add(right, weight=5)
+        self._skills_sash_set = False
+        self._skills_pane.bind("<Configure>", self._init_skills_sash, add="+")
+
+        hdr = ttk.Frame(right, style="Card.TFrame")
+        hdr.pack(fill="x", pady=(0, 6))
+        self._skill_icon_canvas = tk.Canvas(
+            hdr,
+            width=48,
+            height=48,
+            bg=self.p.get("canvas_bg", self.p["card"]),
+            highlightthickness=1,
+            highlightbackground=self.p["border"],
+            bd=0,
+        )
+        self._skill_icon_canvas.pack(side="left", padx=(0, 10))
+        title_box = ttk.Frame(hdr, style="Card.TFrame")
+        title_box.pack(side="left", fill="x", expand=True)
+        self.s_title = ttk.Label(title_box, text="请在左侧选择一条特技记录", style="Title.TLabel")
+        self.s_title.pack(anchor="w")
+        self._skill_icon_meta_lbl = ttk.Label(title_box, text="游戏内图标: 未选择特技", style="Muted.TLabel")
+        self._skill_icon_meta_lbl.pack(anchor="w")
+        ttk.Button(hdr, text="指定 RomFS…", style="Small.TButton", command=self._pick_romfs_dir).pack(
+            side="right", padx=(8, 0)
+        )
+
+        act = ttk.Frame(right, style="Card.TFrame")
+        act.pack(fill="x", pady=(0, 8))
+        ttk.Button(act, text="应用修改", style="Accent.TButton", command=self._apply_skill_edit).pack(side="left")
+        ttk.Button(act, text="复制新增…", style="Small.TButton", command=self._clone_skill).pack(side="left", padx=(6, 0))
+        ttk.Button(act, text="撤销修改", style="Small.TButton", command=lambda: self._revert_skill(False)).pack(side="left", padx=(6, 0))
+        ttk.Button(act, text="恢复原版", style="Small.TButton", command=lambda: self._revert_skill(True)).pack(side="left", padx=(6, 0))
+        ttk.Button(act, text="删除新增", style="Small.TButton", command=self._delete_skill).pack(side="right")
+
+        self.s_nb = ModernTabs(right)
+        self.s_nb.pack(fill="both", expand=True)
+        self.s_nb.bind("<<NotebookTabChanged>>", self._on_skill_tab_changed)
+
+        self.s_vars: dict[str, tk.StringVar] = {}
+        self.s_disp_vars: dict[int, tk.BooleanVar] = {}
+        self._build_skill_core_tab()
+        self._build_skill_links_assets_tab()
+        self._build_skill_raw_tab()
+
+    def _init_skills_sash(self, event: tk.Event) -> None:
+        if not self._skills_sash_set and event.width > 600:
+            self._skills_sash_set = True
+            try:
+                self._skills_pane.sashpos(0, max(360, int(event.width * 0.36)))
+            except tk.TclError:
+                pass
+
+    def _build_skill_core_tab(self) -> None:
+        tab = ttk.Frame(self.s_nb, style="TFrame")
+        self.s_nb.add(tab, text="核心属性与数值")
+
+        jump_bar = ttk.Frame(tab, style="Card.TFrame", padding=(8, 6))
+        jump_bar.pack(fill="x")
+        ttk.Label(jump_bar, text="快速定位:", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+
+        scroll = ScrollablePanel(tab, style="TFrame", padding=8, palette=self.p)
+        scroll.pack(fill="both", expand=True)
+        body = scroll.body
+
+        # Card 1: 基础与文本
+        c_basic = SectionCard(body, "基础文本与分类", subtitle="名称 / 说明文本 / 选择方式与优先级")
+        c_basic.pack(fill="x", pady=(0, 10))
+        b_in = c_basic.content
+
+        txt_box = ttk.Frame(b_in, style="Card.TFrame")
+        txt_box.pack(fill="x", pady=(0, 6))
+        ttk.Label(txt_box, text="名称键:", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(txt_box, textvariable=self._svar("名前"), width=15).grid(row=0, column=1, sticky="we", padx=(4, 10), pady=4)
+        ttk.Label(txt_box, text="中文名称:", style="Muted.TLabel").grid(row=0, column=2, sticky="w", pady=4)
+        self._s_name_zh_var = tk.StringVar()
+        ttk.Entry(txt_box, textvariable=self._s_name_zh_var, width=15).grid(row=0, column=3, sticky="we", padx=(4, 0), pady=4)
+
+        ttk.Label(txt_box, text="说明键:", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(txt_box, textvariable=self._svar("ヘルプ"), width=15).grid(row=1, column=1, sticky="we", padx=(4, 10), pady=4)
+        ttk.Label(txt_box, text="名称参数:", style="Muted.TLabel").grid(row=1, column=2, sticky="w", pady=4)
+        ttk.Entry(txt_box, textvariable=self._svar("引数"), width=15).grid(row=1, column=3, sticky="we", padx=(4, 0), pady=4)
+
+        ttk.Label(txt_box, text="说明参数:", style="Muted.TLabel").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(txt_box, textvariable=self._svar("引数0")).grid(row=2, column=1, columnspan=3, sticky="we", padx=(4, 0), pady=4)
+        txt_box.columnconfigure(1, weight=1)
+        txt_box.columnconfigure(3, weight=1)
+
+        ttk.Label(b_in, text="中文说明文本 (支持 {0} 占位符):", style="Muted.TLabel").pack(anchor="w", pady=(2, 3))
+        fonts = build_fonts()
+        self._s_help_zh_text = tk.Text(b_in, height=3, width=20, wrap="word")
+        style_text_widget(self._s_help_zh_text, self.p, fonts.body)
+        self._s_help_zh_text.pack(fill="x")
+        self._s_help_preview_lbl = ttk.Label(b_in, text="", style="Muted.TLabel", wraplength=480, justify="left")
+        self._s_help_preview_lbl.pack(anchor="w", pady=(4, 8))
+
+        msg_extra = ttk.Frame(b_in, style="Card.TFrame")
+        msg_extra.pack(fill="x", pady=(0, 8))
+        for idx, (fname, lbl) in enumerate([
+            ("コマンド名", "指令键:"),
+            ("無効警告", "禁用警告:"),
+            ("使用通知", "使用通知:"),
+            ("変数", "变量名:"),
+        ]):
+            r, c = divmod(idx, 2)
+            ttk.Label(msg_extra, text=lbl, style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=3)
+            ttk.Entry(msg_extra, textvariable=self._svar(fname), width=15).grid(
+                row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
+            )
+        msg_extra.columnconfigure(1, weight=1)
+        msg_extra.columnconfigure(3, weight=1)
+
+        ttk.Separator(b_in, orient="horizontal").pack(fill="x", pady=8)
+
+        grid = ttk.Frame(b_in, style="Card.TFrame")
+        grid.pack(fill="x")
+        kind_vals = [_format_code_combo(k, skc.SKILL_KIND_LABELS) for k in sorted(skc.SKILL_KIND_LABELS)]
+        sel_m_vals = [_format_code_combo(k, skc.SKILL_SELECT_METHOD_LABELS) for k in sorted(skc.SKILL_SELECT_METHOD_LABELS)]
+        sel_t_vals = [_format_code_combo(k, skc.SKILL_SELECT_TARGET_LABELS) for k in sorted(skc.SKILL_SELECT_TARGET_LABELS)]
+
+        ttk.Label(grid, text="特技分类:", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Combobox(grid, textvariable=self._svar("種類"), values=kind_vals, width=16).grid(
+            row=0, column=1, sticky="we", padx=(4, 10), pady=4
+        )
+        ttk.Label(grid, text="选择方式:", style="Muted.TLabel").grid(row=0, column=2, sticky="w", pady=4)
+        ttk.Combobox(grid, textvariable=self._svar("選択方法"), values=sel_m_vals, width=16).grid(
+            row=0, column=3, sticky="we", padx=(4, 0), pady=4
+        )
+        ttk.Label(grid, text="选择目标:", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(grid, textvariable=self._svar("選択対象"), values=sel_t_vals, width=16).grid(
+            row=1, column=1, sticky="we", padx=(4, 10), pady=4
+        )
+
+        prio_specs = [
+            ("选择许可:", "選択許可", 1, 2),
+            ("习得优先:", "習得優先", 2, 0),
+            ("互斥习得:", "排他習得", 2, 2),
+            ("装备判定:", "装備判定", 3, 0),
+            ("装备优先:", "装備優先", 3, 2),
+            ("显示优先:", "表示優先", 4, 0),
+            ("选择即执行:", "選択実行", 4, 2),
+            ("执行顺序:", "実行順", 5, 0),
+        ]
+        for lbl, key, r, c in prio_specs:
+            ttk.Label(grid, text=lbl, style="Muted.TLabel").grid(row=r, column=c, sticky="w", pady=4)
+            ttk.Entry(grid, textvariable=self._svar(key), width=10).grid(
+                row=r, column=c + 1, sticky="we", padx=(4, 10), pady=4
+            )
+        grid.columnconfigure(1, weight=1)
+        grid.columnconfigure(3, weight=1)
+
+        # Card 2: 触发条件与效果
+        c_trig = SectionCard(body, "触发条件与程序效果", subtitle="时机立场 / 纹章阈值条件 / 消耗射程")
+        c_trig.pack(fill="x", pady=(0, 10))
+        t_in = c_trig.content
+
+        ttk.Label(t_in, text="触发时机与战斗立场", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
+        tg = ttk.Frame(t_in, style="Card.TFrame")
+        tg.pack(fill="x", pady=(0, 8))
+        timing_vals = [_format_code_combo(k, skc.SKILL_TIMING_LABELS) for k in sorted(skc.SKILL_TIMING_LABELS)]
+        stance_vals = [_format_code_combo(k, skc.SKILL_STANCE_LABELS) for k in sorted(skc.SKILL_STANCE_LABELS)]
+        action_vals = [_format_code_combo(k, skc.SKILL_ACTION_LABELS) for k in sorted(skc.SKILL_ACTION_LABELS)]
+
+        ttk.Label(tg, text="触发时机:", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Combobox(tg, textvariable=self._svar("タイミング"), values=timing_vals, width=16).grid(
+            row=0, column=1, sticky="we", padx=(4, 10), pady=3
+        )
+        ttk.Label(tg, text="攻防立场:", style="Muted.TLabel").grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Combobox(tg, textvariable=self._svar("立場"), values=stance_vals, width=15).grid(
+            row=0, column=3, sticky="we", padx=(4, 0), pady=3
+        )
+        ttk.Label(tg, text="行动类型:", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Combobox(tg, textvariable=self._svar("行動"), values=action_vals, width=16).grid(
+            row=1, column=1, sticky="we", padx=(4, 10), pady=3
+        )
+        ttk.Label(tg, text="有效行动:", style="Muted.TLabel").grid(row=1, column=2, sticky="w", pady=3)
+        ttk.Entry(tg, textvariable=self._svar("有効行動"), width=10).grid(
+            row=1, column=3, sticky="we", padx=(4, 0), pady=3
+        )
+        tg.columnconfigure(1, weight=1)
+        tg.columnconfigure(3, weight=1)
+
+        ttk.Separator(t_in, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(t_in, text="条件判定 1 & 条件判定 2 (纹章条件 / 属性阈值)", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
+        cg = ttk.Frame(t_in, style="Card.TFrame")
+        cg.pack(fill="x", pady=(0, 8))
+        tgt_vals = [_format_code_combo(k, skc.SKILL_TARGET_LABELS) for k in sorted(skc.SKILL_TARGET_LABELS)]
+        cmp_vals = [_format_code_combo(k, skc.SKILL_COMPARE_LABELS) for k in sorted(skc.SKILL_COMPARE_LABELS)]
+        crest_opts = (
+            ["0 - 无特殊条件", "2016 - 无任何芙朵拉纹章"]
+            + [f"{cid} - {nm}" for cid, (_sid, nm) in sorted(skc.CREST_CONDITION_MAP.items())]
+        )
+
+        for r, (pfx, title) in enumerate([("", "条件1"), ("#2", "条件2")]):
+            base_r = r * 2
+            ttk.Label(cg, text=f"{title} 目标:", style="Muted.TLabel").grid(row=base_r, column=0, sticky="w", pady=3)
+            ttk.Combobox(cg, textvariable=self._svar(f"対象{pfx}"), values=tgt_vals, width=14).grid(
+                row=base_r, column=1, sticky="we", padx=(4, 10), pady=3
+            )
+            ttk.Label(cg, text="参数1(纹章):", style="Muted.TLabel").grid(row=base_r, column=2, sticky="w", pady=3)
+            ttk.Combobox(cg, textvariable=self._svar(f"引数１{pfx}"), values=crest_opts, width=18).grid(
+                row=base_r, column=3, sticky="we", padx=(4, 0), pady=3
+            )
+            ttk.Label(cg, text=f"{title} 比较:", style="Muted.TLabel").grid(row=base_r + 1, column=0, sticky="w", pady=3)
+            ttk.Combobox(cg, textvariable=self._svar(f"比較{pfx}"), values=cmp_vals, width=14).grid(
+                row=base_r + 1, column=1, sticky="we", padx=(4, 10), pady=3
+            )
+            ttk.Label(cg, text="参数2(阈值):", style="Muted.TLabel").grid(row=base_r + 1, column=2, sticky="w", pady=3)
+            ttk.Entry(cg, textvariable=self._svar(f"引数２{pfx}"), width=10).grid(
+                row=base_r + 1, column=3, sticky="we", padx=(4, 0), pady=3
+            )
+        cg.columnconfigure(1, weight=1)
+        cg.columnconfigure(3, weight=1)
+
+        ttk.Separator(t_in, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(t_in, text="程序效果、消耗、射程与状态生命周期", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
+        eg0 = ttk.Frame(t_in, style="Card.TFrame")
+        eg0.pack(fill="x", pady=(0, 4))
+        eff_vals = [_format_code_combo(k, skc.SKILL_EFFECT_LABELS) for k in sorted(skc.SKILL_EFFECT_LABELS)]
+        etgt_vals = [_format_code_combo(k, skc.SKILL_EFFECT_TARGET_LABELS) for k in sorted(skc.SKILL_EFFECT_TARGET_LABELS)]
+
+        ttk.Label(eg0, text="效果码:", style="Muted.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Combobox(eg0, textvariable=self._svar("効果"), values=eff_vals, width=15).grid(
+            row=0, column=1, sticky="we", padx=(4, 8), pady=3
+        )
+        ttk.Label(eg0, text="数值:", style="Muted.TLabel").grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Entry(eg0, textvariable=self._svar("値"), width=7).grid(
+            row=0, column=3, sticky="we", padx=(4, 8), pady=3
+        )
+        ttk.Label(eg0, text="对象:", style="Muted.TLabel").grid(row=0, column=4, sticky="w", pady=3)
+        ttk.Combobox(eg0, textvariable=self._svar("効果対象"), values=etgt_vals, width=12).grid(
+            row=0, column=5, sticky="we", padx=(4, 0), pady=3
+        )
+        eg0.columnconfigure(1, weight=2)
+        eg0.columnconfigure(3, weight=1)
+        eg0.columnconfigure(5, weight=1)
+
+        num_specs = [
+            ("使用次数:", "回数"), ("耐久消耗:", "耐久消費"), ("HP消耗:", "HP消費"),
+            ("冥炎污染:", "汚染値"), ("支援点数:", "支援値"), ("最小射程:", "内射程"),
+            ("最大射程:", "外射程"), ("尺寸:", "サイズ"), ("叠加次数:", "重複数"),
+            ("基础经验:", "基礎経験"), ("固定经验:", "固定経験"), ("持续回合:", "寿命"),
+            ("变化类型:", "変化"), ("周期:", "周期"),
+        ]
+        build_entry_grid(t_in, num_specs, self._svar, cols=3, entry_width=8, pad_x=(4, 8), pady=3, label_first=True)
+
+        # Card 3: 战斗数值与能力补正
+        c_stats = SectionCard(body, "战斗数值与能力补正", subtitle="固定值 (s16) / 倍率 (float) / 成长补正")
+        c_stats.pack(fill="x", pady=(0, 10))
+        s_in = c_stats.content
+
+        atk_row = ttk.Frame(s_in, style="Card.TFrame")
+        atk_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(atk_row, text="战斗数值补正（固定 / 倍率）", style="CardBold.TLabel").pack(side="left")
+        ttk.Entry(atk_row, textvariable=self._svar("攻撃"), width=10).pack(side="right")
+        ttk.Label(atk_row, text="攻击属性掩码:", style="Muted.TLabel").pack(side="right", padx=(8, 4))
+
+        cg2 = ttk.Frame(s_in, style="Card.TFrame")
+        cg2.pack(fill="x", pady=(0, 8))
+        ttk.Label(cg2, text="项目", style="Muted.TLabel", width=10).grid(row=0, column=0, sticky="w")
+        ttk.Label(cg2, text="固定值 (s16)", style="Muted.TLabel").grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(cg2, text="倍率 (float)", style="Muted.TLabel").grid(row=0, column=2, sticky="w", padx=4)
+        for idx, ((f_flat, lbl), (f_mul, _mlbl)) in enumerate(zip(skc.SKILL_COMBAT_FLAT_FIELDS, skc.SKILL_COMBAT_MUL_FIELDS)):
+            ttk.Label(cg2, text=f"{lbl}:", style="Muted.TLabel", width=10).grid(row=idx + 1, column=0, sticky="w", pady=3)
+            ttk.Entry(cg2, textvariable=self._svar(f_flat), width=10).grid(row=idx + 1, column=1, sticky="we", padx=4, pady=3)
+            ttk.Entry(cg2, textvariable=self._svar(f_mul), width=10).grid(row=idx + 1, column=2, sticky="we", padx=4, pady=3)
+        cg2.columnconfigure(1, weight=1)
+        cg2.columnconfigure(2, weight=1)
+
+        ttk.Separator(s_in, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(s_in, text="单位能力补正（固定 / 倍率 / 成长#4）", style="CardBold.TLabel").pack(anchor="w", pady=(0, 6))
+        sg = ttk.Frame(s_in, style="Card.TFrame")
+        sg.pack(fill="x")
+        ttk.Label(sg, text="能力", style="Muted.TLabel", width=8).grid(row=0, column=0, sticky="w")
+        ttk.Label(sg, text="固定", style="Muted.TLabel").grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(sg, text="倍率", style="Muted.TLabel").grid(row=0, column=2, sticky="w", padx=4)
+        ttk.Label(sg, text="成长#4", style="Muted.TLabel").grid(row=0, column=3, sticky="w", padx=4)
+        for idx, ((f_flat, lbl), (f_mul, _ml), (f_grow, _gl)) in enumerate(
+            zip(skc.SKILL_STAT_FLAT_FIELDS, skc.SKILL_STAT_MUL_FIELDS, skc.SKILL_GROWTH_STAT_FIELDS)
+        ):
+            ttk.Label(sg, text=f"{lbl}:", style="Muted.TLabel", width=8).grid(row=idx + 1, column=0, sticky="w", pady=3)
+            ttk.Entry(sg, textvariable=self._svar(f_flat), width=8).grid(row=idx + 1, column=1, sticky="we", padx=4, pady=3)
+            ttk.Entry(sg, textvariable=self._svar(f_mul), width=8).grid(row=idx + 1, column=2, sticky="we", padx=4, pady=3)
+            ttk.Entry(sg, textvariable=self._svar(f_grow), width=8).grid(row=idx + 1, column=3, sticky="we", padx=4, pady=3)
+        for col_i in (1, 2, 3):
+            sg.columnconfigure(col_i, weight=1)
+
+        for sec_lbl, sec_w in (
+            ("文本分类", c_basic),
+            ("触发与效果", c_trig),
+            ("战斗与能力补正", c_stats),
+        ):
+            ttk.Button(
+                jump_bar, text=sec_lbl, style="Pill.TButton",
+                command=lambda w=sec_w: scroll.scroll_to_widget(w),
+            ).pack(side="left", padx=(0, 6))
+
+    def _build_skill_links_assets_tab(self) -> None:
+        tab = ttk.Frame(self.s_nb, style="TFrame")
+        self.s_nb.add(tab, text="关联特技 / 范围 / 特效标记")
+
+        jump_bar = ttk.Frame(tab, style="Card.TFrame", padding=(8, 6))
+        jump_bar.pack(fill="x")
+        ttk.Label(jump_bar, text="快速定位:", style="Muted.TLabel").pack(side="left", padx=(0, 8))
+
+        scroll = ScrollablePanel(tab, style="TFrame", padding=8, palette=self.p)
+        scroll.pack(fill="both", expand=True)
+        body = scroll.body
+
+        # Card 1: 关联特技 / 范围 / 强化
+        c_links = SectionCard(body, "前置条件、子效果与单项关联", subtitle="组内 & 且，组间 , 或")
+        c_links.pack(fill="x", pady=(0, 10))
+        l_in = c_links.content
+
+        g2d = ttk.Frame(l_in, style="Card.TFrame")
+        g2d.pack(fill="x", pady=(0, 8))
+        for idx, (fname, lbl) in enumerate(skc.SKILL_LINKED_2D_FIELDS):
+            r, c = divmod(idx, 2)
+            short_lbl = lbl.split(" (", 1)[0] + ":"
+            ttk.Label(g2d, text=short_lbl, style="Muted.TLabel").grid(row=r, column=c * 3, sticky="w", pady=3)
+            ttk.Entry(g2d, textvariable=self._svar(fname), width=13).grid(
+                row=r, column=c * 3 + 1, sticky="we", padx=(3, 4), pady=3
+            )
+            ttk.Button(g2d, text="+", width=3, style="Small.TButton", command=lambda f=fname: self._pick_skill(f, multi=True)).grid(
+                row=r, column=c * 3 + 2, sticky="w", padx=(0, 8), pady=3
+            )
+        g2d.columnconfigure(1, weight=1)
+        g2d.columnconfigure(4, weight=1)
+
+        ttk.Label(l_in, text="子效果 / 赋予状态 / 地形与标记数组", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
+        g1d = ttk.Frame(l_in, style="Card.TFrame")
+        g1d.pack(fill="x", pady=(0, 8))
+        for idx, (fname, lbl, kind) in enumerate(skc.SKILL_LINKED_ARRAY_FIELDS):
+            if idx < 2:
+                ttk.Label(g1d, text=f"{lbl}:", style="Muted.TLabel").grid(row=idx, column=0, sticky="w", pady=3)
+                ttk.Entry(g1d, textvariable=self._svar(fname), width=16).grid(
+                    row=idx, column=1, columnspan=2, sticky="we", padx=(4, 6), pady=3
+                )
+                ttk.Button(g1d, text="+ 选…", width=5, style="Small.TButton", command=lambda f=fname: self._pick_skill(f, multi=True)).grid(
+                    row=idx, column=3, sticky="w", pady=3
+                )
+            else:
+                sub_idx = idx - 2
+                r_off = 2 + sub_idx // 2
+                c_off = (sub_idx % 2) * 2
+                short_lbl = lbl.split(" (", 1)[0] + ":"
+                ttk.Label(g1d, text=short_lbl, style="Muted.TLabel").grid(row=r_off, column=c_off, sticky="w", pady=3)
+                ttk.Entry(g1d, textvariable=self._svar(fname), width=12).grid(
+                    row=r_off, column=c_off + 1, sticky="we", padx=(4, 8), pady=3
+                )
+        g1d.columnconfigure(1, weight=1)
+        g1d.columnconfigure(3, weight=1)
+
+        ttk.Label(l_in, text="单项关联（强化 / 爆发 / 素材 / 范围 / 召唤）", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
+        sg = ttk.Frame(l_in, style="Card.TFrame")
+        sg.pack(fill="x", pady=(0, 8))
+        for idx, (fname, lbl, kind) in enumerate(skc.SKILL_LINKED_SINGLE_FIELDS):
+            r, c = divmod(idx, 2)
+            base_c = c * 3
+            ttk.Label(sg, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=base_c, sticky="w", pady=3)
+            ttk.Entry(sg, textvariable=self._svar(fname), width=13).grid(
+                row=r, column=base_c + 1, sticky="we", padx=(3, 4), pady=3
+            )
+            if kind == "skill":
+                ttk.Button(sg, text="选…", width=4, style="Small.TButton", command=lambda f=fname: self._pick_skill(f, multi=False)).grid(
+                    row=r, column=base_c + 2, sticky="w", padx=(0, 8), pady=3
+                )
+            elif kind == "item":
+                ttk.Button(sg, text="选…", width=4, style="Small.TButton", command=lambda f=fname: self._pick_item(f)).grid(
+                    row=r, column=base_c + 2, sticky="w", padx=(0, 8), pady=3
+                )
+        sg.columnconfigure(1, weight=1)
+        sg.columnconfigure(4, weight=1)
+
+        build_entry_grid(
+            l_in,
+            [
+                ("バースト閾値", "爆发:"),
+                ("素材数", "强化数:"),
+                ("素材数#2", "传授数:"),
+                ("範囲近", "近:"),
+                ("範囲遠", "远:"),
+                ("配置確率", "地形%:"),
+                ("召喚人数", "召唤:"),
+            ],
+            self._svar,
+            cols=3,
+            entry_width=7,
+            pad_x=(4, 10),
+            pady=3,
+        )
+
+        # Card 2: 实时关联解析预览
+        c_prev = SectionCard(body, "关联特技与范围实时预览")
+        c_prev.pack(fill="x", pady=(0, 10))
+        p_in = c_prev.content
+        p_in.columnconfigure(0, weight=1)
+        p_in.rowconfigure(0, weight=1)
+        fonts = build_fonts()
+        self._s_link_summary_text = tk.Text(p_in, height=8, width=20, wrap="word")
+        self._s_link_summary_text._is_muted_text = True  # type: ignore[attr-defined]
+        self._s_link_summary_text._is_mono_text = True  # type: ignore[attr-defined]
+        style_text_widget(self._s_link_summary_text, self.p, fonts.mono_body, muted=True)
+        lsb = ttk.Scrollbar(p_in, orient="vertical", command=self._s_link_summary_text.yview)
+        self._s_link_summary_text.configure(yscrollcommand=lsb.set)
+        self._s_link_summary_text.grid(row=0, column=0, sticky="nsew")
+        lsb.grid(row=0, column=1, sticky="ns")
+
+        # Card 3: 特效 / 音效 / 图标 / 显示标记
+        c_assets = SectionCard(body, "显示标记与特效资源", subtitle="16位 UI 标记 / 特效 / 语音 / 图标")
+        c_assets.pack(fill="x", pady=(0, 10))
+        a_in = c_assets.content
+
+        fhead = ttk.Frame(a_in, style="Card.TFrame")
+        fhead.pack(fill="x")
+        ttk.Label(fhead, text="显示与UI标记掩码 (表示, 16位):", style="CardBold.TLabel").pack(side="left")
+        dvar = self._svar("表示", "0x0000")
+        dent = ttk.Entry(fhead, textvariable=dvar, width=12)
+        dent.pack(side="left", padx=(8, 0))
+        dent.bind("<FocusOut>", lambda _e: self._sync_display_checks_from_entry())
+
+        dgrid = ttk.Frame(a_in, style="Card.TFrame")
+        dgrid.pack(fill="x", pady=(6, 8))
+        for idx, (bit, blbl) in enumerate(skc.SKILL_DISPLAY_BITS):
+            bv = tk.BooleanVar(value=False)
+            self.s_disp_vars[bit] = bv
+            r, c = divmod(idx, 2)
+            ttk.Checkbutton(
+                dgrid, text=blbl, variable=bv, command=self._sync_display_entry_from_checks
+            ).grid(row=r, column=c, sticky="w", padx=(0, 12), pady=3)
+        dgrid.columnconfigure(0, weight=1)
+        dgrid.columnconfigure(1, weight=1)
+
+        ttk.Separator(a_in, orient="horizontal").pack(fill="x", pady=8)
+        ttk.Label(a_in, text="特效、语音、图标与使用标记", style="CardBold.TLabel").pack(anchor="w", pady=(0, 4))
+        ag = ttk.Frame(a_in, style="Card.TFrame")
+        ag.pack(fill="x")
+        for idx, (fname, lbl) in enumerate(skc.SKILL_ASSET_FIELDS):
+            r, c = divmod(idx, 2)
+            ttk.Label(ag, text=f"{lbl}:", style="Muted.TLabel").grid(row=r, column=c * 2, sticky="w", pady=3)
+            var = self._svar(fname)
+            if fname == "表示アイコン":
+                self._disp_icon_combo = ttk.Combobox(ag, textvariable=var, width=15)
+                self._disp_icon_combo.grid(row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3)
+                var.trace_add("write", lambda *_a: self._on_skill_icon_field_changed())
+            else:
+                ttk.Entry(ag, textvariable=var, width=15).grid(
+                    row=r, column=c * 2 + 1, sticky="we", padx=(4, 10), pady=3
+                )
+                if fname == "状態アイコン":
+                    var.trace_add("write", lambda *_a: self._on_skill_icon_field_changed())
+        ag.columnconfigure(1, weight=1)
+        ag.columnconfigure(3, weight=1)
+
+        for sec_lbl, sec_w in (
+            ("前置与关联", c_links),
+            ("关联预览", c_prev),
+            ("标记与特效", c_assets),
+        ):
+            ttk.Button(
+                jump_bar, text=sec_lbl, style="Pill.TButton",
+                command=lambda w=sec_w: scroll.scroll_to_widget(w),
+            ).pack(side="left", padx=(0, 6))
+
+    def _build_skill_raw_tab(self) -> None:
+        self.s_ref_panel, self.s_raw_tree = build_ref_tree_and_raw_tab(
+            self.s_nb,
+            "全部 157 字段 & 关联引用",
+            self.p,
+            self._s_raw_q,
+            ref_subtitle="双向关联 / 道具 / 军团 / 角色 / 特技 / 加护 / DLC",
+            raw_title="全部 157 字段明细",
+            on_jump_target=self._on_jump_ref,
+            on_open_global=self._on_open_global_ref,
+            on_refresh=lambda: (
+                self._refresh_inline_skill_refs(self.session.skill_table().rows[self._cur_skill_idx].key)
+                if (self.session and self._cur_skill_idx is not None and self.session.skill_table() is not None)
+                else None
+            ),
+        )
+        self.s_ref_tree = self.s_ref_panel.tree
+
+    def _refresh_icon_combo_values(self) -> None:
+        if self._disp_icon_combo is None:
+            return
+        names = self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL)
+        self._disp_icon_combo.configure(values=names)
+
+    def _on_skill_icon_field_changed(self) -> None:
+        if self._suppress_icon_trace or self._cur_skill_idx is None:
+            return
+        self._render_skill_icon_preview()
+
+    def _render_skill_icon_preview(self) -> None:
+        if not self.session or self._cur_skill_idx is None or not hasattr(self, "_skill_icon_canvas"):
+            return
+        tbl = self.session.skill_table()
+        if tbl is None or not (0 <= self._cur_skill_idx < len(tbl.rows)):
+            return
+        row = tbl.rows[self._cur_skill_idx]
+        disp = self._svar("表示アイコン").get().strip()
+        state = self._svar("状態アイコン").get().strip()
+        res = self.asset_resolver.load_skill_icon(row.key, disp_icon=disp, state_icon=state)
+        self._skill_icon_photo = render_icon_preview(
+            self._skill_icon_canvas,
+            self._skill_icon_meta_lbl,
+            self.p,
+            res,
+            arc_available=bool(self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL)),
+            arc_filename="Icon_Skill.arc.zst",
+            explicit_name=disp,
+            row_key=row.key,
+            auto_tag="自动匹配",
+        )
+
+    def _load_skill_tree_thumb(self, sid: str, disp: str, state: str) -> tk.PhotoImage | None:
+        key = f"{sid}|{disp}|{state}"
+        return self._thumb_hydrator.get_or_load(
+            key,
+            lambda: self.asset_resolver.load_skill_icon_tk(sid, disp_icon=disp, state_icon=state, size=20),
+        )
+
+    def _schedule_skill_refresh(self) -> None:
+        if self._suppress_search_trace:
+            return
+        if self._skill_search_after_id is not None:
+            self.after_cancel(self._skill_search_after_id)
+        self._skill_search_after_id = self.after(90, self._refresh_skill_list)
+
+    def _refresh_skill_list(self, keep_iid: str | None = None) -> None:
+        self._cancel_after_attr("_skill_search_after_id")
+        self._thumb_hydrator.cancel()
+        self.skill_tree.delete(*self.skill_tree.get_children())
+        if not self.session:
+            return
+        tbl = self.session.skill_table()
+        if tbl is None:
+            self._skill_count_lbl.configure(text="未找到 Skill.bin")
+            return
+        q = self._skill_q.get().strip().lower()
+        want_cat = self._skill_cat.get()
+        hide_internal = self._hide_internal.get()
+        shown = 0
+        pending_thumbs: list[tuple[str, str, str, str, str]] = []
+        has_icon_arc = ga.can_decode_bntx() and bool(self.asset_resolver.list_arc_texture_names(ga.ICON_SKILL_ARC_REL))
+        for idx, row in enumerate(tbl.rows):
+            if hide_internal and _INTERNAL_SKILL_RE.search(row.key):
+                continue
+            st = self.session.skill_row_status(idx)
+            if want_cat == "仅 Mod 新增/修改":
+                if st.origin_status == "vanilla" and not st.session_edited:
+                    continue
+            elif want_cat == "未保存修改":
+                if not st.session_edited:
+                    continue
+            elif want_cat != "全部" and st.filter_cat != want_cat:
+                continue
+
+            if q:
+                help_txt = self.session.skill_msg_text(str(row.values.get("ヘルプ", "")))
+                hay = f"{row.key} {st.zh_name} {row.values.get('名前', '')} {st.kind_label} {help_txt}".lower()
+                if q not in hay:
+                    continue
+
+            patk = int(row.values.get("物攻", 0) or 0)
+            matk = int(row.values.get("魔攻", 0) or 0)
+            cost = int(row.values.get("耐久消費", 0) or 0)
+            r0, r1 = int(row.values.get("内射程", 0) or 0), int(row.values.get("外射程", 0) or 0)
+            stat_bits = []
+            if patk or matk:
+                stat_bits.append(f"攻{patk}/{matk}" if matk else f"物{patk}")
+            if cost:
+                stat_bits.append(f"耗{cost}")
+            if r0 or r1:
+                stat_bits.append(f"{r0}~{r1}")
+            stat_str = " ".join(stat_bits) if stat_bits else "—"
+
+            if st.session_edited:
+                status_txt, tag = "已修改", ("edited",)
+            elif st.origin_status == "mod_added":
+                status_txt, tag = "Mod新增", ("mod_added",)
+            elif st.origin_status == "mod_modified":
+                status_txt, tag = "Mod修改", ("mod_modified",)
+            else:
+                status_txt, tag = "原版", ()
+
+            iid = f"S:{idx}"
+            disp_name = st.zh_name or row.key
+            thumb = None
+            if has_icon_arc:
+                d_ic = str(row.values.get("表示アイコン") or "")
+                s_ic = str(row.values.get("状態アイコン") or "")
+                tkey = f"{row.key}|{d_ic}|{s_ic}"
+                thumb = self._skill_thumb_refs.get(tkey)
+                if thumb is None:
+                    if shown < 32:
+                        thumb = self._load_skill_tree_thumb(row.key, d_ic, s_ic)
+                    else:
+                        pending_thumbs.append((iid, disp_name, row.key, d_ic, s_ic))
+            ins_kw: dict[str, Any] = {
+                "iid": iid,
+                "text": f" {disp_name}" if thumb is not None else disp_name,
+                "values": (st.kind_label, stat_str, status_txt, row.key),
+                "tags": tag,
+            }
+            if thumb is not None:
+                ins_kw["image"] = thumb
+            self.skill_tree.insert("", "end", **ins_kw)
+            shown += 1
+
+        self._skill_count_lbl.configure(text=f"显示 {shown} / {len(tbl.rows)} 条")
+        if keep_iid and self.skill_tree.exists(keep_iid):
+            self._suppress_select_guard = True
+            try:
+                self.skill_tree.selection_set(keep_iid)
+                self.skill_tree.see(keep_iid)
+            finally:
+                self._suppress_select_guard = False
+        if pending_thumbs:
+            self._thumb_hydrator.enqueue(pending_thumbs)
+
+    def _on_skill_select(self, _e=None) -> None:
+        if self._suppress_select_guard:
+            return
+        sel = self.skill_tree.selection()
+        if not sel or not self.session:
+            return
+        sel_iid = sel[0]
+        idx = int(sel_iid[2:])
+        if idx == self._cur_skill_idx:
+            return
+        tbl = self.session.skill_table()
+        target_key = tbl.rows[idx].key if (tbl is not None and 0 <= idx < len(tbl.rows)) else f"#{idx}"
+        if not self._guard_skill_switch_draft(f"切换至特技 {target_key}"):
+            self._suppress_select_guard = True
+            try:
+                prev_iid = f"S:{self._cur_skill_idx}" if self._cur_skill_idx is not None else ""
+                if prev_iid and self.skill_tree.exists(prev_iid):
+                    self.skill_tree.selection_set(prev_iid)
+                    self.skill_tree.focus(prev_iid)
+                    self.skill_tree.see(prev_iid)
+                else:
+                    self.skill_tree.selection_remove(*self.skill_tree.selection())
+            finally:
+                self._suppress_select_guard = False
+            return
+        self._cur_skill_idx = idx
+        if self.skill_tree.exists(sel_iid):
+            self._suppress_select_guard = True
+            try:
+                self.skill_tree.selection_set(sel_iid)
+                self.skill_tree.focus(sel_iid)
+                self.skill_tree.see(sel_iid)
+            finally:
+                self._suppress_select_guard = False
+        self._populate_skill_form(idx)
+
+    def _on_skill_tab_changed(self, _e=None) -> None:
+        if self._cur_skill_idx is None or not self.session:
+            return
+        try:
+            cur_tab = self.s_nb.index("current")
+        except tk.TclError:
+            return
+        self._ensure_skill_tab_populated(self._cur_skill_idx, cur_tab)
+
+    def _ensure_skill_tab_populated(self, idx: int, tab_idx: int) -> None:
+        if tab_idx in self._populated_tabs or not self.session:
+            return
+        tbl = self.session.skill_table()
+        if tbl is None or not (0 <= idx < len(tbl.rows)):
+            return
+        row = tbl.rows[idx]
+        if tab_idx == 1:
+            self._refresh_skill_link_labels()
+            self._populated_tabs.add(1)
+        elif tab_idx == 2:
+            self._populate_skill_raw_tab(tbl, row)
+            self._populated_tabs.add(2)
+
+    def _populate_skill_form(self, idx: int) -> None:
+        if not self.session:
+            return
+        tbl = self.session.skill_table()
+        if tbl is None:
+            return
+        row = tbl.rows[idx]
+        guard_ui.show_shared(self, row.key)
+        st = self.session.skill_row_status(idx)
+        self.s_title.configure(text=f"#{idx} · {st.zh_name or row.key} ({row.key})")
+
+        combo_maps: dict[str, dict[int, str]] = {
+            "種類": skc.SKILL_KIND_LABELS,
+            "選択方法": skc.SKILL_SELECT_METHOD_LABELS,
+            "選択対象": skc.SKILL_SELECT_TARGET_LABELS,
+            "タイミング": skc.SKILL_TIMING_LABELS,
+            "立場": skc.SKILL_STANCE_LABELS,
+            "行動": skc.SKILL_ACTION_LABELS,
+            "対象": skc.SKILL_TARGET_LABELS,
+            "対象#2": skc.SKILL_TARGET_LABELS,
+            "比較": skc.SKILL_COMPARE_LABELS,
+            "比較#2": skc.SKILL_COMPARE_LABELS,
+            "効果": skc.SKILL_EFFECT_LABELS,
+            "効果対象": skc.SKILL_EFFECT_TARGET_LABELS,
+        }
+
+        self._suppress_icon_trace = True
+        try:
+            for fdef in tbl.fields:
+                uname = fdef.unique_name
+                val = row.values.get(uname, "")
+                if uname in combo_maps:
+                    self._svar(uname).set(_format_code_combo(int(val or 0), combo_maps[uname]))
+                elif uname in ("引数１", "引数１#2"):
+                    iv = int(val or 0)
+                    if iv == 0:
+                        self._svar(uname).set("0 - 无特殊条件")
+                    elif iv == 2016:
+                        self._svar(uname).set("2016 - 无任何芙朵拉纹章")
+                    elif iv in skc.CREST_CONDITION_MAP:
+                        self._svar(uname).set(f"{iv} - {skc.CREST_CONDITION_MAP[iv][1]}")
+                    else:
+                        self._svar(uname).set(str(iv))
+                elif uname in ("表示", "攻撃", "有効行動"):
+                    self._svar(uname).set(f"0x{int(val or 0):04x}")
+                elif fdef.ftype in ("string[,]", "data[,]"):
+                    self._svar(uname).set(skc.format_2d_skill_list(val))
+                elif isinstance(val, list):
+                    self._svar(uname).set(", ".join(str(x) for x in val))
+                elif fdef.ftype == "float":
+                    self._svar(uname).set(f"{float(val):.4g}")
+                else:
+                    self._svar(uname).set(str(val))
+        finally:
+            self._suppress_icon_trace = False
+
+        self._sync_display_checks_from_entry()
+        self._render_skill_icon_preview()
+
+        n_lbl = str(row.values.get("名前", ""))
+        self._s_name_zh_var.set(self.session.skill_msg_text(n_lbl) if n_lbl else "")
+        h_lbl = str(row.values.get("ヘルプ", ""))
+        self._s_help_zh_text.delete("1.0", "end")
+        if h_lbl:
+            self._s_help_zh_text.insert("1.0", self.session.skill_msg_text(h_lbl))
+        prev = self.session.skill_help_preview(row)
+        self._s_help_preview_lbl.configure(text=f"游戏内预览: {prev}" if prev else "游戏内预览: （无说明文本）")
+
+        self._populated_tabs.clear()
+        try:
+            cur_tab = self.s_nb.index("current")
+        except tk.TclError:
+            cur_tab = 0
+        self._ensure_skill_tab_populated(idx, cur_tab)
+        self._skill_form_snapshot = self._snapshot_skill_form()
+
+    def _populate_skill_raw_tab(self, tbl: gb.Table, row: gb.Row) -> None:
+        assert self.session is not None
+        self._refresh_inline_skill_refs(row.key)
+
+        v_row = self.session.vanilla_skill_row_for(row.key)
+        self._s_raw_cache = []
+        for fdef in tbl.fields:
+            uname = fdef.unique_name
+            vv = v_row.values.get(uname) if v_row else "—"
+            cv = row.values.get(uname)
+            changed = v_row is not None and gb._norm_val(vv) != gb._norm_val(cv)
+            flabel = self.session.skill_field_label(uname)
+            self._s_raw_cache.append((flabel, fdef.ftype, str(vv), str(cv), changed))
+        self._filter_skill_raw_fields()
+
+    def _filter_skill_raw_fields(self) -> None:
+        self._raw_row_iids.clear()
+        filter_raw_fields_tree(self.s_raw_tree, self._s_raw_q, self._s_raw_cache)
+
+    def _refresh_skill_link_labels(self) -> None:
+        if not self.session:
+            return
+        lines: list[str] = []
+        for fname, lbl in skc.SKILL_LINKED_2D_FIELDS:
+            raw = self._svar(fname).get().strip()
+            if raw:
+                groups = skc.parse_2d_skill_list(raw)
+                g_strs = [
+                    " 且 ".join(f"{self.session.skill_name(s)}({s})" for s in grp)
+                    for grp in groups
+                ]
+                lines.append(f"[{lbl.split(' (', 1)[0]}] " + " 或 ".join(g_strs))
+
+        for fname, lbl, kind in skc.SKILL_LINKED_ARRAY_FIELDS:
+            raw = self._svar(fname).get().strip()
+            if not raw or kind != "skill":
+                continue
+            sids = [s.strip() for s in raw.replace("，", ",").split(",") if s.strip()]
+            sub_lines = []
+            for s in sids[:6]:
+                d = self.session.describe_skill(s)
+                sub_lines.append(f"• {d['name']}：{d['summary']}" if d else f"• {self.session.skill_name(s)} ({s})")
+            if len(sids) > 6:
+                sub_lines.append(f"… 共 {len(sids)} 项")
+            lines.append(f"[{lbl}] " + " | ".join(sub_lines))
+
+        for fname, lbl, kind in skc.SKILL_LINKED_SINGLE_FIELDS:
+            raw = self._svar(fname).get().strip()
+            if not raw:
+                continue
+            if kind == "item":
+                lines.append(f"[{lbl}] {self.session.item_name(raw)} ({raw})")
+            elif kind == "skill":
+                lines.append(f"[{lbl}] {self.session.skill_name(raw)} ({raw})")
+
+        rid = self._svar("効果範囲").get().strip()
+        rt = self.session.skill_range_table()
+        if rid and rt:
+            grp = next((g for g in rt.groups if g.name == rid), None)
+            if grp:
+                info = skc.parse_range_grid(grp)
+                lines.append(f"[范围预览 {rid}] ({info['width']}x{info['height']}, 生效格={info['active_count']}):")
+                for r in info["rows"][:9]:
+                    trimmed = "".join("■" if c == 2 else ("★" if c == 1 else "·") for c in r).rstrip("·")
+                    lines.append("  " + (trimmed or "·"))
+
+        self._s_link_summary_text.delete("1.0", "end")
+        self._s_link_summary_text.insert("1.0", "\n".join(lines) if lines else "无关联特技/素材/范围详情")
+
+    def _sync_display_checks_from_entry(self) -> None:
+        if self._syncing_display_bits:
+            return
+        self._syncing_display_bits = True
+        try:
+            val = int(self._svar("表示").get().strip() or "0", 0)
+        except ValueError:
+            val = 0
+        for bit, bv in self.s_disp_vars.items():
+            bv.set(bool(val & (1 << bit)))
+        self._syncing_display_bits = False
+
+    def _sync_display_entry_from_checks(self) -> None:
+        if self._syncing_display_bits:
+            return
+        self._syncing_display_bits = True
+        try:
+            val = int(self._svar("表示").get().strip() or "0", 0)
+        except ValueError:
+            val = 0
+        for bit, bv in self.s_disp_vars.items():
+            if bv.get():
+                val |= 1 << bit
+            else:
+                val &= ~(1 << bit)
+        self._svar("表示").set(f"0x{val:04x}")
+        self._syncing_display_bits = False
+
+    def _pick_skill(self, field_name: str, *, multi: bool) -> None:
+        if not self.session:
+            return
+        dlg = SkillPickerDialog(
+            self,
+            f"选择特技 -> {field_name}",
+            self.session.all_skills,
+            self.p,
+            initial_value=self._svar(field_name).get().strip(),
+        )
+        self.wait_window(dlg)
+        if dlg.result is None:
+            return
+        if not multi:
+            self._svar(field_name).set(dlg.result)
+        elif dlg.result:
+            cur = self._svar(field_name).get().strip()
+            if field_name in ("必要スキル", "無効スキル", "必要スキル#2", "無効スキル#2"):
+                groups = skc.parse_2d_skill_list(cur)
+                if not any(dlg.result in g for g in groups):
+                    groups.append([dlg.result])
+                self._svar(field_name).set(skc.format_2d_skill_list(groups))
+            else:
+                parts = [x.strip() for x in cur.replace("，", ",").split(",") if x.strip()]
+                if dlg.result not in parts:
+                    parts.append(dlg.result)
+                self._svar(field_name).set(", ".join(parts))
+        else:
+            self._svar(field_name).set("")
+        self._refresh_skill_link_labels()
+
+    def _pick_item(self, field_name: str) -> None:
+        if not self.session:
+            return
+        dlg = ItemPickerDialog(
+            self,
+            f"选择道具 -> {field_name}",
+            self.session.item_picker_entries(),
+            self.p,
+            initial_value=self._svar(field_name).get().strip(),
+        )
+        self.wait_window(dlg)
+        if dlg.result is not None:
+            self._svar(field_name).set(dlg.result)
+            self._refresh_skill_link_labels()
+
+    def _collect_skill_form_updates(self) -> dict[str, Any]:
+        assert self.session is not None
+        tbl = self.session.skill_table()
+        assert tbl is not None
+        combo_fields = {
+            "種類", "選択方法", "選択対象", "タイミング", "立場", "行動",
+            "対象", "対象#2", "比較", "比較#2", "効果", "効果対象",
+            "引数１", "引数１#2",
+        }
+        updates: dict[str, Any] = {}
+        for fdef in tbl.fields:
+            uname = fdef.unique_name
+            if uname not in self.s_vars:
+                continue
+            raw = self.s_vars[uname].get()
+            if uname in combo_fields:
+                updates[uname] = _parse_code_combo(raw)
+            elif uname in ("表示", "攻撃", "有効行動"):
+                updates[uname] = int(raw.strip() or "0", 0)
+            else:
+                updates[uname] = raw
+        return updates
+
+    def _apply_skill_edit(self) -> bool:
+        if not self.session or self._cur_skill_idx is None:
+            return False
+        tbl = self.session.skill_table()
+        if tbl is None:
+            return False
+        idx = self._cur_skill_idx
+        row = tbl.rows[idx]
+        try:
+            updates = self._collect_skill_form_updates()
+            n_lbl = str(updates.get("名前", "")).strip()
+            h_lbl = str(updates.get("ヘルプ", "")).strip()
+            name_zh = self._s_name_zh_var.get().strip() if n_lbl else None
+            help_zh = self._s_help_zh_text.get("1.0", "end-1c").strip() if h_lbl else None
+            # Rebinding a label must not copy the old display text over the new label.
+            if n_lbl != row.values.get("名前"):
+                name_zh = None
+            if h_lbl != row.values.get("ヘルプ"):
+                help_zh = None
+            outcome = guard_ui.guarded_edit(self, row.key, lambda trial: trial.update_skill_row(row.key, updates, name_zh=name_zh, help_zh=help_zh))
+            if outcome is None:
+                return False
+        except Exception as exc:
+            messagebox.showerror("保存特技字段失败", str(exc), parent=self)
+            return False
+
+        self._refresh_skill_list(keep_iid=f"S:{idx}")
+        self._populate_skill_form(idx)
+        self._rendered_rev = self.session._session_rev
+        self._update_dirty_lbl()
+        self._set_status(f"已更新特技 {row.key}")
+        self._notify_data_changed()
+        return True
+
+    def _clone_skill(self) -> None:
+        if not self.session or self._cur_skill_idx is None:
+            return
+        tbl = self.session.skill_table()
+        if tbl is None:
+            return
+        src = tbl.rows[self._cur_skill_idx]
+        new_key = simpledialog.askstring(
+            "复制为新特技", "输入新特技内部编号 (建议以 SID_G0_ 或 SID_CUSTOM_ 开头):",
+            initialvalue=f"{src.key}_Copy", parent=self,
+        )
+        if not new_key:
+            return
+        new_zh = simpledialog.askstring(
+            "新特技中文名称", "输入新特技中文名称 (留空则沿用原名称标签):",
+            initialvalue=f"{self.session.skill_name(src.key)}·改", parent=self,
+        )
+        slug = new_key.removeprefix("SID_")
+        name_lbl = f"MSID_{slug}" if new_zh else ""
+        help_lbl = f"MSID_H_{slug}" if new_zh and src.values.get("ヘルプ") else ""
+        help_zh = self.session.skill_msg_text(str(src.values.get("ヘルプ", ""))) if help_lbl else ""
+        try:
+            new_idx = self.session.clone_skill_row(
+                self._cur_skill_idx,
+                new_key,
+                new_name_label=name_lbl,
+                new_name_zh=new_zh if name_lbl else None,
+                new_help_label=help_lbl,
+                new_help_zh=help_zh if help_lbl else None,
+            )
+        except Exception as exc:
+            messagebox.showerror("复制失败", str(exc), parent=self)
+            return
+        self._cur_skill_idx = new_idx
+        self._refresh_skill_list(keep_iid=f"S:{new_idx}")
+        self._populate_skill_form(new_idx)
+        self._rendered_rev = self.session._session_rev
+        self._update_dirty_lbl()
+        self._set_status(f"已克隆创建新特技 {new_key}")
+        self._notify_data_changed()
+
+    def _revert_skill(self, to_vanilla: bool) -> None:
+        if not self.session or self._cur_skill_idx is None:
+            return
+        outcome = guard_ui.guarded_edit(self, self.session.skill_table().rows[self._cur_skill_idx].key, lambda trial: trial.revert_skill_row(self._cur_skill_idx, to_vanilla=to_vanilla))
+        if outcome is None:
+            return False
+        ok = outcome.value
+        if not ok:
+            messagebox.showinfo("提示", "该条目在目标基线中不存在，无法恢复。", parent=self)
+            return
+        self._refresh_skill_list(keep_iid=f"S:{self._cur_skill_idx}")
+        self._populate_skill_form(self._cur_skill_idx)
+        self._rendered_rev = self.session._session_rev
+        self._update_dirty_lbl()
+        self._set_status("已恢复该特技数值")
+        self._notify_data_changed()
+
+    def _delete_skill(self) -> None:
+        if not self.session or self._cur_skill_idx is None:
+            return
+        tbl = self.session.skill_table()
+        if tbl is None:
+            return
+        row = tbl.rows[self._cur_skill_idx]
+        if not messagebox.askyesno("确认删除", f"确认从当前 Skill.bin 删除新增特技 {row.key}？", parent=self):
+            return
+        try:
+            if not guard_ui.guarded_delete(self, row.key, "delete_added_skill_row", self._cur_skill_idx):
+                return
+        except Exception as exc:
+            messagebox.showerror("无法删除", str(exc), parent=self)
+            return
+        self._cur_skill_idx = None
+        self._skill_form_snapshot = None
+        self._refresh_skill_list()
+        self._rendered_rev = self.session._session_rev
+        self._update_dirty_lbl()
+        self._set_status(f"已删除 {row.key}")
+        self._notify_data_changed()
